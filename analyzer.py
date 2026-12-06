@@ -68,6 +68,76 @@ class DealResult:
     tier: tuple[int, int] = (0, 0)
     category: str = ""
     item_color: str = "DEFAULT"
+    sales_24h: int | None = None
+    sales_24h_tier: int | None = None
+    sales_24h_capped: bool = False
+    is_tiered: bool = False
+    sales_72h: int | None = None
+    order_book_count: int | None = None
+    reliability_score: int = 50
+    reliability_label: str = "Осторожно"
+    discount_pct: float = 0.0
+    start_time_iso: str = ""
+
+
+def compute_reliability_score(
+    sales_72h: int | None,
+    order_book_count: int,
+    volatility: float | None,
+    market_source: str,
+    is_watchlist: bool = False,
+) -> tuple[int, str]:
+    """Compute deal reliability score (5..99) and Russian label ('Смело', 'Осторожно', 'Риск')."""
+    score = 35.0
+    if sales_72h is not None:
+        if sales_72h >= 30:
+            score += 35
+        elif sales_72h >= 15:
+            score += 28
+        elif sales_72h >= 7:
+            score += 20
+        elif sales_72h >= 3:
+            score += 12
+        elif sales_72h >= 1:
+            score += 5
+        else:
+            score -= 10
+
+    if order_book_count >= 8:
+        score += 15
+    elif order_book_count >= 4:
+        score += 10
+    elif order_book_count >= 2:
+        score += 5
+
+    if volatility is not None:
+        if volatility <= 0.15:
+            score += 15
+        elif volatility <= 0.25:
+            score += 8
+        elif volatility <= 0.40:
+            score -= 5
+        else:
+            score -= 18
+
+    if market_source in ("рынок", "⚠ рынок"):
+        score += 5
+    elif market_source == "цель":
+        score += 10
+    elif market_source == "лоты":
+        score -= 15
+
+    if is_watchlist and market_source == "цель":
+        score += 3
+
+    clamped = max(5, min(99, round(score)))
+    if clamped >= 70:
+        label = "Смело"
+    elif clamped >= 40:
+        label = "Осторожно"
+    else:
+        label = "Риск"
+    return clamped, label
 
 
 def deal_matches_filters(
@@ -314,6 +384,64 @@ def compute_liquidity_and_max_lot(
     return sales_24h, max_val
 
 
+def compute_sales_24h(
+    history_prices: list[dict],
+    *,
+    now_utc: datetime | None = None,
+    page_limit: int = 200,
+    history_sampled: bool = False,
+) -> tuple[int, dict[tuple[int, int], int], bool, bool]:
+    """Return (total_24h, by_tier_24h, is_capped, has_nonzero_tier) from history entries."""
+    now_dt = now_utc or datetime.now(timezone.utc)
+    cutoff_24h = now_dt - timedelta(hours=24)
+
+    total_24h = 0
+    by_tier_24h: dict[tuple[int, int], int] = {}
+    has_nonzero_tier = False
+    timed_valid_count = 0
+    oldest_dt: datetime | None = None
+
+    for entry in history_prices:
+        if not isinstance(entry, dict):
+            continue
+        raw_price = entry.get("price")
+        if raw_price is None or float(raw_price) <= 0:
+            continue
+        tk = _tier_key(entry.get("additional"))
+        if tk != (0, 0):
+            has_nonzero_tier = True
+        dt = _parse_iso_dt(entry.get("time"))
+        if dt is None:
+            continue
+        timed_valid_count += 1
+        if oldest_dt is None or dt < oldest_dt:
+            oldest_dt = dt
+        if dt >= cutoff_24h:
+            total_24h += 1
+            by_tier_24h[tk] = by_tier_24h.get(tk, 0) + 1
+
+    is_capped = (
+        timed_valid_count >= page_limit and oldest_dt is not None and oldest_dt >= cutoff_24h
+    ) or (history_sampled and total_24h >= page_limit)
+    return total_24h, by_tier_24h, is_capped, has_nonzero_tier
+
+
+def format_sales_24h(
+    sales_24h: int | None,
+    sales_24h_tier: int | None = None,
+    *,
+    is_tiered: bool = False,
+    capped: bool = False,
+) -> str:
+    """Format 24h sales count for table cells and order book summary."""
+    if sales_24h is None:
+        return "—"
+    suffix = "+" if capped else ""
+    if is_tiered and sales_24h_tier is not None:
+        return f"{sales_24h_tier} / {sales_24h}{suffix}"
+    return f"{sales_24h}{suffix}"
+
+
 def _percentile(sorted_vals: list[float], q: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -383,16 +511,20 @@ def _clean_anomalies(unit_prices: list[float]) -> list[float]:
 
 def _summarize_price_stats(unit_prices: list[float]) -> dict[str, float] | None:
     clean = _clean_anomalies(unit_prices)
-    if len(clean) < 4:
+    if len(clean) < 3:
         return None
     p25 = _percentile(clean, 0.25)
+    p30 = _percentile(clean, 0.30)
     p35 = _percentile(clean, 0.35)
+    p40 = _percentile(clean, 0.40)
     p50 = _percentile(clean, 0.50)
     p75 = _percentile(clean, 0.75)
     vol = ((p75 - p25) / p50) if p50 > 0 else 1.0
     return {
         "p25": p25,
+        "p30": p30,
         "p35": p35,
+        "p40": p40,
         "p50": p50,
         "p75": p75,
         "volatility": vol,
@@ -407,6 +539,7 @@ def compute_market_stats(
     """Return tier_stats_map with wash-trade & anomaly filtering per (qlt, lvl) tier."""
     now_dt = now_utc or datetime.now(timezone.utc)
     cutoff_72h = now_dt - timedelta(hours=72)
+    cutoff_14d = now_dt - timedelta(days=14)
 
     by_tier_all: dict[tuple[int, int], list[dict]] = {}
     for entry in history_prices:
@@ -420,7 +553,8 @@ def compute_market_stats(
     for tk, t_entries in by_tier_all.items():
         t_clean_entries = _filter_wash_trade_entries(t_entries)
         t_all: list[float] = []
-        t_rec: list[float] = []
+        t_rec_14d: list[float] = []
+        t_rec_72h: list[float] = []
         for e in t_clean_entries:
             pr = e.get("price")
             if pr is None or pr <= 0:
@@ -428,9 +562,19 @@ def compute_market_stats(
             u = float(pr) / max(1, int(e.get("amount") or 1))
             t_all.append(u)
             dt = _parse_iso_dt(e.get("time"))
-            if dt is not None and dt >= cutoff_72h:
-                t_rec.append(u)
-        st = _summarize_price_stats(t_rec) if len(t_rec) >= 4 else None
+            if dt is not None:
+                if dt >= cutoff_14d:
+                    t_rec_14d.append(u)
+                if dt >= cutoff_72h:
+                    t_rec_72h.append(u)
+
+        st = _summarize_price_stats(t_rec_72h) if len(t_rec_72h) >= 3 else None
+        if st is not None and st["count"] < 4 and st["volatility"] > 0.35:
+            st = None
+        if st is None and len(t_rec_14d) >= 3:
+            st = _summarize_price_stats(t_rec_14d)
+            if st is not None and st["count"] < 4 and st["volatility"] > 0.35:
+                st = None
         if st is None:
             st = _summarize_price_stats(t_all)
         if st is not None:
@@ -472,15 +616,54 @@ def evaluate_lots(
     target_unit_price: float | None = None,
     is_watchlist: bool = False,
     now_utc: datetime | None = None,
+    history_known: bool | None = None,
+    history_sampled: bool = False,
 ) -> list[DealResult]:
     """Evaluate active buyout lots with anti-RMT, volatility, tier, and roll guards."""
     tier_stats = compute_market_stats(history_prices, now_utc=now_utc)
     active_ceilings = _compute_active_ceiling(lots)
     active_counts: dict[tuple[int, int], int] = {}
+    has_nonzero_lot_tier = False
     for lt in lots:
         if int(lt.get("buyoutPrice") or 0) > 0:
             tk0 = _tier_key(lt.get("additional"))
+            if tk0 != (0, 0):
+                has_nonzero_lot_tier = True
             active_counts[tk0] = active_counts.get(tk0, 0) + 1
+
+    eff_history_known = (
+        history_known
+        if history_known is not None
+        else (bool(history_prices) or target_unit_price is None or target_unit_price <= 0)
+    )
+    if eff_history_known:
+        sales_24h_total, sales_24h_by_tier, sales_24h_capped, has_nonzero_hist_tier = compute_sales_24h(
+            history_prices,
+            now_utc=now_utc,
+            history_sampled=history_sampled,
+        )
+        now_dt_72 = now_utc or datetime.now(timezone.utc)
+        cutoff_72h = now_dt_72 - timedelta(hours=72)
+        sales_72h_total = 0
+        sales_72h_by_tier: dict[tuple[int, int], int] = {}
+        for h_entry in history_prices:
+            if not isinstance(h_entry, dict):
+                continue
+            h_pr = h_entry.get("price")
+            if h_pr is None or float(h_pr) <= 0:
+                continue
+            h_dt = _parse_iso_dt(h_entry.get("time"))
+            if h_dt is not None and h_dt >= cutoff_72h:
+                sales_72h_total += 1
+                htk = _tier_key(h_entry.get("additional"))
+                sales_72h_by_tier[htk] = sales_72h_by_tier.get(htk, 0) + 1
+    else:
+        sales_24h_total = None
+        sales_24h_by_tier = {}
+        sales_24h_capped = False
+        has_nonzero_hist_tier = False
+        sales_72h_total = 0
+        sales_72h_by_tier = {}
 
     deals: list[DealResult] = []
     seen_lot_keys: set[str] = set()
@@ -505,23 +688,30 @@ def evaluate_lots(
             active_ref = active_ceilings.get(tk)
             has_active_ref = active_ref is not None and active_ref > 0
 
-            min_needed = 4.0 if has_active_ref else 5.0
-            if st is not None and st["count"] >= min_needed:
+            if st is not None and st["count"] >= 3.0:
+                cnt = st["count"]
                 vol = st["volatility"]
-                if vol > 0.50:
+                if cnt < 4.0 and not has_active_ref and vol > 0.35:
+                    continue
+                if vol > 0.80:
                     if not has_active_ref:
                         continue
                     base_fair = st["p25"]
                     is_volatile = True
-                elif vol > 0.25:
-                    base_fair = st["p35"]
+                elif vol > 0.60:
+                    if not has_active_ref and cnt < 5.0:
+                        continue
+                    base_fair = st["p30"]
+                    is_volatile = True
+                elif vol > 0.35:
+                    base_fair = st["p40"]
                     is_volatile = True
                 else:
-                    base_fair = st["p50"]
+                    base_fair = st["p40"] if (cnt < 4.0 and not has_active_ref and vol > 0.20) else st["p50"]
 
-                # Artifact low-roll / unknown-roll conservatism
-                if item.category == "artefact":
-                    if "stats_random" not in additional or format_roll_pct(float(additional["stats_random"])) < 35:
+                # Artifact low-roll conservatism (only when roll is actually low)
+                if item.category == "artefact" and "stats_random" in additional:
+                    if format_roll_pct(float(additional["stats_random"])) < 25:
                         base_fair = min(base_fair, st["p35"])
 
                 if has_active_ref:
@@ -551,6 +741,23 @@ def evaluate_lots(
             continue
         seen_lot_keys.add(lot_key)
 
+        lot_is_tiered = (
+            item.category == "artefact"
+            or tk != (0, 0)
+            or has_nonzero_hist_tier
+            or has_nonzero_lot_tier
+        )
+        ob_cnt = active_counts.get(tk, 0)
+        s72 = (sales_72h_by_tier.get(tk, 0) if lot_is_tiered else sales_72h_total) if eff_history_known else None
+        vol_val = tier_stats[tk].get("volatility") if tk in tier_stats else None
+        rel_score, rel_label = compute_reliability_score(
+            s72,
+            ob_cnt,
+            vol_val,
+            market_source,
+            is_watchlist=is_watchlist,
+        )
+        disc_pct = ((market_unit - unit_buyout) / market_unit) * 100.0 if market_unit > 0 else 0.0
         deals.append(
             DealResult(
                 lot_key=lot_key,
@@ -574,6 +781,16 @@ def evaluate_lots(
                 tier=tk,
                 category=item.category,
                 item_color=item.color,
+                sales_24h=sales_24h_total,
+                sales_24h_tier=sales_24h_by_tier.get(tk, 0) if sales_24h_total is not None else None,
+                sales_24h_capped=sales_24h_capped,
+                is_tiered=lot_is_tiered,
+                sales_72h=s72,
+                order_book_count=ob_cnt,
+                reliability_score=rel_score,
+                reliability_label=rel_label,
+                discount_pct=disc_pct,
+                start_time_iso=start_time,
             )
         )
 
@@ -1181,6 +1398,34 @@ class DiskCache:
         self._excluded, self._tradable, na_migrated = self._load_non_auction(self.non_auction_path)
         if na_migrated:
             self._na_dirty = True
+        self._backfill_tradable_from_history()
+
+    def _backfill_tradable_from_history(self) -> None:
+        """Mark items with non-stale prod history as verified tradable with zero API calls."""
+        now_utc = datetime.now(timezone.utc)
+        now_ts = time.time()
+        with self._lock:
+            for key, rec in self._history.items():
+                if not key.startswith("prod:") or not isinstance(rec, dict):
+                    continue
+                parts = key.split(":", 2)
+                if len(parts) != 3:
+                    continue
+                _, region, item_id = parts
+                na_key = self._na_key(item_id, region)
+                if na_key in self._tradable or na_key in self._excluded:
+                    continue
+                prices = rec.get("prices") or []
+                if not prices:
+                    continue
+                stale, _ = is_history_stale_or_empty(prices, max_age_days=90, now_utc=now_utc)
+                if not stale:
+                    try:
+                        ts_val = float(rec.get("ts") or now_ts)
+                    except (TypeError, ValueError):
+                        ts_val = now_ts
+                    self._tradable[na_key] = ts_val
+                    self._na_dirty = True
 
     @classmethod
     def _load_non_auction(cls, path: Path) -> tuple[dict[str, str], dict[str, float], bool]:
@@ -1274,6 +1519,17 @@ class DiskCache:
             except (TypeError, ValueError):
                 return None
 
+    def is_history_sampled(
+        self,
+        item_id: str,
+        mode: str = "prod",
+        region: str = "ru",
+    ) -> bool:
+        key = self._key(item_id, mode, region)
+        with self._lock:
+            rec = self._history.get(key)
+            return bool(rec.get("sampled", False)) if isinstance(rec, dict) else False
+
     def get_history_summary_map(
         self,
         mode: str = "prod",
@@ -1342,6 +1598,13 @@ class DiskCache:
                 rec["sampled"] = True
             self._history[key] = rec
             self._history_dirty = True
+            if mode == "prod" and final_prices:
+                stale, _ = is_history_stale_or_empty(final_prices, max_age_days=90)
+                if not stale:
+                    na_key = self._na_key(item_id, region)
+                    self._tradable[na_key] = ts_now
+                    self._excluded.pop(na_key, None)
+                    self._na_dirty = True
 
     def get_history_meta(
         self,
@@ -1435,6 +1698,12 @@ class DiskCache:
         with self._lock:
             return {k[plen:] for k in self._excluded if k.startswith(prefix)}
 
+    def get_tradable_ids(self, region: str = "ru") -> set[str]:
+        prefix = f"{region.lower()}:"
+        plen = len(prefix)
+        with self._lock:
+            return {k[plen:] for k in self._tradable if k.startswith(prefix)}
+
     def is_excluded(self, item_id: str, region: str = "ru") -> bool:
         key = self._na_key(item_id, region)
         with self._lock:
@@ -1515,6 +1784,26 @@ class DiskCache:
                     with self._lock:
                         self._dead_dirty = True
                     raise
+            if na_payload is not None:
+                try:
+                    atomic_write_json(self.non_auction_path, na_payload)
+                except Exception:
+                    with self._lock:
+                        self._na_dirty = True
+                    raise
+
+    def save_non_auction(self) -> None:
+        """Flush only non_auction.json if dirty, without touching history or dead caches."""
+        with self._write_lock:
+            na_payload = None
+            with self._lock:
+                if self._na_dirty:
+                    na_payload = {
+                        "_schema": self.NON_AUCTION_SCHEMA,
+                        "excluded": dict(self._excluded),
+                        "tradable": dict(self._tradable),
+                    }
+                    self._na_dirty = False
             if na_payload is not None:
                 try:
                     atomic_write_json(self.non_auction_path, na_payload)

@@ -17,12 +17,14 @@ from analyzer import (
     build_order_book,
     compact_lots,
     compute_market_stats,
+    compute_sales_24h,
     deal_matches_filters,
     evaluate_lots,
     format_compact_price,
     format_depth_bar,
     format_local_datetime,
     format_remaining_time,
+    format_sales_24h,
     format_tier_label,
     format_time_ago,
     is_history_stale_or_empty,
@@ -96,6 +98,12 @@ def test_catalog_parsing_and_search() -> None:
             "name": {"lines": {"ru": "Осколок", "en": "Shard"}},
             "color": "RANK_MASTER",
             "status": {"state": "NONE"},
+        },
+        {
+            "data": "/items/containers/p99d.json",
+            "name": {"lines": {"ru": "Контейнер «ИУ-2»", "en": "IU-2"}},
+            "color": "RANK_VETERAN",
+            "status": {"state": "PERSONAL_ON_USE"},
         },
     ]
     items = parse_listing_entries(raw)
@@ -483,13 +491,13 @@ def test_anti_rmt_volatility_and_rolls() -> None:
     wild_hist = [{"amount": 1, "price": p} for p in (50000, 150000, 55000, 145000, 50000, 150000)]
     assert evaluate_lots(item, [{"amount": 1, "buyoutPrice": 60000}], wild_hist, min_profit_pct=5.0) == []
 
-    # 4. Moderate swings ([80k, 85k, 100k, 115k, 120k, 125k], vol ~ 0.33) -> volatile=True, P35 used
-    mod_hist = [{"amount": 1, "price": p} for p in (80000, 85000, 100000, 115000, 120000, 125000)]
+    # 4. Moderate swings ([70k, 80k, 95k, 115k, 125k, 130k], vol ~ 0.37) -> volatile=True, P40 used
+    mod_hist = [{"amount": 1, "price": p} for p in (70000, 80000, 95000, 115000, 125000, 130000)]
     mod_deals = evaluate_lots(item, [{"amount": 1, "buyoutPrice": 70000}], mod_hist, commission_pct=5.0, min_profit_pct=5.0)
     assert len(mod_deals) == 1
     assert mod_deals[0].volatile is True
     assert mod_deals[0].market_source.startswith("⚠ ")
-    assert mod_deals[0].market_unit < 100000.0  # P35 < P50
+    assert mod_deals[0].market_unit < 105000.0  # P40 < P50
 
     # 5. Weapon upgrade_level isolation & artifact low-roll conservatism
     wpn = ItemInfo("w1", "ВСС", "VSS", "weapon", "Оружие", "RANK_MASTER", "NONE")
@@ -509,6 +517,50 @@ def test_anti_rmt_volatility_and_rolls() -> None:
     assert len(common_deals) == 1 and common_deals[0].is_common_artefact is True
     art_low = evaluate_lots(art, [{"amount": 1, "buyoutPrice": 80000, "additional": {"qlt": 2, "stats_random": -1.5}}], art_hist, min_profit_pct=5.0)
     assert len(art_low) == 1 and art_low[0].is_common_artefact is False and "ролл" in art_low[0].display_name and art_low[0].market_unit < 110000.0
+
+    # 6. Less picky thresholds without BS:
+    # - n=3 tight clean sales (vol <= 0.35, no active_ref) accepted; n=3 scattered (vol > 0.35) rejected
+    tight_3 = [{"amount": 1, "price": p} for p in (100000, 105000, 110000)]
+    assert len(evaluate_lots(item, [{"amount": 1, "buyoutPrice": 80000}], tight_3, min_profit_pct=5.0)) == 1
+    noisy_3 = [{"amount": 1, "price": p} for p in (60000, 100000, 140000)]
+    assert evaluate_lots(item, [{"amount": 1, "buyoutPrice": 50000}], noisy_3, min_profit_pct=5.0) == []
+
+    # - n=4 clean sales without active_ref accepted
+    clean_4 = [{"amount": 1, "price": p} for p in (100000, 105000, 110000, 115000)]
+    assert len(evaluate_lots(item, [{"amount": 1, "buyoutPrice": 80000}], clean_4, min_profit_pct=5.0)) == 1
+
+    # - High volatility (0.60 < vol <= 0.80): count >= 5 without active_ref accepts deep snipes <= p30, rejects near p50; count == 4 rejected
+    high_vol_5 = [{"amount": 1, "price": p} for p in (50000, 70000, 100000, 130000, 140000)]  # p30=76k, p50=100k, vol=0.60 -> test 0.65
+    high_vol_5[0]["price"] = 45000
+    high_vol_5[1]["price"] = 60000
+    # p25=60k, p30=68k, p50=100k, p75=130k -> vol=0.70
+    assert len(evaluate_lots(item, [{"amount": 1, "buyoutPrice": 55000}], high_vol_5, min_profit_pct=5.0)) == 1
+    assert evaluate_lots(item, [{"amount": 1, "buyoutPrice": 80000}], high_vol_5, min_profit_pct=5.0) == []
+    high_vol_4 = [{"amount": 1, "price": p} for p in (45000, 60000, 100000, 135000)]  # vol ~ 0.67, cnt=4 -> rejected
+    assert evaluate_lots(item, [{"amount": 1, "buyoutPrice": 40000}], high_vol_4, min_profit_pct=5.0) == []
+
+    # - Unrolled artefacts & decent-roll artefacts (>=25%) are NOT penalized below p50
+    art_unrolled = evaluate_lots(art, [{"amount": 1, "buyoutPrice": 90000, "additional": {"qlt": 2}}], art_hist, min_profit_pct=5.0)
+    assert len(art_unrolled) == 1 and art_unrolled[0].market_unit == 110000.0
+    art_decent = evaluate_lots(art, [{"amount": 1, "buyoutPrice": 90000, "additional": {"qlt": 2, "stats_random": -0.5}}], art_hist, min_profit_pct=5.0)
+    assert len(art_decent) == 1 and art_decent[0].market_unit == 110000.0
+
+    # - 14-day recency cascade & noisy 72h fallback
+    now_r = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    ts_10d = (now_r - timedelta(days=10)).isoformat()
+    ts_60d = (now_r - timedelta(days=60)).isoformat()
+    ts_2h = (now_r - timedelta(hours=2)).isoformat()
+    hist_14d = [{"amount": 1, "price": p, "time": ts_10d} for p in (200000, 205000, 210000)] + [
+        {"amount": 1, "price": 100000, "time": ts_60d} for _ in range(10)
+    ]
+    st_14d = compute_market_stats(hist_14d, now_utc=now_r)
+    assert st_14d[(0, 0)]["p50"] == 205000.0
+
+    hist_noisy_72h = [{"amount": 1, "price": p, "time": ts_2h} for p in (60000, 100000, 140000)] + [
+        {"amount": 1, "price": 100000, "time": ts_60d} for _ in range(10)
+    ]
+    st_fb = compute_market_stats(hist_noisy_72h, now_utc=now_r)
+    assert st_fb[(0, 0)]["p50"] == 100000.0
     print("[anti-RMT, volatility, rolls] OK")
 
 
@@ -729,33 +781,10 @@ def test_api_client_401_refresh_and_429() -> None:
     print("[api_client 401 & 429] OK")
 
 
-def test_monitor_prune_guards_and_no_cache_poisoning() -> None:
+def test_monitor_no_cache_poisoning() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        cat = ItemCatalog(
-            [
-                ItemInfo("wl1", "Избранное", "WL", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
-                ItemInfo("dead1", "Бартерка", "Barter", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
-            ]
-        )
-        api = _MockApi()
-        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
         ev_q: queue.Queue = queue.Queue()
-        mon = AuctionMonitor(cat, api, cache, ev_q)  # type: ignore[arg-type]
-
-        # Demo mode must refuse to prune
-        demo_cfg = MonitorConfig(mode="demo", region="ru", watchlist={"wl1": None}, selected_categories=["misc"])
-        mon.start_prune(demo_cfg)
-        assert "dead1" not in cache.get_excluded_ids(region="ru")
-
-        # Prod prune excludes dead1, skips watchlist wl1
         prod_cfg = MonitorConfig(mode="prod", region="ru", watchlist={"wl1": None}, selected_categories=["misc"])
-        mon.start_prune(prod_cfg)
-        deadline = time.time() + 3.0
-        while mon.is_running and time.time() < deadline:
-            time.sleep(0.05)
-        assert "dead1" in cache.get_excluded_ids(region="ru")
-        assert "wl1" not in cache.get_excluded_ids(region="ru")
-        assert "wl1" not in api.lots_calls
 
         # No cache poisoning when history fetch raises error
         class _ErrHistApi(_MockApi):
@@ -770,7 +799,7 @@ def test_monitor_prune_guards_and_no_cache_poisoning() -> None:
         except RuntimeError:
             pass
         assert cache2.get_history("40vn", mode="prod", region="ru") is None
-    print("[monitor prune & cache safety] OK")
+    print("[monitor cache safety] OK")
 
 
 def test_config_secret_separation_and_gui_helpers() -> None:
@@ -1700,6 +1729,657 @@ def test_updater_and_dialog_smoke() -> None:
     print("[updater & dialog smoke] OK")
 
 
+def test_disk_cache_tradable_backfill_and_save_non_auction() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        hp = Path(tmp) / "hist.json"
+        dp = Path(tmp) / "dead.json"
+        np = Path(tmp) / "non_auction.json"
+        recent_iso = datetime.now(timezone.utc).isoformat()
+        old_iso = (datetime.now(timezone.utc) - timedelta(days=120)).isoformat()
+        hp.write_text(
+            json.dumps(
+                {
+                    "_schema": 2,
+                    "entries": {
+                        "prod:ru:trad1": {"ts": 1000.0, "prices": [{"amount": 1, "price": 5000, "time": recent_iso}]},
+                        "prod:ru:stale1": {"ts": 1000.0, "prices": [{"amount": 1, "price": 5000, "time": old_iso}]},
+                        "demo:ru:demo1": {"ts": 1000.0, "prices": [{"amount": 1, "price": 5000, "time": recent_iso}]},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        c = DiskCache(hp, dp, non_auction_path=np)
+        trad_ids = c.get_tradable_ids(region="ru")
+        assert "trad1" in trad_ids
+        assert "stale1" not in trad_ids
+        assert "demo1" not in trad_ids
+
+        # save_non_auction must write non_auction.json without touching history_cache.json
+        hp.unlink()
+        c.save_non_auction()
+        assert np.exists()
+        assert not hp.exists()
+    print("[disk_cache backfill & save_non_auction] OK")
+
+
+def test_monitor_queue_auctionable_priority() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = MonitorConfig(
+            mode="prod",
+            region="ru",
+            selected_categories=["misc"],
+            watchlist={"wl1": None},
+        )
+        cat = ItemCatalog(
+            [
+                ItemInfo("uncl1", "Непровер1", "U1", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+                ItemInfo("ver1", "Проверен1", "V1", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+                ItemInfo("wl1", "Избранный", "W1", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+            ]
+        )
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        cache.mark_tradable("ver1", region="ru")
+        mon = AuctionMonitor(cat, _MockApi(), cache, queue.Queue())  # type: ignore[arg-type]
+
+        q, skipped_dead, skipped_cold, skipped_cheap = mon._build_scan_queue(cfg, cycle_num=1)
+        assert [it.item_id for it, _ in q] == ["wl1", "ver1", "uncl1"]
+        assert (skipped_dead, skipped_cold, skipped_cheap) == (0, 0, 0)
+    print("[monitor queue auctionable priority] OK")
+
+
+def test_zero_api_classification_from_cached_history() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog(
+            [
+                ItemInfo("cached_ok", "КэшОк", "C1", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+                ItemInfo("cached_stale", "КэшСтар", "C2", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+            ]
+        )
+        api = _MockApi()
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        recent_iso = datetime.now(timezone.utc).isoformat()
+        old_iso = (datetime.now(timezone.utc) - timedelta(days=120)).isoformat()
+        cache.set_history("cached_ok", [{"amount": 1, "price": 5000, "time": recent_iso}], mode="prod", region="ru")
+        # Clear _tradable to prove _check_and_exclude_if_stale restores it with 0 API calls
+        cache._tradable.clear()
+        cache.set_history("cached_stale", [{"amount": 1, "price": 5000, "time": old_iso}], mode="prod", region="ru")
+
+        mon = AuctionMonitor(cat, api, cache, queue.Queue())  # type: ignore[arg-type]
+        cfg = MonitorConfig(mode="prod", region="ru", selected_categories=["misc"])
+
+        assert mon._check_and_exclude_if_stale(cat.by_id["cached_ok"], cfg) is False
+        assert cache.is_verified_tradable("cached_ok", region="ru") is True
+        assert api.lots_calls == []
+        assert api.hist_calls == []
+
+        assert mon._check_and_exclude_if_stale(cat.by_id["cached_stale"], cfg) is True
+        assert "cached_stale" in cache.get_excluded_ids(region="ru")
+        assert api.hist_calls == []
+    print("[zero-api classification] OK")
+
+
+def test_rate_limiter_429_dedup_and_smooth_header_pacing() -> None:
+    lim = AdaptiveRateLimiter(initial_rps=6.0, max_rps=6.6, min_rps=1.0, burst=8)
+    # Concurrent 429s during an active cooldown should halve target_rps only once
+    lim.on_rate_limit(retry_after=0.5)
+    assert lim.target_rps == 3.0
+    lim.on_rate_limit(retry_after=0.5)
+    lim.on_rate_limit(retry_after=0.5)
+    assert lim.target_rps == 3.0, f"Concurrent 429s should not cascade-halve: {lim.target_rps}"
+
+    # Smooth proactive pacing when remaining <= 40% of limit and > 10
+    lim2 = AdaptiveRateLimiter(initial_rps=6.4, max_rps=6.6, min_rps=1.0, burst=8)
+    now_srv = 1700000000.0
+    lim2.on_headers(remaining=40, reset_ms=int((now_srv + 30.0) * 1000), limit=400, server_time=now_srv)
+    assert lim2.cooldown_remaining == 0.0
+    assert lim2._header_cap_rps is not None and lim2._header_cap_rps < 2.0
+
+    # Window reset (remaining jumps up) clears _header_cap_rps and cooldown
+    lim2.on_headers(remaining=398, reset_ms=int((now_srv + 60.0) * 1000), limit=400, server_time=now_srv)
+    assert lim2._header_cap_rps is None
+    assert lim2.cooldown_remaining == 0.0
+
+    # Out-of-order stale response from an older reset window must be ignored
+    lim2.on_headers(remaining=5, reset_ms=int((now_srv + 30.0) * 1000), limit=400, server_time=now_srv)
+    assert lim2.cooldown_remaining == 0.0
+    assert lim2.last_remaining == 398
+    assert lim2._header_cap_rps is None
+
+    # Expired cooldown clears stale _header_cap_rps on next acquire()
+    lim2._header_cap_rps = 1.5
+    lim2._cooldown_until = time.monotonic() - 0.01
+    lim2.acquire()
+    assert lim2._cooldown_until == 0.0
+    assert lim2._header_cap_rps is None
+    print("[rate_limiter 429 dedup & smooth pacing] OK")
+
+
+def test_api_client_transient_network_retry() -> None:
+    import requests as _req
+
+    class _FlakySession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, _url: str, headers=None, params=None, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise _req.ReadTimeout("timed out")
+            return _FakeResp(200, {"total": 1, "lots": []})
+
+    client = StalzoneApiClient(mode="demo", speed="careful")
+    sess = _FlakySession()
+    client.session = sess  # type: ignore[assignment]
+    res = client.get_lots("ru", "40vn", limit=1)
+    assert res == {"total": 1, "lots": []}
+    assert sess.calls == 2
+    print("[api_client transient retry] OK")
+
+
+def test_market_view_deferred_refresh_when_inactive() -> None:
+    import tkinter as tk
+    from market_view import MarketExplorerPage
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog([ItemInfo("40vn", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP")])
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        api = _MockApi()
+        mon = AuctionMonitor(cat, api, cache, queue.Queue())  # type: ignore[arg-type]
+        cfg = MonitorConfig(mode="demo", region="ru")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            page = MarketExplorerPage(
+                root,
+                config=cfg,
+                catalog=cat,
+                api=api,  # type: ignore[arg-type]
+                cache=cache,
+                monitor=mon,
+                on_status=lambda _s: None,
+                on_ensure_credentials=lambda: True,
+                on_toggle_watchlist=lambda _id: True,
+                on_sync_config=lambda: None,
+            )
+            assert page._active is False
+            cat.exclude_id("40vn")
+            page.refresh_catalog()
+            assert page._catalog_dirty is True
+            assert len(page._catalog_rows) == 1  # deferred while hidden
+
+            page.set_active(True)
+            assert page._catalog_dirty is False
+            assert len(page._catalog_rows) == 0  # refreshed on activation
+        finally:
+            page.shutdown()
+            root.destroy()
+    print("[market_view deferred refresh] OK")
+
+
+def test_deals_category_filter() -> None:
+    import tkinter as tk
+
+    d_art = DealResult(
+        lot_key="y1q9|1|100000||",
+        item_id="y1q9",
+        item_name="Осколок",
+        display_name="Осколок",
+        category_ru="Артефакты",
+        amount=1,
+        buyout_price=100000,
+        unit_buyout=100000.0,
+        market_unit=130000.0,
+        market_source="рынок",
+        profit_unit=23500.0,
+        profit_total=23500.0,
+        profit_pct=23.5,
+        end_time_str="1ч",
+        is_watchlist=False,
+        category="artefact",
+    )
+    d_misc = DealResult(
+        lot_key="40vn|10|100000||",
+        item_id="40vn",
+        item_name="Аммиак",
+        display_name="Аммиак",
+        category_ru="Ресурсы и крафт",
+        amount=10,
+        buyout_price=100000,
+        unit_buyout=10000.0,
+        market_unit=13000.0,
+        market_source="рынок",
+        profit_unit=2350.0,
+        profit_total=23500.0,
+        profit_pct=23.5,
+        end_time_str="1ч",
+        is_watchlist=False,
+        category="",  # tests catalog_by_id fallback
+    )
+    d_armor = DealResult(
+        lot_key="arm1|1|200000||",
+        item_id="arm1",
+        item_name="Броня",
+        display_name="Броня",
+        category_ru="Костюмы",
+        amount=1,
+        buyout_price=200000,
+        unit_buyout=200000.0,
+        market_unit=250000.0,
+        market_source="рынок",
+        profit_unit=37500.0,
+        profit_total=37500.0,
+        profit_pct=18.75,
+        end_time_str="1ч",
+        is_watchlist=False,
+        category="",  # tests category_ru fallback (arm1 not in catalog_by_id)
+    )
+    cat_map = {
+        "40vn": ItemInfo("40vn", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP"),
+        "y1q9": ItemInfo("y1q9", "Осколок", "Shard", "artefact", "Артефакты", "RANK_MASTER", "NONE"),
+    }
+    all_deals = [d_art, d_misc, d_armor]
+    assert len(filter_deals(all_deals, category="all", catalog_by_id=cat_map)) == 3
+    assert [d.item_id for d in filter_deals(all_deals, category="artefact", catalog_by_id=cat_map)] == ["y1q9"]
+    assert [d.item_id for d in filter_deals(all_deals, category="misc", catalog_by_id=cat_map)] == ["40vn"]
+    assert [d.item_id for d in filter_deals(all_deals, category="armor", catalog_by_id=cat_map)] == ["arm1"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            cat = ItemCatalog(list(cat_map.values()))
+            cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+            api = _MockApi()
+            cfg = MonitorConfig(mode="demo", region="ru")
+            app = MonitorApp(
+                root,
+                cfg,
+                Path(tmp) / "cfg.json",
+                cat,
+                api,  # type: ignore[arg-type]
+                cache,
+                credentials_path=Path(tmp) / "cred.json",
+            )
+            app.populate_deals(all_deals)
+            vals = list(app.deals_cat_cb.cget("values"))
+            assert "Все категории (3)" in vals
+            assert "Артефакты (1)" in vals
+            assert "Ресурсы и крафт (1)" in vals
+            assert "Костюмы (1)" in vals
+
+            app.deals_cat_var.set("Артефакты (1)")
+            app._on_deals_category_changed()
+            assert [d.item_id for d in app._visible_deals] == ["y1q9"]
+            assert app.deals_count_lbl.cget("text") == "Показано 1 из 3"
+            assert str(app.reset_tier_filters_btn.cget("state")) == "normal"
+
+            # Subsequent live update with changed counts preserves selected category key
+            from dataclasses import replace
+
+            d_art2 = replace(d_art, lot_key="y1q9|1|95000||", buyout_price=95000)
+            app.populate_deals([d_art, d_art2, d_misc])
+            assert app.deals_cat_var.get() == "Артефакты (2)"
+            assert len(app._visible_deals) == 2
+
+            app._reset_tier_filters()
+            assert app._deals_cat_key == "all"
+            assert app.deals_cat_var.get() == "Все категории (3)"
+            assert len(app._visible_deals) == 3
+        finally:
+            root.destroy()
+    print("[deals category filter] OK")
+
+
+def test_sales_24h_metrics_sorting_and_gui() -> None:
+    import tkinter as tk
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    ts_in_23h59 = (now - timedelta(hours=23, minutes=59)).isoformat()
+    ts_out_24h01 = (now - timedelta(hours=24, minutes=1)).isoformat()
+    ts_recent = (now - timedelta(hours=2)).isoformat()
+
+    # 1. compute_sales_24h & format_sales_24h
+    hist = [
+        {"amount": 1, "price": 1000, "time": ts_in_23h59},
+        {"amount": 2, "price": 2000, "time": ts_out_24h01},
+        {"amount": 1, "price": 0, "time": ts_recent},
+        {"amount": 1, "price": 5000, "time": ts_recent, "additional": {"qlt": 3, "ptn": 10}},
+        {"amount": 1, "price": 4000, "time": ts_recent, "additional": {"ptn": 5}},
+    ]
+    tot, by_tier, capped, has_tier = compute_sales_24h(hist, now_utc=now)
+    assert tot == 3
+    assert by_tier[(0, 0)] == 1
+    assert by_tier[(3, 10)] == 1
+    assert by_tier[(0, 5)] == 1
+    assert capped is False
+    assert has_tier is True
+    assert format_sales_24h(None) == "—"
+    assert format_sales_24h(45, is_tiered=False, capped=False) == "45"
+    assert format_sales_24h(200, is_tiered=False, capped=True) == "200+"
+    assert format_sales_24h(45, 3, is_tiered=True, capped=False) == "3 / 45"
+    assert format_sales_24h(200, 12, is_tiered=True, capped=True) == "12 / 200+"
+
+    # Capped detection: 200 entries all within 24h -> capped=True
+    dense_200 = [{"amount": 1, "price": 1000, "time": (now - timedelta(minutes=i)).isoformat()} for i in range(200)]
+    tot_d, _, capped_d, _ = compute_sales_24h(dense_200, now_utc=now)
+    assert tot_d == 200 and capped_d is True
+
+    # 200 entries spanning >24h -> capped=False
+    spread_200 = (
+        [{"amount": 1, "price": 1000, "time": ts_recent} for _ in range(199)]
+        + [{"amount": 1, "price": 1000, "time": ts_out_24h01}]
+    )
+    tot_s, _, capped_s, _ = compute_sales_24h(spread_200, now_utc=now)
+    assert tot_s == 199 and capped_s is False
+
+    # Sampled history with >= 200 entries in 24h -> capped=True
+    sampled_200 = [{"amount": 1, "price": 1000, "time": ts_recent} for _ in range(205)]
+    tot_sm, _, capped_sm, _ = compute_sales_24h(sampled_200, now_utc=now, history_sampled=True)
+    assert tot_sm == 205 and capped_sm is True
+
+    # 2. evaluate_lots integration
+    misc_item = ItemInfo("40vn", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP")
+    misc_hist = [{"amount": 1, "price": 15000, "time": ts_recent} for _ in range(6)]
+    misc_lots = [{"amount": 1, "buyoutPrice": 10000, "startTime": "s1", "endTime": "2026-12-06T18:00:00Z"}]
+    misc_deals = evaluate_lots(misc_item, misc_lots, misc_hist, commission_pct=5.0, min_profit_pct=5.0, now_utc=now)
+    assert len(misc_deals) == 1
+    assert misc_deals[0].is_tiered is False
+    assert misc_deals[0].sales_24h == 6 and misc_deals[0].sales_24h_tier == 6
+
+    art_item = ItemInfo("y1q9", "Осколок", "Shard", "artefact", "Артефакты", "RANK_MASTER", "NONE")
+    art_hist = (
+        [{"amount": 1, "price": 500000, "time": ts_recent, "additional": {"qlt": 3, "ptn": 10}} for _ in range(5)]
+        + [{"amount": 1, "price": 100000, "time": ts_recent, "additional": {"qlt": 0, "ptn": 0}} for _ in range(5)]
+    )
+    art_lots = [
+        {"amount": 1, "buyoutPrice": 350000, "additional": {"qlt": 3, "ptn": 10, "stats_random": 0.5}},
+        {"amount": 1, "buyoutPrice": 70000, "additional": {"qlt": 0, "ptn": 0}},
+    ]
+    art_deals = evaluate_lots(art_item, art_lots, art_hist, commission_pct=5.0, min_profit_pct=5.0, now_utc=now)
+    assert len(art_deals) == 2
+    assert all(d.is_tiered and d.sales_24h == 10 and d.sales_24h_tier == 5 for d in art_deals)
+
+    wpn_item = ItemInfo("w1", "А-545", "A-545", "weapon", "Оружие", "RANK_MASTER", "NONE")
+    wpn_hist = (
+        [{"amount": 1, "price": 1000000, "time": ts_recent, "additional": {"ptn": 0}} for _ in range(5)]
+        + [{"amount": 1, "price": 1500000, "time": ts_recent, "additional": {"ptn": 5}} for _ in range(2)]
+    )
+    wpn_lots = [{"amount": 1, "buyoutPrice": 700000, "additional": {"ptn": 0}}]
+    wpn_deals = evaluate_lots(wpn_item, wpn_lots, wpn_hist, commission_pct=5.0, min_profit_pct=5.0, now_utc=now)
+    assert len(wpn_deals) == 1
+    assert wpn_deals[0].is_tiered is True and wpn_deals[0].sales_24h == 7 and wpn_deals[0].sales_24h_tier == 5
+
+    # Watchlist item with target_unit_price > 0 and unknown history -> sales_24h is None
+    wl_no_hist = evaluate_lots(
+        misc_item, misc_lots, [], target_unit_price=15000.0, is_watchlist=True, now_utc=now, history_known=False
+    )
+    assert len(wl_no_hist) == 1 and wl_no_hist[0].sales_24h is None and wl_no_hist[0].sales_24h_tier is None
+    wl_with_hist = evaluate_lots(
+        misc_item, misc_lots, misc_hist, target_unit_price=15000.0, is_watchlist=True, now_utc=now, history_known=True
+    )
+    assert len(wl_with_hist) == 1 and wl_with_hist[0].sales_24h == 6
+
+    # 3. sort_deals("sales_24h")
+    d_45 = DealResult("k1", "m1", "A", "A", "c", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 90.0, "1ч", False, sales_24h=45, sales_24h_tier=45)
+    d_tier = DealResult("k2", "y1q9", "Осколок", "Осколок [Редк., +10]", "Артефакты", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 90.0, "1ч", False, tier=(3, 10), category="artefact", sales_24h=45, sales_24h_tier=3, is_tiered=True)
+    d_cap = DealResult("k3", "m2", "C", "C", "c", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 90.0, "1ч", False, sales_24h=200, sales_24h_tier=200, sales_24h_capped=True)
+    d_none = DealResult("k4", "m3", "D", "D", "c", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 90.0, "1ч", False, sales_24h=None)
+
+    desc_sorted = sort_deals([d_none, d_tier, d_45, d_cap], "sales_24h", desc=True)
+    assert [d.lot_key for d in desc_sorted] == ["k3", "k1", "k2", "k4"]
+    asc_sorted = sort_deals([d_none, d_cap, d_45, d_tier], "sales_24h", desc=False)
+    assert [d.lot_key for d in asc_sorted] == ["k2", "k1", "k3", "k4"]
+
+    # 4. MonitorApp GUI smoke check
+    with tempfile.TemporaryDirectory() as tmp:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            cat = ItemCatalog([misc_item, art_item])
+            cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            cache.set_history(
+                "y1q9",
+                [{"amount": 1, "price": 500000, "time": now_iso, "additional": {"qlt": 3, "ptn": 10}} for _ in range(3)]
+                + [{"amount": 1, "price": 100000, "time": now_iso, "additional": {"qlt": 0, "ptn": 0}} for _ in range(42)],
+                mode="demo",
+                region="ru",
+            )
+            api = _MockApi()
+            cfg = MonitorConfig(mode="demo", region="ru")
+            app = MonitorApp(
+                root,
+                cfg,
+                Path(tmp) / "cfg.json",
+                cat,
+                api,  # type: ignore[arg-type]
+                cache,
+                credentials_path=Path(tmp) / "cred.json",
+            )
+            app.monitor.set_cached_lots(
+                "demo",
+                "ru",
+                "y1q9",
+                1,
+                [{"amount": 1, "buyoutPrice": 350000, "additional": {"qlt": 3, "ptn": 10}}],
+            )
+            cols = list(app.tree["columns"])
+            assert "sales_24h" in cols
+            s_idx = cols.index("sales_24h")
+
+            app.populate_deals([d_45, d_tier, d_cap, d_none])
+            rendered_vals = [app.tree.item(iid, "values")[s_idx] for iid in app.tree.get_children()]
+            assert rendered_vals == ["45", "3 / 45", "200+", "—"]
+
+            app._sort_by("sales_24h")
+            assert [d.lot_key for d in app._visible_deals] == ["k3", "k1", "k2", "k4"]
+            app._sort_by("sales_24h")
+            assert [d.lot_key for d in app._visible_deals] == ["k2", "k1", "k3", "k4"]
+
+            # Select tiered deal -> ob_stats_lbl shows tier / total; uncheck same_tier -> shows total
+            tier_iid = next(
+                iid for iid in app.tree.get_children() if app.tree.item(iid, "values")[s_idx] == "3 / 45"
+            )
+            app.tree.selection_set(tier_iid)
+            app._on_select_deal()
+            assert "Продаж/24ч: 3 / 45" in app.ob_stats_lbl.cget("text")
+
+            app.ob_same_tier_var.set(False)
+            app._render_order_book()
+            assert "Продаж/24ч: 45" in app.ob_stats_lbl.cget("text")
+            assert "Продаж/24ч: 3 / 45" not in app.ob_stats_lbl.cget("text")
+        finally:
+            root.destroy()
+    print("[sales 24h metrics, sorting & gui] OK")
+
+
+def test_catalog_icon_path_parsing() -> None:
+    raw = [
+        {
+            "data": "/items/artefact/y1q9.json",
+            "icon": "/icons/artefact/y1q9.png",
+            "name": {"lines": {"ru": "Осколок", "en": "Shard"}},
+            "color": "RANK_MASTER",
+            "status": {"state": "NONE"},
+        }
+    ]
+    items = parse_listing_entries(raw)
+    assert len(items) == 1
+    assert items[0].icon_path == "/icons/artefact/y1q9.png"
+    legacy_item = ItemInfo("40vn", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP")
+    assert legacy_item.icon_path == ""
+    print("[catalog icon_path] OK")
+
+
+def test_deal_reliability_and_discount_metrics() -> None:
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    recent = (now - timedelta(hours=10)).isoformat()
+    art = ItemInfo("y1q9", "Осколок", "Shard", "artefact", "Артефакты", "DEFAULT", "NONE")
+    hist = [{"amount": 1, "price": 100000, "time": recent, "additional": {"qlt": 4}} for _ in range(35)]
+    lots = [
+        {"amount": 1, "buyoutPrice": 78000, "startTime": "2026-12-06T10:00:00Z", "endTime": "2026-12-06T22:00:00Z", "additional": {"qlt": 4, "ptn": 15, "stats_random": 0.5}},
+        {"amount": 1, "buyoutPrice": 100000, "additional": {"qlt": 4, "ptn": 15}},
+        {"amount": 1, "buyoutPrice": 102000, "additional": {"qlt": 4, "ptn": 15}},
+        {"amount": 1, "buyoutPrice": 105000, "additional": {"qlt": 4, "ptn": 15}},
+    ]
+    # Note: first lot has ptn=15 while others have ptn=15 -> tier (4,15) has 4 active lots, no hist for (4,15) -> uses "лоты"
+    # Test with ptn=0 so hist matches (4,0):
+    lots_0 = [
+        {"amount": 1, "buyoutPrice": 78000, "startTime": "2026-12-06T10:00:00Z", "endTime": "2026-12-06T22:00:00Z", "additional": {"qlt": 4, "stats_random": 0.5}},
+        {"amount": 1, "buyoutPrice": 100000, "additional": {"qlt": 4}},
+        {"amount": 1, "buyoutPrice": 102000, "additional": {"qlt": 4}},
+        {"amount": 1, "buyoutPrice": 105000, "additional": {"qlt": 4}},
+    ]
+    deals = evaluate_lots(art, lots_0, hist, commission_pct=5.0, min_profit_pct=5.0, now_utc=now)
+    assert len(deals) == 1
+    d = deals[0]
+    assert d.sales_72h == 35
+    assert d.order_book_count == 4
+    assert d.reliability_score >= 70
+    assert d.reliability_label == "Смело"
+    assert round(d.discount_pct, 1) == 22.0
+    assert d.start_time_iso == "2026-12-06T10:00:00Z"
+    print("[deal reliability & discount] OK")
+
+
+def test_qt_app_and_icon_loader_smoke() -> None:
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import DealCardWidget, EarlierDealRowWidget, QtMonitorWindow
+
+    listing_path = Path(__file__).resolve().parent / "data" / "listing_ru.json"
+    if listing_path.is_file():
+        real_cat = ItemCatalog.load(listing_path)
+        assert real_cat.by_id["4l1r"].name_ru == "Протоцибуля"
+        assert real_cat.by_id["4l1r"].icon_path == "/icons/artefact/gravity/4l1r.png"
+        assert real_cat.by_id["40vn"].name_ru == "Аммиак"
+        assert real_cat.by_id["40vn"].icon_path == "/icons/misc/40vn.png"
+
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog(
+            [
+                ItemInfo("40vn", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP", "/icons/misc/40vn.png"),
+                ItemInfo("4l1r", "Протоцибуля", "Protoonion", "artefact", "Артефакты", "DEFAULT", "NONE", "/icons/artefact/gravity/4l1r.png"),
+            ]
+        )
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cache.set_history("4l1r", [{"amount": 1, "price": 1600000, "time": now_iso, "additional": {"qlt": 4, "ptn": 15}}] * 5, mode="demo", region="ru")
+        api = _MockApi()
+        cfg = MonitorConfig(mode="demo", region="ru", min_profit_total=0, min_reliability=0)
+        win = QtMonitorWindow(
+            cfg,
+            Path(tmp) / "cfg.json",
+            cat,
+            api,  # type: ignore[arg-type]
+            cache,
+            credentials_path=Path(tmp) / "cred.json",
+        )
+        deals = [
+            DealResult(f"4l1r|1|{1299999 + i}||", "4l1r", "Протоцибуля", "Протоцибуля [Искл., +15]", "Артефакты", 1, 1299999 + i, 1299999.0 + i, 1601874.0, "рынок", 221782.0, 221782.0, 17.1, "1д 23ч", False, category="artefact", tier=(4, 15), sales_72h=18, order_book_count=8, reliability_score=83, reliability_label="Смело", discount_pct=21.2)
+            for i in range(7)
+        ]
+        win.populate_deals(deals)
+        assert any(isinstance(w, DealCardWidget) for w in win._deal_widgets)
+        assert any(isinstance(w, EarlierDealRowWidget) for w in win._deal_widgets)
+        assert len(win._visible_deals) == 7
+
+        win._on_deal_buy_clicked(deals[0])
+        assert len(win._visible_deals) == 6
+
+        win._on_deal_clicked(deals[1])
+        assert not win._ob_panel.isHidden()
+
+        win.switch_page("market")
+        assert win._active_page == "market"
+        win.open_item_in_market("4l1r", tier=(4, 15))
+        app.processEvents()
+        win.close()
+    print("[qt app & icon loader smoke] OK")
+
+
+def test_monitor_active_deals_priority_and_stale_history_fastpath() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog(
+            [
+                ItemInfo("wl1", "Избр", "WL", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+                ItemInfo("act1", "АктивСделка", "Act", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+                ItemInfo("cold1", "Холод", "Cold", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+                ItemInfo("no_deal", "БезСделки", "NoDeal", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+            ]
+        )
+        api = _MockApi()
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json", history_ttl_sec=60)
+        # Seed stale-but-<24h history (120s old > 60s TTL)
+        stale_ts = time.time() - 120.0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cache.set_history("no_deal", [{"amount": 1, "price": 5000, "time": now_iso}] * 5, mode="prod", region="ru", now=stale_ts)
+        cache.set_history("act1", [{"amount": 1, "price": 15000, "time": now_iso}] * 5, mode="prod", region="ru", now=stale_ts)
+        cache.mark_tradable("act1", region="ru")
+        cache.mark_tradable("cold1", region="ru")
+        cache.mark_tradable("no_deal", region="ru")
+
+        mon = AuctionMonitor(cat, api, cache, queue.Queue())  # type: ignore[arg-type]
+        mon._item_tier["act1"] = 2
+        mon._item_tier["cold1"] = 2
+
+        cfg = MonitorConfig(mode="prod", region="ru", watchlist={"wl1": None}, selected_categories=["misc"], commission_pct=5.0, min_profit_pct=5.0)
+        q_items, _, _, _ = mon._build_scan_queue(cfg, cycle_num=2, active_deal_ids={"act1"})
+        q_ids = [it.item_id for it, _ in q_items]
+        assert q_ids[0] == "wl1"
+        assert q_ids[1] == "act1"  # prioritized right after watchlist and not skipped by cold tier
+        assert "cold1" not in q_ids  # skipped on cycle 2
+
+        # _scan_one_item on no_deal with stale (<24h) history: 0 /history calls when no candidate deals!
+        api.hist_calls.clear()
+        api.get_lots = lambda reg, iid, limit=200, stop_event=None: (  # type: ignore[method-assign]
+            {"total": 1, "lots": [{"amount": 1, "buyoutPrice": 10000, "startTime": "s", "endTime": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}]}
+            if iid == "act1"
+            else {"total": 1, "lots": [{"amount": 1, "buyoutPrice": 5000, "startTime": "s", "endTime": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}]}
+        )
+        res_no = mon._scan_one_item(cat.by_id["no_deal"], is_watchlist=False, config=cfg)
+        assert res_no == []
+        assert api.hist_calls.count("no_deal") == 0
+
+        # _scan_one_item on act1 with candidate deal: confirms against fresh /history (1 call)
+        res_yes = mon._scan_one_item(cat.by_id["act1"], is_watchlist=False, config=cfg)
+        assert len(res_yes) == 1
+        assert api.hist_calls.count("act1") == 1
+
+        # Hot item with <24h stale history and no deals must NOT bypass stale fastpath
+        mon._hot_ids.add("no_deal")
+        api.hist_calls.clear()
+        res_hot = mon._scan_one_item(cat.by_id["no_deal"], is_watchlist=False, config=cfg)
+        assert res_hot == []
+        assert api.hist_calls.count("no_deal") == 0
+
+        # _fetch_lots_paginated early-stops on page 1 when >=100 buyout lots are on page 1
+        offsets_seen: list[int] = []
+
+        def _paged_lots(reg, iid, limit=200, offset=0, stop_event=None):
+            offsets_seen.append(offset)
+            if iid == "full_p1":
+                lots = [{"amount": 1, "buyoutPrice": 1000 + i} for i in range(200)]
+                return {"total": 450, "lots": lots}
+            lots = [{"amount": 1, "buyoutPrice": 0} for _ in range(195)] + [
+                {"amount": 1, "buyoutPrice": 1000 + i} for i in range(5)
+            ]
+            return {"total": 450, "lots": lots}
+
+        api.get_lots = _paged_lots  # type: ignore[method-assign]
+        offsets_seen.clear()
+        mon._fetch_lots_paginated("ru", "full_p1", max_lots=400, category="misc")
+        assert offsets_seen == [0], f"Expected early stop at page 1, got {offsets_seen}"
+
+        offsets_seen.clear()
+        mon._fetch_lots_paginated("ru", "bid_heavy", max_lots=400, category="misc")
+        assert sorted(offsets_seen) == [0, 200], f"Expected page 2 for bid-heavy page 1, got {offsets_seen}"
+    print("[monitor active deals priority & stale fastpath] OK")
+
+
 def main() -> None:
     test_catalog_parsing_and_search()
     test_analyzer_math_tiers_and_ceiling()
@@ -1714,7 +2394,7 @@ def main() -> None:
     test_disk_cache_compaction_dirty_flags_and_region_na()
     test_rate_limiter_cooldown_does_not_refill_burst()
     test_api_client_401_refresh_and_429()
-    test_monitor_prune_guards_and_no_cache_poisoning()
+    test_monitor_no_cache_poisoning()
     test_config_secret_separation_and_gui_helpers()
     test_order_book_building_and_helpers()
     test_monitor_lots_cache_and_snapshot()
@@ -1727,6 +2407,18 @@ def main() -> None:
     test_deep_history_sequential_and_sampled()
     test_chart_clustering_and_zoom()
     test_updater_and_dialog_smoke()
+    test_disk_cache_tradable_backfill_and_save_non_auction()
+    test_monitor_queue_auctionable_priority()
+    test_zero_api_classification_from_cached_history()
+    test_rate_limiter_429_dedup_and_smooth_header_pacing()
+    test_api_client_transient_network_retry()
+    test_market_view_deferred_refresh_when_inactive()
+    test_deals_category_filter()
+    test_sales_24h_metrics_sorting_and_gui()
+    test_catalog_icon_path_parsing()
+    test_deal_reliability_and_discount_metrics()
+    test_qt_app_and_icon_loader_smoke()
+    test_monitor_active_deals_priority_and_stale_history_fastpath()
     print("ALL TESTS PASSED")
 
 

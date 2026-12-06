@@ -44,7 +44,7 @@ python test_monitor.py
 
 Сборка автономного `.exe` через PyInstaller:
 ```bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed --add-data "CHANGELOG.md;." --name STALZONE-Auction-Monitor main.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --icon "assets/app_icon.ico" --add-data "CHANGELOG.md;." --add-data "assets/app_icon.ico;assets" --add-data "assets/app_icon.png;assets" --name STALZONE-Auction-Monitor main.py
 ```
 
 ## Лицензия

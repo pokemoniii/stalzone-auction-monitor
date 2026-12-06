@@ -1,6 +1,7 @@
 """Thread-safe HTTP Keep-Alive client and token-bucket rate limiter for STALZONE API."""
 
 from collections import deque
+from email.utils import parsedate_to_datetime
 import threading
 import time
 import requests
@@ -28,9 +29,9 @@ DEMO_APP_TOKEN = (
 )
 
 SPEED_PRESETS = {
-    "careful": {"label": "Осторожно", "workers": 16, "burst": 12, "initial_rps": 3.0, "max_rps": 4.0},
-    "fast": {"label": "Быстро", "workers": 36, "burst": 24, "initial_rps": 5.5, "max_rps": 6.2},
-    "auto_max": {"label": "Авто-макс", "workers": 56, "burst": 40, "initial_rps": 6.4, "max_rps": 6.65},
+    "careful": {"label": "Осторожно", "workers": 10, "burst": 8, "initial_rps": 3.8, "max_rps": 4.8},
+    "fast": {"label": "Быстро", "workers": 18, "burst": 16, "initial_rps": 6.0, "max_rps": 6.4},
+    "auto_max": {"label": "Авто-макс", "workers": 24, "burst": 24, "initial_rps": 6.5, "max_rps": 6.65},
 }
 
 
@@ -62,6 +63,9 @@ class AdaptiveRateLimiter:
         self._cooldown_until = 0.0
         self._success_streak = 0
         self._req_timestamps: deque[float] = deque()
+        self._header_cap_rps: float | None = None
+        self._first_req_ts: float | None = None
+        self._latest_reset_ms: int | None = None
         self.last_remaining: int | None = None
         self.last_limit: int | None = None
 
@@ -71,6 +75,8 @@ class AdaptiveRateLimiter:
             self.target_rps = min(self.max_rps, max(self.min_rps, initial_rps))
             self.burst = max(1.0, float(burst))
             self.tokens = min(self.tokens, self.burst)
+            self._header_cap_rps = None
+            self._latest_reset_ms = None
 
     def acquire(self, stop_event: threading.Event | None = None) -> None:
         while True:
@@ -82,19 +88,34 @@ class AdaptiveRateLimiter:
                     self._last_refill = now
                     wait_sec = self._cooldown_until - now
                 else:
+                    if self._cooldown_until > 0.0:
+                        self._cooldown_until = 0.0
+                        self._header_cap_rps = None
+                    eff_rps = (
+                        self.target_rps
+                        if self._header_cap_rps is None
+                        else min(self.target_rps, self._header_cap_rps)
+                    )
+                    eff_burst = (
+                        self.burst
+                        if self._header_cap_rps is None
+                        else min(self.burst, max(1.0, eff_rps))
+                    )
                     elapsed = max(0.0, now - self._last_refill)
                     self._last_refill = now
-                    self.tokens = min(self.burst, self.tokens + elapsed * self.target_rps)
+                    self.tokens = min(eff_burst, self.tokens + elapsed * eff_rps)
                     if self.tokens >= 1.0:
                         self.tokens -= 1.0
                         self._req_timestamps.append(now)
-                        cutoff = now - 3.0
+                        if self._first_req_ts is None:
+                            self._first_req_ts = now
+                        cutoff = now - 5.0
                         while self._req_timestamps and self._req_timestamps[0] < cutoff:
                             self._req_timestamps.popleft()
                         return
-                    wait_sec = (1.0 - self.tokens) / self.target_rps
+                    wait_sec = (1.0 - self.tokens) / eff_rps
 
-            wait_sec = max(0.005, min(wait_sec, 1.0))
+            wait_sec = max(0.005, min(wait_sec, 0.4))
             if stop_event is not None:
                 if stop_event.wait(wait_sec):
                     return
@@ -104,39 +125,85 @@ class AdaptiveRateLimiter:
     def on_success(self) -> None:
         with self._lock:
             self._success_streak += 1
-            if self._success_streak >= 10:
+            if self._success_streak >= 4:
                 self._success_streak = 0
-                self.target_rps = min(self.max_rps, self.target_rps * 1.08)
+                self.target_rps = min(self.max_rps, self.target_rps * 1.18)
 
     def on_rate_limit(self, retry_after: float | None = None) -> None:
         with self._lock:
+            now = time.monotonic()
+            already_cooling = now < self._cooldown_until
             self._success_streak = 0
-            self.target_rps = max(self.min_rps, self.target_rps * 0.5)
             self.tokens = 0.0
-            delay = max(1.0, float(retry_after)) if retry_after else 1.5
-            self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+            if not already_cooling:
+                self.target_rps = max(self.min_rps, self.target_rps * 0.5)
+            delay = max(1.0, min(65.0, float(retry_after))) if retry_after else 1.5
+            self._cooldown_until = max(self._cooldown_until, now + delay)
 
-    def on_headers(self, remaining: int | None, reset_ms: int | None, limit: int | None = None) -> None:
+    def on_headers(
+        self,
+        remaining: int | None,
+        reset_ms: int | None,
+        limit: int | None = None,
+        server_time: float | None = None,
+    ) -> None:
         with self._lock:
+            if reset_ms is not None:
+                if self._latest_reset_ms is not None and reset_ms < self._latest_reset_ms - 1000:
+                    return
+                if self._latest_reset_ms is None or reset_ms > self._latest_reset_ms + 1000:
+                    self._latest_reset_ms = reset_ms
+                    self._header_cap_rps = None
+                    self._cooldown_until = 0.0
+
+            prev_rem = self.last_remaining
             if remaining is not None:
                 self.last_remaining = remaining
             if limit is not None:
                 self.last_limit = limit
-            if remaining is not None and remaining <= 15:
-                if reset_ms is not None:
-                    delay = max(0.5, min(65.0, (reset_ms / 1000.0) - time.time()))
-                else:
-                    delay = 2.0
-                self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+
+            if prev_rem is not None and remaining is not None and remaining > prev_rem + 20:
+                self._header_cap_rps = None
+                self._cooldown_until = 0.0
+
+            time_to_reset: float | None = None
+            if reset_ms is not None:
+                now_ref = server_time if server_time is not None else time.time()
+                dt = (reset_ms / 1000.0) - now_ref
+                if 0.0 < dt <= 120.0:
+                    time_to_reset = dt
+
+            if remaining is not None:
+                if remaining <= 10:
+                    delay = max(0.5, min(65.0, time_to_reset)) if time_to_reset is not None else 2.0
+                    self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+                    self.tokens = 0.0
+                elif time_to_reset is not None and time_to_reset > 0.5:
+                    eff_limit = limit or self.last_limit or 400
+                    if remaining <= max(30, int(eff_limit * 0.20)):
+                        safe_rem = max(1.0, float(remaining - 6))
+                        self._header_cap_rps = max(self.min_rps, min(self.max_rps, safe_rem / time_to_reset))
+                    else:
+                        self._header_cap_rps = None
+
+    @property
+    def cooldown_remaining(self) -> float:
+        with self._lock:
+            return max(0.0, self._cooldown_until - time.monotonic())
 
     @property
     def current_rps(self) -> float:
         with self._lock:
             now = time.monotonic()
-            cutoff = now - 3.0
+            cutoff = now - 5.0
             while self._req_timestamps and self._req_timestamps[0] < cutoff:
                 self._req_timestamps.popleft()
-            return len(self._req_timestamps) / 3.0
+            if not self._req_timestamps:
+                self._first_req_ts = None
+                return 0.0
+            first_ts = self._first_req_ts if self._first_req_ts is not None else self._req_timestamps[0]
+            denom = min(5.0, max(1.0, now - first_ts))
+            return len(self._req_timestamps) / denom
 
 
 class StalzoneApiClient:
@@ -166,7 +233,7 @@ class StalzoneApiClient:
         )
 
         self.session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=80, pool_maxsize=80)
+        adapter = HTTPAdapter(pool_connections=48, pool_maxsize=48)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
 
@@ -241,7 +308,7 @@ class StalzoneApiClient:
         path: str,
         params: dict | None = None,
         stop_event: threading.Event | None = None,
-        timeout: int = 15,
+        timeout: float | tuple[float, float] = (4.0, 8.0),
     ) -> dict:
         for attempt in range(3):
             if stop_event is not None and stop_event.is_set():
@@ -252,16 +319,30 @@ class StalzoneApiClient:
 
             token = self._get_token()
             url = f"{self.base_url}{path}"
-            resp = self.session.get(
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                params=params,
-                timeout=timeout,
-            )
+            try:
+                resp = self.session.get(
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    params=params,
+                    timeout=timeout,
+                )
+            except requests.RequestException as exc:
+                if stop_event is not None and stop_event.is_set():
+                    return {}
+                if attempt < 2:
+                    delay = 0.35 * (attempt + 1)
+                    if stop_event is not None:
+                        if stop_event.wait(delay):
+                            return {}
+                    else:
+                        time.sleep(delay)
+                    continue
+                raise ApiError(f"Сетевая ошибка API: {exc}") from exc
 
             rem_hdr = resp.headers.get("X-RateLimit-Remaining")
             lim_hdr = resp.headers.get("X-RateLimit-Limit")
             rst_hdr = resp.headers.get("X-RateLimit-Reset")
+            date_hdr = resp.headers.get("Date")
             try:
                 rem_val = int(rem_hdr) if rem_hdr is not None else None
             except ValueError:
@@ -274,7 +355,13 @@ class StalzoneApiClient:
                 rst_val = int(rst_hdr) if rst_hdr is not None else None
             except ValueError:
                 rst_val = None
-            self.limiter.on_headers(rem_val, rst_val, lim_val)
+            server_ts: float | None = None
+            if date_hdr:
+                try:
+                    server_ts = parsedate_to_datetime(date_hdr).timestamp()
+                except Exception:
+                    server_ts = None
+            self.limiter.on_headers(rem_val, rst_val, lim_val, server_time=server_ts)
 
             if resp.status_code == 200:
                 self.limiter.on_success()
@@ -306,7 +393,12 @@ class StalzoneApiClient:
                 return {}
 
             if resp.status_code >= 500 and attempt < 2:
-                time.sleep(0.5 * (attempt + 1))
+                delay = 0.5 * (attempt + 1)
+                if stop_event is not None:
+                    if stop_event.wait(delay):
+                        return {}
+                else:
+                    time.sleep(delay)
                 continue
 
             raise ApiError(f"HTTP {resp.status_code}: {resp.text[:180]}")
@@ -343,7 +435,7 @@ class StalzoneApiClient:
         params: dict = {"limit": limit, "additional": "true"}
         if offset > 0:
             params["offset"] = offset
-        timeout = 25 if offset >= 20000 else 15
+        timeout: tuple[float, float] = (4.0, 18.0) if offset >= 20000 else (4.0, 8.0)
         return self._request_json(
             f"/{reg}/auction/{item_id}/history",
             params=params,

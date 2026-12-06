@@ -7,13 +7,15 @@ import threading
 import time
 import requests
 
+from non_auction_seed import KNOWN_NON_AUCTION_IDS
+
 
 LISTING_URLS = [
     "https://raw.githubusercontent.com/EXBO-Studio/stalzone-database/main/ru/listing.json",
     "https://raw.githubusercontent.com/EXBO-Studio/stalcraft-database/main/ru/listing.json",
 ]
 
-UNTRADABLE_STATES = {"PERSONAL_ON_GET", "PERSONAL_DROP_ON_GET"}
+UNTRADABLE_STATES = {"PERSONAL_ON_GET", "PERSONAL_DROP_ON_GET", "PERSONAL_ON_PICKUP"}
 
 CATEGORY_RU = {
     "artefact": "Артефакты",
@@ -114,6 +116,7 @@ class ItemInfo:
     category_ru: str
     color: str
     status: str
+    icon_path: str = ""
 
 
 def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
@@ -134,7 +137,7 @@ def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
 
         filename = parts[-1]
         item_id = filename[:-5] if filename.endswith(".json") else filename
-        if not item_id or item_id in seen_ids:
+        if not item_id or item_id in seen_ids or item_id in KNOWN_NON_AUCTION_IDS:
             continue
 
         status_state = entry.get("status", {}).get("state", "NONE")
@@ -157,6 +160,7 @@ def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
                 category_ru=CATEGORY_RU[category],
                 color=entry.get("color", "DEFAULT"),
                 status=status_state,
+                icon_path=str(entry.get("icon") or ""),
             )
         )
     return items

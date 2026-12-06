@@ -1015,6 +1015,7 @@ class MarketExplorerPage(tk.Frame):
         self._on_sync_config = on_sync_config
 
         self._active = False
+        self._catalog_dirty = False
         self._selected_item_id: str | None = None
         self._timeframe = "all"
         self._only_tier: tuple[int, int] | None = None
@@ -1041,7 +1042,7 @@ class MarketExplorerPage(tk.Frame):
         self._current_ob_entries: list[OrderBookEntry] = []
 
         self._build_ui()
-        self.refresh_catalog()
+        self.refresh_catalog(force=True)
 
     def _build_ui(self) -> None:
         pw = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
@@ -1465,7 +1466,8 @@ class MarketExplorerPage(tk.Frame):
     def set_active(self, active: bool) -> None:
         self._active = active
         if active:
-            self.refresh_catalog()
+            self._catalog_dirty = False
+            self.refresh_catalog(force=True)
             if self._selected_item_id:
                 self._render_item_detail()
             if self.auto_var.get():
@@ -1683,7 +1685,11 @@ class MarketExplorerPage(tk.Frame):
         if self.only_wl_var.get():
             self._render_catalog_list()
 
-    def refresh_catalog(self) -> None:
+    def refresh_catalog(self, force: bool = False) -> None:
+        if not force and not self._active:
+            self._catalog_dirty = True
+            return
+        self._catalog_dirty = False
         self._history_summary = self.cache.get_history_summary_map(mode=self.config.mode, region=self.config.region)
         counts = {k: c for k, _, c in self.catalog.category_counts()}
         total_cnt = len(self.catalog.items)

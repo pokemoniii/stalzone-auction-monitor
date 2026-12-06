@@ -1,6 +1,6 @@
 """Background multi-threaded auction monitor and config persistence."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
@@ -57,6 +57,8 @@ class MonitorConfig:
     client_id: str = ""
     client_secret: str = ""
     bearer_token: str = ""
+    min_reliability: int = 0
+    snow_enabled: bool = True
 
     def snapshot(self) -> "MonitorConfig":
         return MonitorConfig(
@@ -77,6 +79,8 @@ class MonitorConfig:
             client_id=self.client_id,
             client_secret=self.client_secret,
             bearer_token=self.bearer_token,
+            min_reliability=self.min_reliability,
+            snow_enabled=self.snow_enabled,
         )
 
     @classmethod
@@ -140,6 +144,11 @@ class MonitorConfig:
         if cfg.min_upgrade_level > cfg.max_upgrade_level:
             cfg.max_upgrade_level = cfg.min_upgrade_level
         cfg.show_common_artefacts = 0 in cfg.allowed_qualities
+        try:
+            cfg.min_reliability = max(0, min(100, int(cfg.min_reliability)))
+        except (TypeError, ValueError):
+            cfg.min_reliability = 0
+        cfg.snow_enabled = bool(cfg.snow_enabled)
 
         cred_has_secrets = False
         if cred_path.exists():
@@ -217,6 +226,39 @@ class AuctionMonitor:
         self._item_lot_sig: dict[str, tuple] = {}
         self._item_max_value: dict[str, float] = {}
         self._lots_cache: dict[tuple[str, str, str], tuple[float, int, list[dict]]] = {}
+        self._save_lock = threading.Lock()
+        self._save_in_progress = False
+        self._newly_classified_count = 0
+
+    def _save_cache_async(self) -> None:
+        with self._save_lock:
+            if self._save_in_progress:
+                return
+            self._save_in_progress = True
+
+        def _worker() -> None:
+            try:
+                self.cache.save()
+            except Exception:
+                pass
+            finally:
+                with self._save_lock:
+                    self._save_in_progress = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _note_classified(self) -> None:
+        should_flush = False
+        with self._state_lock:
+            self._newly_classified_count += 1
+            if self._newly_classified_count >= 25:
+                self._newly_classified_count = 0
+                should_flush = True
+        if should_flush:
+            try:
+                self.cache.save_non_auction()
+            except Exception:
+                pass
 
     def set_cached_lots(
         self,
@@ -297,9 +339,11 @@ class AuctionMonitor:
         self,
         config: MonitorConfig,
         cycle_num: int = 1,
+        active_deal_ids: set[str] | None = None,
     ) -> tuple[list[tuple[ItemInfo, bool]], int, int, int]:
         watchlist_items: list[tuple[ItemInfo, bool]] = []
         seen_ids: set[str] = set()
+        active_ids = set(active_deal_ids or ())
 
         for item_id in config.watchlist:
             it = self.catalog.by_id.get(item_id)
@@ -308,9 +352,12 @@ class AuctionMonitor:
                 seen_ids.add(item_id)
 
         cat_items = self.catalog.items_by_categories(config.selected_categories)
+        tradable_ids = self.cache.get_tradable_ids(region=config.region)
+        active_deal_items: list[tuple[ItemInfo, bool]] = []
         hot_items: list[tuple[ItemInfo, bool]] = []
         warm_items: list[tuple[ItemInfo, bool]] = []
         cold_items: list[tuple[ItemInfo, bool]] = []
+        unclassified_items: list[tuple[ItemInfo, bool]] = []
         skipped_dead = 0
         skipped_cold = 0
         skipped_cheap = 0
@@ -324,8 +371,19 @@ class AuctionMonitor:
             if it.item_id in seen_ids:
                 continue
             seen_ids.add(it.item_id)
+            is_active_deal = it.item_id in active_ids
+
+            if is_active_deal:
+                active_deal_items.append((it, False))
+                continue
+
             if self.cache.is_dead(it.item_id, mode=config.mode, region=config.region):
                 skipped_dead += 1
+                continue
+
+            is_verified = (config.mode != "prod") or (it.item_id in tradable_ids)
+            if not is_verified:
+                unclassified_items.append((it, False))
                 continue
 
             if cycle_num >= 2:
@@ -351,7 +409,12 @@ class AuctionMonitor:
             else:
                 cold_items.append((it, False))
 
-        return watchlist_items + hot_items + warm_items + cold_items, skipped_dead, skipped_cold, skipped_cheap
+        return (
+            watchlist_items + active_deal_items + hot_items + warm_items + cold_items + unclassified_items,
+            skipped_dead,
+            skipped_cold,
+            skipped_cheap,
+        )
 
     def _fetch_lots_paginated(
         self,
@@ -359,6 +422,7 @@ class AuctionMonitor:
         item_id: str,
         max_lots: int,
         stop_event: threading.Event | None = None,
+        category: str = "",
     ) -> dict:
         ev = stop_event if stop_event is not None else self._stop_event
         first = self.api.get_lots(region, item_id, limit=200, stop_event=ev)
@@ -369,35 +433,41 @@ class AuctionMonitor:
         if total <= len(lots) or len(lots) < 200 or max_lots <= 200:
             return first
 
+        if category:
+            buyout_p1 = [lt for lt in lots if int(lt.get("buyoutPrice") or 0) > 0]
+            if category == "artefact":
+                non_common_p1 = sum(
+                    1 for lt in buyout_p1 if int((lt.get("additional") or {}).get("qlt") or 0) > 0
+                )
+                if len(buyout_p1) >= 120 and non_common_p1 >= 60:
+                    return first
+            elif len(buyout_p1) >= 100:
+                return first
+
         offsets = list(range(200, min(total, max_lots), 200))
         if not offsets:
             return first
 
+        if len(offsets) == 1:
+            resp = self.api.get_lots(region, item_id, limit=200, offset=offsets[0], stop_event=ev)
+            if ev.is_set():
+                return {}
+            lots.extend(list(resp.get("lots") or []))
+            return {"total": total, "lots": lots}
+
         page_results: dict[int, list[dict]] = {}
-        page_errors: list[BaseException] = []
-        err_lock = threading.Lock()
-
-        def _fetch_page(off: int) -> None:
-            try:
-                resp = self.api.get_lots(region, item_id, limit=200, offset=off, stop_event=ev)
+        with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as page_pool:
+            futs = {
+                page_pool.submit(self.api.get_lots, region, item_id, limit=200, offset=off, stop_event=ev): off
+                for off in offsets
+            }
+            for fut in as_completed(futs):
+                off = futs[fut]
+                resp = fut.result()
                 page_results[off] = list(resp.get("lots") or [])
-            except BaseException as exc:
-                with err_lock:
-                    page_errors.append(exc)
-
-        threads = [threading.Thread(target=_fetch_page, args=(off,), daemon=True) for off in offsets]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
 
         if ev.is_set():
             return {}
-        if page_errors:
-            for exc in page_errors:
-                if isinstance(exc, ApiAuthError):
-                    raise exc
-            raise page_errors[0]
 
         for off in offsets:
             lots.extend(page_results.get(off, ()))
@@ -705,6 +775,22 @@ class AuctionMonitor:
 
     def _check_and_exclude_if_stale(self, item: ItemInfo, config: MonitorConfig) -> bool:
         """Check 1-item history; exclude from catalog if never sold or >90d stale."""
+        cached_any = self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
+        if cached_any:
+            stale_cached, reason_cached = is_history_stale_or_empty(cached_any, max_age_days=90)
+            if not stale_cached:
+                self.cache.mark_tradable(item.item_id, region=config.region)
+                self._note_classified()
+                return False
+            if self.cache.get_history(item.item_id, mode=config.mode, region=config.region) is not None:
+                self.cache.mark_excluded(item.item_id, reason_cached, region=config.region)
+                if self.catalog.exclude_id(item.item_id):
+                    self.event_queue.put(("catalog_updated",))
+                with self._state_lock:
+                    self._hot_ids.discard(item.item_id)
+                self._note_classified()
+                return True
+
         hist_resp = self.api.get_history(
             config.region,
             item.item_id,
@@ -721,8 +807,10 @@ class AuctionMonitor:
                 self.event_queue.put(("catalog_updated",))
             with self._state_lock:
                 self._hot_ids.discard(item.item_id)
+            self._note_classified()
             return True
         self.cache.mark_tradable(item.item_id, region=config.region)
+        self._note_classified()
         return False
 
     def _scan_one_item(
@@ -730,11 +818,16 @@ class AuctionMonitor:
         item: ItemInfo,
         is_watchlist: bool,
         config: MonitorConfig,
+        max_lots_override: int | None = None,
     ) -> list[DealResult]:
         if self._stop_event.is_set():
             return []
 
-        max_lots = 1000 if is_watchlist else 400
+        max_lots = (
+            max_lots_override
+            if max_lots_override is not None
+            else (600 if is_watchlist else (400 if item.category == "artefact" else 200))
+        )
         target_price = config.watchlist.get(item.item_id) if is_watchlist else None
         need_history = target_price is None or target_price <= 0
         cached_hist = (
@@ -743,12 +836,18 @@ class AuctionMonitor:
             else []
         )
 
+        stale_hist: list[dict] = []
+        if need_history and cached_hist is None:
+            stale_ts = self.cache.get_history_ts(item.item_id, mode=config.mode, region=config.region)
+            if stale_ts is not None and (time.time() - stale_ts) < 86400.0:
+                stale_hist = self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
+
         with self._state_lock:
             is_hot = item.item_id in self._hot_ids
 
-        # If item is already known hot/watchlist and history isn't cached, fetch both concurrently
+        # If item is already known hot/watchlist and neither fresh nor <24h history is cached, fetch both concurrently
         prefetched_hist: list[dict] | None = None
-        if need_history and cached_hist is None and (is_watchlist or is_hot):
+        if need_history and cached_hist is None and not stale_hist and (is_watchlist or is_hot):
             hist_holder: dict[str, list[dict]] = {}
             hist_errors: list[BaseException] = []
 
@@ -767,7 +866,12 @@ class AuctionMonitor:
 
             t_hist = threading.Thread(target=_fetch_hist, daemon=True)
             t_hist.start()
-            lots_resp = self._fetch_lots_paginated(config.region, item.item_id, max_lots=max_lots)
+            lots_resp = self._fetch_lots_paginated(
+                config.region,
+                item.item_id,
+                max_lots=max_lots,
+                category=item.category,
+            )
             t_hist.join()
             if self._stop_event.is_set():
                 return []
@@ -777,7 +881,12 @@ class AuctionMonitor:
                 prefetched_hist = hist_holder["prices"]
                 self.cache.set_history(item.item_id, prefetched_hist, mode=config.mode, region=config.region)
         else:
-            lots_resp = self._fetch_lots_paginated(config.region, item.item_id, max_lots=max_lots)
+            lots_resp = self._fetch_lots_paginated(
+                config.region,
+                item.item_id,
+                max_lots=max_lots,
+                category=item.category,
+            )
 
         if self._stop_event.is_set():
             return []
@@ -788,7 +897,11 @@ class AuctionMonitor:
         buyout_lots = [lt for lt in lots if int(lt.get("buyoutPrice") or 0) > 0]
 
         if total_lots > 0 or buyout_lots:
-            self.cache.mark_tradable(item.item_id, region=config.region)
+            if config.mode == "prod" and not self.cache.is_verified_tradable(item.item_id, region=config.region):
+                self.cache.mark_tradable(item.item_id, region=config.region)
+                self._note_classified()
+            elif config.mode != "prod":
+                self.cache.mark_tradable(item.item_id, region=config.region)
 
         if not buyout_lots:
             if not is_watchlist and total_lots == 0:
@@ -807,11 +920,16 @@ class AuctionMonitor:
         self.cache.unmark_dead(item.item_id, mode=config.mode, region=config.region)
 
         history_prices: list[dict] = []
+        history_known = True
+        used_stale_fastpath = False
         if need_history:
             if prefetched_hist is not None:
                 history_prices = prefetched_hist
             elif cached_hist is not None:
                 history_prices = cached_hist
+            elif stale_hist:
+                history_prices = stale_hist
+                used_stale_fastpath = True
             else:
                 hist_resp = self.api.get_history(
                     config.region,
@@ -823,6 +941,12 @@ class AuctionMonitor:
                     return []
                 history_prices = hist_resp.get("prices") or []
                 self.cache.set_history(item.item_id, history_prices, mode=config.mode, region=config.region)
+        else:
+            fresh_hist = self.cache.get_history(item.item_id, mode=config.mode, region=config.region)
+            if fresh_hist is not None:
+                history_prices = fresh_hist
+            else:
+                history_known = False
 
         deals = evaluate_lots(
             item=item,
@@ -833,7 +957,34 @@ class AuctionMonitor:
             min_profit_total=config.min_profit_total,
             target_unit_price=target_price,
             is_watchlist=is_watchlist,
+            history_known=history_known,
+            history_sampled=self.cache.is_history_sampled(item.item_id, mode=config.mode, region=config.region),
         )
+
+        # Confirm candidate deals against fresh /history when we skipped it via stale-history fastpath
+        if used_stale_fastpath and deals and not self._stop_event.is_set():
+            hist_resp = self.api.get_history(
+                config.region,
+                item.item_id,
+                limit=200,
+                stop_event=self._stop_event,
+            )
+            if self._stop_event.is_set():
+                return []
+            history_prices = hist_resp.get("prices") or []
+            self.cache.set_history(item.item_id, history_prices, mode=config.mode, region=config.region)
+            deals = evaluate_lots(
+                item=item,
+                lots=buyout_lots,
+                history_prices=history_prices,
+                commission_pct=config.commission_pct,
+                min_profit_pct=config.min_profit_pct,
+                min_profit_total=config.min_profit_total,
+                target_unit_price=target_price,
+                is_watchlist=is_watchlist,
+                history_known=history_known,
+                history_sampled=self.cache.is_history_sampled(item.item_id, mode=config.mode, region=config.region),
+            )
 
         # Update liquidity tier & max lot value for smart scheduling
         lot_sig = (
@@ -891,6 +1042,8 @@ class AuctionMonitor:
             initial_config.bearer_token,
             initial_config.speed,
         )
+        pool: ThreadPoolExecutor | None = None
+        pool_workers = 0
 
         try:
             while not self._stop_event.is_set():
@@ -915,8 +1068,19 @@ class AuctionMonitor:
 
                 preset = SPEED_PRESETS.get(config.speed, SPEED_PRESETS["auto_max"])
                 workers = int(preset["workers"])
+                if pool is None or workers != pool_workers:
+                    if pool is not None:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    pool = ThreadPoolExecutor(max_workers=workers)
+                    pool_workers = workers
 
-                items_queue, skipped_dead, skipped_cold, skipped_cheap = self._build_scan_queue(config, cycle_num)
+                items_queue, skipped_dead, skipped_cold, skipped_cheap = (
+                    self._build_scan_queue(
+                        config,
+                        cycle_num,
+                        active_deal_ids=set(deals_by_item.keys()),
+                    )
+                )
                 total = len(items_queue)
 
                 # Prune deals ONLY for unchecked categories or permanently excluded items
@@ -955,17 +1119,81 @@ class AuctionMonitor:
                 checked = 0
                 last_ui_push = 0.0
                 last_deals_push = 0.0
+                last_recheck_mono = time.monotonic()
+                item_last_scan_mono: dict[str, float] = {}
                 deals_dirty = False
+                last_item_name = items_queue[0][0].name_ru
+                max_in_flight = max(workers, workers * 2)
+                queue_iter = iter(items_queue)
+                pending: dict[Future, ItemInfo] = {}
+                recheck_futs: set[Future] = set()
 
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = {
-                        pool.submit(self._scan_one_item, it, is_wl, config): it
-                        for it, is_wl in items_queue
+                def _flush_deals_if_dirty(now_mono: float) -> None:
+                    nonlocal last_deals_push, deals_dirty
+                    if not deals_dirty or (last_deals_push > 0.0 and (now_mono - last_deals_push < 0.60)):
+                        return
+                    last_deals_push = now_mono
+                    deals_dirty = False
+                    snapshot = self._flatten_active_deals(deals_by_item)
+                    live_cfg = self._get_config_snapshot()
+                    allowed_q = set(live_cfg.allowed_qualities)
+                    visible_keys = {
+                        d.lot_key
+                        for d in snapshot
+                        if deal_matches_filters(
+                            d,
+                            allowed_qualities=allowed_q,
+                            min_upgrade=live_cfg.min_upgrade_level,
+                            max_upgrade=live_cfg.max_upgrade_level,
+                        )
                     }
-                    for fut in as_completed(futures):
+                    new_keys = visible_keys - self._seen_lot_keys
+                    if new_keys:
+                        self._seen_lot_keys.update(new_keys)
+                    self.event_queue.put(("deals_update", snapshot, len(new_keys)))
+
+                for _ in range(max_in_flight):
+                    pair = next(queue_iter, None)
+                    if pair is None:
+                        break
+                    it_0, is_wl_0 = pair
+                    pending[pool.submit(self._scan_one_item, it_0, is_wl_0, config)] = it_0
+
+                while pending and not self._stop_event.is_set():
+                    done, _ = wait(pending.keys(), timeout=0.4, return_when=FIRST_COMPLETED)
+                    now = time.monotonic()
+                    cd = float(getattr(self.api.limiter, "cooldown_remaining", 0.0))
+
+                    if not done:
+                        _flush_deals_if_dirty(now)
+                        if now - last_ui_push >= 0.35:
+                            last_ui_push = now
+                            total_active = sum(len(v) for v in deals_by_item.values())
+                            self.event_queue.put(
+                                (
+                                    "progress",
+                                    checked,
+                                    total,
+                                    skipped_dead,
+                                    total_active,
+                                    self.api.limiter.current_rps,
+                                    last_item_name,
+                                    self.api.limiter.last_remaining,
+                                    self.api.limiter.last_limit,
+                                    cd,
+                                )
+                            )
+                        continue
+
+                    for fut in done:
+                        it = pending.pop(fut)
+                        is_recheck = fut in recheck_futs
+                        if is_recheck:
+                            recheck_futs.discard(fut)
+                        last_item_name = it.name_ru
+                        item_last_scan_mono[it.item_id] = now
                         if self._stop_event.is_set():
-                            break
-                        it = futures[fut]
+                            continue
                         try:
                             deals = fut.result()
                             old_keys = [d.lot_key for d in deals_by_item.get(it.item_id, [])]
@@ -985,47 +1213,68 @@ class AuctionMonitor:
                         except Exception as exc:
                             self.event_queue.put(("status", f"Ошибка ({it.name_ru}): {exc}"))
 
-                        checked += 1
-                        now = time.monotonic()
-                        if deals_dirty and (now - last_deals_push >= 0.5):
-                            last_deals_push = now
-                            deals_dirty = False
-                            snapshot = self._flatten_active_deals(deals_by_item)
-                            live_cfg = self._get_config_snapshot()
-                            allowed_q = set(live_cfg.allowed_qualities)
-                            visible_keys = {
-                                d.lot_key
-                                for d in snapshot
-                                if deal_matches_filters(
-                                    d,
-                                    allowed_qualities=allowed_q,
-                                    min_upgrade=live_cfg.min_upgrade_level,
-                                    max_upgrade=live_cfg.max_upgrade_level,
-                                )
-                            }
-                            new_keys = visible_keys - self._seen_lot_keys
-                            if new_keys:
-                                self._seen_lot_keys.update(new_keys)
-                            self.event_queue.put(("deals_update", snapshot, len(new_keys)))
+                        if not is_recheck:
+                            checked += 1
+                            if not self._stop_event.is_set():
+                                nxt = next(queue_iter, None)
+                                if nxt is not None:
+                                    nxt_it, nxt_wl = nxt
+                                    pending[pool.submit(self._scan_one_item, nxt_it, nxt_wl, config)] = nxt_it
 
-                        if now - last_ui_push >= 0.12 or checked == total:
-                            last_ui_push = now
-                            total_active = sum(len(v) for v in deals_by_item.values())
-                            self.event_queue.put(
-                                (
-                                    "progress",
-                                    checked,
-                                    total,
-                                    skipped_dead,
-                                    total_active,
-                                    self.api.limiter.current_rps,
-                                    it.name_ru,
-                                    self.api.limiter.last_remaining,
-                                    self.api.limiter.last_limit,
+                    if self._stop_event.is_set():
+                        break
+
+                    now = time.monotonic()
+                    # Mid-cycle re-check of items currently showing deals so bought/sold lots clear quickly
+                    if cd < 0.5 and (now - last_recheck_mono >= 30.0) and deals_by_item:
+                        last_recheck_mono = now
+                        pending_ids = {p_it.item_id for p_it in pending.values()}
+                        recheck_count = 0
+                        for active_id in list(deals_by_item.keys()):
+                            if recheck_count >= 2:
+                                break
+                            if active_id in pending_ids:
+                                continue
+                            if (now - item_last_scan_mono.get(active_id, 0.0)) < 25.0:
+                                continue
+                            active_it = self.catalog.by_id.get(active_id)
+                            if active_it is not None:
+                                is_wl_act = active_id in config.watchlist
+                                rf = pool.submit(
+                                    self._scan_one_item,
+                                    active_it,
+                                    is_wl_act,
+                                    config,
+                                    max_lots_override=200,
                                 )
+                                pending[rf] = active_it
+                                recheck_futs.add(rf)
+                                item_last_scan_mono[active_id] = now
+                                recheck_count += 1
+
+                    _flush_deals_if_dirty(now)
+
+                    if now - last_ui_push >= 0.12 or checked == total:
+                        last_ui_push = now
+                        total_active = sum(len(v) for v in deals_by_item.values())
+                        self.event_queue.put(
+                            (
+                                "progress",
+                                checked,
+                                total,
+                                skipped_dead,
+                                total_active,
+                                self.api.limiter.current_rps,
+                                last_item_name,
+                                self.api.limiter.last_remaining,
+                                self.api.limiter.last_limit,
+                                cd,
                             )
+                        )
 
                 if self._stop_event.is_set():
+                    for fut in pending:
+                        fut.cancel()
                     break
 
                 cycle_deals = self._flatten_active_deals(deals_by_item)
@@ -1045,7 +1294,7 @@ class AuctionMonitor:
                 self._seen_lot_keys = current_keys
 
                 self.event_queue.put(("deals_update", cycle_deals, new_count))
-                self.cache.save()
+                self._save_cache_async()
 
                 delay = max(1, int(config.cycle_delay_sec))
                 self.event_queue.put(
@@ -1058,122 +1307,7 @@ class AuctionMonitor:
         except Exception as exc:
             self.event_queue.put(("error", f"Ошибка сканера: {exc}"))
         finally:
+            if pool is not None:
+                pool.shutdown(wait=not self._stop_event.is_set(), cancel_futures=True)
             self.cache.save()
-            self.event_queue.put(("stopped",))
-
-    def start_prune(self, config: MonitorConfig) -> None:
-        if self.is_running:
-            return
-        cfg_snap = config.snapshot()
-        if cfg_snap.mode != "prod":
-            self.event_queue.put(("status", "Отсев неаукционных доступен только в режиме Prod API."))
-            self.event_queue.put(("stopped",))
-            return
-        self._stop_event.clear()
-        self.api.configure(
-            mode=cfg_snap.mode,
-            client_id=cfg_snap.client_id,
-            client_secret=cfg_snap.client_secret,
-            bearer_token=cfg_snap.bearer_token,
-            speed=cfg_snap.speed,
-        )
-        self._thread = threading.Thread(
-            target=self._run_prune_loop,
-            args=(cfg_snap,),
-            daemon=True,
-        )
-        self._thread.start()
-
-    def _prune_one_item(self, item: ItemInfo, config: MonitorConfig) -> bool:
-        """Return True if item was permanently excluded."""
-        if self._stop_event.is_set():
-            return False
-        lots_resp = self.api.get_lots(config.region, item.item_id, limit=1, stop_event=self._stop_event)
-        if self._stop_event.is_set():
-            return False
-        if int(lots_resp.get("total", len(lots_resp.get("lots") or []))) > 0:
-            self.cache.mark_tradable(item.item_id, region=config.region)
-            return False
-
-        return self._check_and_exclude_if_stale(item, config)
-
-    def _run_prune_loop(self, config: MonitorConfig) -> None:
-        preset = SPEED_PRESETS.get(config.speed, SPEED_PRESETS["auto_max"])
-        workers = int(preset["workers"])
-        try:
-            if config.mode != "prod":
-                self.event_queue.put(("status", "Отсев неаукционных доступен только в режиме Prod API."))
-                return
-
-            if not config.selected_categories:
-                pool_items = list(self.catalog.items)
-            else:
-                pool_items = self.catalog.items_by_categories(config.selected_categories)
-
-            watchlist_ids = set(config.watchlist.keys())
-            to_check = [
-                it for it in pool_items
-                if it.item_id not in watchlist_ids
-                and not self.cache.is_excluded(it.item_id, region=config.region)
-                and not self.cache.is_verified_tradable(it.item_id, region=config.region)
-            ]
-            total = len(to_check)
-            if total == 0:
-                self.event_queue.put(("status", "Все предметы в выбранных категориях уже проверены и отсеяны."))
-                return
-
-            self.event_queue.put(("status", f"Отсев неаукционных: проверка {total} неклассифицированных предметов..."))
-            excluded_count = 0
-            checked = 0
-            last_ui_push = 0.0
-
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(self._prune_one_item, it, config): it for it in to_check}
-                for fut in as_completed(futures):
-                    if self._stop_event.is_set():
-                        break
-                    it = futures[fut]
-                    try:
-                        if fut.result():
-                            excluded_count += 1
-                    except ApiAuthError as exc:
-                        self.event_queue.put(("error", str(exc)))
-                        self._stop_event.set()
-                        break
-                    except ApiError as exc:
-                        self.event_queue.put(("status", f"API предупреждение ({it.name_ru}): {exc}"))
-                    except Exception as exc:
-                        self.event_queue.put(("status", f"Ошибка ({it.name_ru}): {exc}"))
-
-                    checked += 1
-                    if checked % 20 == 0:
-                        self.cache.save()
-                    now = time.monotonic()
-                    if now - last_ui_push >= 0.12 or checked == total:
-                        last_ui_push = now
-                        self.event_queue.put(
-                            (
-                                "progress",
-                                checked,
-                                total,
-                                excluded_count,
-                                0,
-                                self.api.limiter.current_rps,
-                                f"Отсев: {it.name_ru}",
-                                self.api.limiter.last_remaining,
-                                self.api.limiter.last_limit,
-                            )
-                        )
-
-            self.event_queue.put(
-                (
-                    "status",
-                    f"Отсев завершён: убрано {excluded_count} неаукционных, осталось {len(self.catalog.items)} торгуемых.",
-                )
-            )
-        except Exception as exc:
-            self.event_queue.put(("error", f"Ошибка отсева: {exc}"))
-        finally:
-            self.cache.save()
-            self.event_queue.put(("catalog_updated",))
             self.event_queue.put(("stopped",))

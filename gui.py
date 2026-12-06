@@ -8,6 +8,7 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
@@ -23,13 +24,17 @@ from analyzer import (
     OrderBookEntry,
     _tier_key,
     build_order_book,
+    compute_sales_24h,
     deal_matches_filters,
     format_depth_bar,
     format_item_variant,
+    format_sales_24h,
     format_time_ago,
 )
 from api_client import SPEED_PRESETS, StalzoneApiClient
 from catalog import (
+    CATEGORY_ORDER,
+    CATEGORY_RU,
     QLT_TO_RANK,
     RARITY_HEX_COLORS,
     ItemCatalog,
@@ -55,6 +60,7 @@ from updater import (
 SPEED_KEY_TO_LABEL = {k: str(v["label"]) for k, v in SPEED_PRESETS.items()}
 SPEED_LABEL_TO_KEY = {str(v["label"]): k for k, v in SPEED_PRESETS.items()}
 UPGRADE_LABELS = [f"+{i}" for i in range(MIN_UPGRADE_LEVEL, MAX_UPGRADE_LEVEL + 1)]
+CATEGORY_RU_TO_KEY = {v: k for k, v in CATEGORY_RU.items()}
 
 
 def parse_upgrade_level(raw: str, default: int = MIN_UPGRADE_LEVEL) -> int:
@@ -71,17 +77,21 @@ def filter_deals(
     deals: list[DealResult],
     *,
     query: str = "",
+    category: str = "all",
     allowed_qualities: set[int] | list[int] | tuple[int, ...] | None = None,
     min_upgrade: int = MIN_UPGRADE_LEVEL,
     max_upgrade: int = MAX_UPGRADE_LEVEL,
     catalog_by_id: dict[str, ItemInfo] | None = None,
 ) -> list[DealResult]:
-    """Filter deals by quality, enhancement range, and text query."""
+    """Filter deals by category, quality, enhancement range, and text query."""
     q = query.strip().lower()
     allowed_set = set(allowed_qualities) if allowed_qualities is not None else None
     result: list[DealResult] = []
     for d in deals:
         item = catalog_by_id.get(d.item_id) if catalog_by_id is not None else None
+        deal_cat = d.category or (item.category if item is not None else CATEGORY_RU_TO_KEY.get(d.category_ru, ""))
+        if category and category != "all" and deal_cat != category:
+            continue
         if not deal_matches_filters(
             d,
             allowed_qualities=allowed_set,
@@ -117,6 +127,19 @@ def sort_deals(deals: list[DealResult], col: str, desc: bool) -> list[DealResult
         without_iso = [d for d in deals if not d.end_time_iso]
         with_iso.sort(key=lambda d: d.end_time_iso, reverse=desc)
         return with_iso + without_iso
+    if col == "sales_24h":
+        known = [d for d in deals if d.sales_24h is not None]
+        unknown = [d for d in deals if d.sales_24h is None]
+        known.sort(
+            key=lambda d: (
+                d.sales_24h_tier if (d.is_tiered and d.sales_24h_tier is not None) else (d.sales_24h or 0),
+                d.sales_24h or 0,
+                1 if d.sales_24h_capped else 0,
+                d.profit_total,
+            ),
+            reverse=desc,
+        )
+        return known + unknown
     return sorted(deals, key=lambda d: getattr(d, col), reverse=desc)
 
 
@@ -167,12 +190,30 @@ ACCENT_RED = "#F87171"
 
 def enable_dpi_awareness() -> None:
     try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("stalzone.auction.monitor")
+    except Exception:
+        pass
+    try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         try:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def resolve_app_icon_path() -> Path | None:
+    """Locate the application .ico file in frozen or source execution mode."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "app_icon.ico")
+    candidates.append(Path(__file__).resolve().parent / "assets" / "app_icon.ico")
+    candidates.append(Path(sys.executable).resolve().parent / "assets" / "app_icon.ico")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
 def fmt_rub(val: float) -> str:
@@ -676,6 +717,8 @@ class MonitorApp:
         self._cat_vars: dict[str, tk.BooleanVar] = {}
         self._cat_cbs: dict[str, tk.Checkbutton] = {}
         self._quality_vars: dict[int, tk.BooleanVar] = {}
+        self._deals_cat_key: str = "all"
+        self._deals_cat_label_to_key: dict[str, str] = {}
         self._inspected_item_id: str | None = None
         self._inspected_item_name: str = ""
         self._inspected_tier: tuple[int, int] | None = None
@@ -689,6 +732,8 @@ class MonitorApp:
         self._ob_copy_reset_id: str | None = None
         self._active_page: str = "monitor"
         self._nav_buttons: dict[str, tuple[tk.Button, tk.Frame]] = {}
+        self._last_cat_refresh_mono: float = 0.0
+        self._cat_refresh_pending: bool = False
 
         self._setup_window_and_styles()
         self._build_top_bar()
@@ -703,6 +748,12 @@ class MonitorApp:
 
     def _setup_window_and_styles(self) -> None:
         self.root.title(f"STALZONE Auction Monitor v{APP_VERSION}")
+        icon_path = resolve_app_icon_path()
+        if icon_path is not None:
+            try:
+                self.root.iconbitmap(default=str(icon_path))
+            except Exception:
+                pass
         self.root.geometry("1360x820")
         self.root.minsize(1060, 640)
         self.root.configure(bg=BG_ROOT)
@@ -915,6 +966,19 @@ class MonitorApp:
         ttk.Button(filter_bar, text="×", width=3, command=lambda: self.deals_filter_var.set("")).pack(
             side=tk.LEFT, padx=(4, 8)
         )
+        tk.Label(filter_bar, text="Категория:", bg=BG_PANEL, fg=FG_MUTED).pack(side=tk.LEFT, padx=(0, 4))
+        self.deals_cat_var = tk.StringVar(value="Все категории (0)")
+        self.deals_cat_cb = ttk.Combobox(
+            filter_bar,
+            textvariable=self.deals_cat_var,
+            values=["Все категории (0)"],
+            width=23,
+            state="readonly",
+        )
+        self.deals_cat_cb.pack(side=tk.LEFT, padx=(0, 8))
+        self.deals_cat_cb.bind("<<ComboboxSelected>>", self._on_deals_category_changed)
+        self._refresh_deals_category_options()
+
         self.deals_count_lbl = tk.Label(filter_bar, text="Всего: 0", bg=BG_PANEL, fg=FG_MUTED)
         self.deals_count_lbl.pack(side=tk.RIGHT)
 
@@ -974,7 +1038,7 @@ class MonitorApp:
         self._update_tier_reset_btn()
 
         cols = [
-            ("display_name", "Предмет", 230, tk.W),
+            ("display_name", "Предмет", 215, tk.W),
             ("amount", "Шт", 48, tk.CENTER),
             ("buyout_price", "Выкуп", 92, tk.E),
             ("unit_buyout", "За шт", 82, tk.E),
@@ -982,6 +1046,7 @@ class MonitorApp:
             ("profit_unit", "Профит/шт", 88, tk.E),
             ("profit_total", "Профит", 94, tk.E),
             ("profit_pct", "%", 60, tk.E),
+            ("sales_24h", "Продаж/24ч", 84, tk.CENTER),
             ("end_time_str", "До конца", 72, tk.CENTER),
         ]
 
@@ -1232,12 +1297,6 @@ class MonitorApp:
         ttk.Button(btns, text="Снять", command=lambda: self._set_all_cats(False)).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(btns, text="Сброс пустых", command=self._clear_dead_cache).pack(side=tk.RIGHT)
 
-        prune_row = tk.Frame(parent, bg=BG_PANEL, padx=6)
-        prune_row.pack(fill=tk.X, pady=(0, 4))
-        self.prune_btn = ttk.Button(prune_row, text="🧹 Отсеять неаукц.", command=self._start_prune)
-        self.prune_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        ttk.Button(prune_row, text="Восстановить", command=self._restore_excluded).pack(side=tk.RIGHT)
-
         canvas = tk.Canvas(parent, bg=BG_PANEL, highlightthickness=0)
         sb = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview)
         inner = tk.Frame(canvas, bg=BG_PANEL)
@@ -1353,33 +1412,6 @@ class MonitorApp:
         self._open_api_dialog()
         return bool(self.config.bearer_token or (self.config.client_id and self.config.client_secret))
 
-    def _start_prune(self) -> None:
-        if self.monitor.is_running:
-            self.monitor.stop()
-            self.start_btn.configure(text="Остановка...")
-            return
-        self._sync_config_from_ui()
-        if self.config.mode != "prod":
-            messagebox.showinfo(
-                "Отсев неаукционных",
-                "Отсев доступен только в режиме Prod API (живой аукцион).",
-                parent=self.root,
-            )
-            return
-        if not self._ensure_prod_credentials():
-            return
-        self.start_btn.configure(text="⏹ Стоп")
-        self.prune_btn.configure(text="⏹ Остановить отсев")
-        self._update_nav_running_dot(True)
-        self.monitor.start_prune(self.config)
-
-    def _restore_excluded(self) -> None:
-        restored = self.cache.clear_excluded(region=self.config.region)
-        self.cache.save()
-        self.catalog.apply_exclusions(self.cache.get_excluded_ids(region=self.config.region))
-        self._refresh_category_labels()
-        self.status_var.set(f"Восстановлено {restored} ранее скрытых предметов (всего {len(self.catalog.items)}).")
-
     def _refresh_search_results(self) -> None:
         q = self.search_var.get()
         self._search_results = self.catalog.search(q, limit=60)
@@ -1459,6 +1491,7 @@ class MonitorApp:
             len(allowed) < len(ALL_QUALITIES)
             or min_upg > MIN_UPGRADE_LEVEL
             or max_upg < MAX_UPGRADE_LEVEL
+            or self._deals_cat_key != "all"
         )
         self.reset_tier_filters_btn.configure(state=tk.NORMAL if has_active else tk.DISABLED)
 
@@ -1493,6 +1526,7 @@ class MonitorApp:
             self.min_upgrade_var.set(f"+{MIN_UPGRADE_LEVEL}")
         if hasattr(self, "max_upgrade_var"):
             self.max_upgrade_var.set(f"+{MAX_UPGRADE_LEVEL}")
+        self._deals_cat_key = "all"
         self.config.allowed_qualities = list(ALL_QUALITIES)
         self.config.show_common_artefacts = True
         self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
@@ -1611,6 +1645,35 @@ class MonitorApp:
             self._sort_desc = col != "display_name"
         self._render_deals()
 
+    def _refresh_deals_category_options(self) -> None:
+        if not hasattr(self, "deals_cat_cb"):
+            return
+        counts: dict[str, int] = {}
+        for d in self.deals:
+            item = self.catalog.by_id.get(d.item_id)
+            cat_key = d.category or (item.category if item is not None else CATEGORY_RU_TO_KEY.get(d.category_ru, ""))
+            if cat_key:
+                counts[cat_key] = counts.get(cat_key, 0) + 1
+
+        all_lbl = f"Все категории ({len(self.deals)})"
+        values = [all_lbl]
+        label_to_key = {all_lbl: "all"}
+        selected_lbl = all_lbl
+        for cat_key in CATEGORY_ORDER:
+            lbl = f"{CATEGORY_RU[cat_key]} ({counts.get(cat_key, 0)})"
+            values.append(lbl)
+            label_to_key[lbl] = cat_key
+            if cat_key == self._deals_cat_key:
+                selected_lbl = lbl
+
+        self._deals_cat_label_to_key = label_to_key
+        self.deals_cat_cb.configure(values=values)
+        self.deals_cat_var.set(selected_lbl)
+
+    def _on_deals_category_changed(self, _event=None) -> None:
+        self._deals_cat_key = self._deals_cat_label_to_key.get(self.deals_cat_var.get(), "all")
+        self._render_deals()
+
     def _render_deals(self) -> None:
         selected_key = None
         cur_sel = self.tree.selection()
@@ -1622,12 +1685,14 @@ class MonitorApp:
             except ValueError:
                 pass
 
+        self._refresh_deals_category_options()
         self.deals = sort_deals(self.deals, self._sort_col, self._sort_desc)
         allowed, min_upg, max_upg = self._current_tier_filters()
         q = self.deals_filter_var.get().strip() if hasattr(self, "deals_filter_var") else ""
         self._visible_deals = filter_deals(
             self.deals,
             query=q,
+            category=self._deals_cat_key,
             allowed_qualities=allowed,
             min_upgrade=min_upg,
             max_upgrade=max_upg,
@@ -1635,6 +1700,7 @@ class MonitorApp:
         )
         filters_active = (
             bool(q)
+            or self._deals_cat_key != "all"
             or len(allowed) < len(ALL_QUALITIES)
             or min_upg > MIN_UPGRADE_LEVEL
             or max_upg < MAX_UPGRADE_LEVEL
@@ -1651,6 +1717,12 @@ class MonitorApp:
             tags = resolve_deal_tags(d, self.catalog.by_id.get(d.item_id))
 
             mkt_txt = f"{fmt_rub(d.market_unit)} ({d.market_source})"
+            sales_txt = format_sales_24h(
+                d.sales_24h,
+                d.sales_24h_tier,
+                is_tiered=d.is_tiered,
+                capped=d.sales_24h_capped,
+            )
             iid = str(idx)
             if selected_key is not None and d.lot_key == selected_key:
                 new_sel_iid = iid
@@ -1667,6 +1739,7 @@ class MonitorApp:
                     f"+{fmt_rub(d.profit_unit)}",
                     f"+{fmt_rub(d.profit_total)} ₽",
                     f"{d.profit_pct:+.1f}%",
+                    sales_txt,
                     d.end_time_str,
                 ),
                 tags=tags,
@@ -1959,6 +2032,41 @@ class MonitorApp:
         if summary.market_unit is not None:
             src = f" ({summary.market_source})" if summary.market_source else ""
             parts.append(f"Рынок: {fmt_rub(summary.market_unit)}{src}")
+
+        has_history = bool(prices) or (
+            self.cache.get_history_ts(item_id, mode=self.config.mode, region=self.config.region) is not None
+        )
+        if has_history:
+            total_24h, by_tier_24h, is_capped, has_nonzero_hist_tier = compute_sales_24h(
+                prices,
+                history_sampled=self.cache.is_history_sampled(
+                    item_id,
+                    mode=self.config.mode,
+                    region=self.config.region,
+                ),
+            )
+            if only_tier is not None:
+                has_nonzero_lot_tier = any(
+                    _tier_key(lt.get("additional")) != (0, 0) for lt in lots if isinstance(lt, dict)
+                )
+                is_tiered = (
+                    (item is not None and item.category == "artefact")
+                    or only_tier != (0, 0)
+                    or has_nonzero_hist_tier
+                    or has_nonzero_lot_tier
+                )
+                sales_txt = format_sales_24h(
+                    total_24h,
+                    by_tier_24h.get(only_tier, 0),
+                    is_tiered=is_tiered,
+                    capped=is_capped,
+                )
+            else:
+                sales_txt = format_sales_24h(total_24h, is_tiered=False, capped=is_capped)
+        else:
+            sales_txt = "—"
+        parts.append(f"Продаж/24ч: {sales_txt}")
+
         parts.append(f"Обновлено: {datetime.fromtimestamp(ts).strftime('%H:%M:%S')}")
 
         self.ob_stats_lbl.configure(text=" | ".join(parts), fg=FG_MUTED)
@@ -1998,27 +2106,20 @@ class MonitorApp:
 
     def _poll_events(self) -> None:
         cat_dirty = False
+        stopped_seen = False
+        latest_progress = None
+        latest_deals = None
+        total_new_deals = 0
+
         try:
             while True:
                 ev = self.event_queue.get_nowait()
                 kind = ev[0]
                 if kind == "progress":
-                    _, checked, total, skipped, found, rps, cur_name, rem, lim = ev
-                    pct = (checked / max(1, total)) * 100.0
-                    self.progress["value"] = pct
-                    rl_txt = f" | Лимит: {rem}/{lim}" if rem is not None and lim is not None else ""
-                    self.status_var.set(
-                        f"Проверено {checked}/{total} (пустых: {skipped}) | "
-                        f"~{rps:.1f} запр/с{rl_txt} | Найдено: {found} | {cur_name}"
-                    )
+                    latest_progress = ev
                 elif kind == "deals_update":
-                    _, deals, new_count = ev
-                    self.populate_deals(deals)
-                    if new_count > 0 and self.config.sound_enabled:
-                        try:
-                            winsound.MessageBeep(winsound.MB_OK)
-                        except Exception:
-                            pass
+                    latest_deals = ev[1]
+                    total_new_deals += int(ev[2])
                 elif kind == "catalog_updated":
                     cat_dirty = True
                 elif kind == "status":
@@ -2027,13 +2128,52 @@ class MonitorApp:
                     self.status_var.set(f"Ошибка: {ev[1]}")
                     messagebox.showerror("Ошибка API", ev[1], parent=self.root)
                 elif kind == "stopped":
+                    stopped_seen = True
                     self.start_btn.configure(text="▶ Старт")
-                    self.prune_btn.configure(text="🧹 Отсеять неаукц.")
                     self._update_nav_running_dot(False)
         except queue.Empty:
             pass
+
+        if latest_deals is not None:
+            self.populate_deals(latest_deals)
+            if total_new_deals > 0 and self.config.sound_enabled:
+                try:
+                    winsound.MessageBeep(winsound.MB_OK)
+                except Exception:
+                    pass
+
+        if latest_progress is not None:
+            checked = latest_progress[1]
+            total = latest_progress[2]
+            skipped = latest_progress[3]
+            found = latest_progress[4]
+            rps = latest_progress[5]
+            cur_name = latest_progress[6]
+            rem = latest_progress[7]
+            lim = latest_progress[8]
+            cd = float(latest_progress[9]) if len(latest_progress) > 9 else 0.0
+            pct = (checked / max(1, total)) * 100.0
+            self.progress["value"] = pct
+            rl_txt = f" | Лимит: {rem}/{lim}" if rem is not None and lim is not None else ""
+            if cd >= 0.5:
+                self.status_var.set(
+                    f"Проверено {checked}/{total} | Пауза лимита {cd:.0f}с{rl_txt} | Найдено: {found} | {cur_name}"
+                )
+            else:
+                self.status_var.set(
+                    f"Проверено {checked}/{total} (пустых: {skipped}) | "
+                    f"~{rps:.1f} запр/с{rl_txt} | Найдено: {found} | {cur_name}"
+                )
+
         if cat_dirty:
-            self._refresh_category_labels()
+            self._cat_refresh_pending = True
+        if self._cat_refresh_pending:
+            now_mono = time.monotonic()
+            if stopped_seen or (now_mono - self._last_cat_refresh_mono >= 1.0):
+                self._cat_refresh_pending = False
+                self._last_cat_refresh_mono = now_mono
+                self._refresh_category_labels()
+
         self.root.after(100, self._poll_events)
 
     def _on_close(self) -> None:
