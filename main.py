@@ -52,7 +52,15 @@ def main() -> None:
     )
 
     root = tk.Tk()
-    app = MonitorApp(root, config, CONFIG_PATH, catalog, api, cache)
+    app = MonitorApp(
+        root,
+        config,
+        CONFIG_PATH,
+        catalog,
+        api,
+        cache,
+        check_updates_on_start=not args.smoke_test,
+    )
 
     if args.smoke_test:
         sample_deals = [

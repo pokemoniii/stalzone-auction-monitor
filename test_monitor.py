@@ -39,7 +39,16 @@ from catalog import (
     resolve_quality_level,
     resolve_rarity_tier,
 )
-from gui import MonitorApp, filter_deals, parse_target_price, parse_upgrade_level, resolve_deal_tags, resolve_order_book_tags, sort_deals
+from gui import (
+    MonitorApp,
+    UpdateDialog,
+    filter_deals,
+    parse_target_price,
+    parse_upgrade_level,
+    resolve_deal_tags,
+    resolve_order_book_tags,
+    sort_deals,
+)
 from market_view import (
     cluster_chart_points,
     compute_chart_points,
@@ -51,6 +60,21 @@ from market_view import (
     sort_sales_records,
 )
 from monitor import AuctionMonitor, MonitorConfig
+from updater import (
+    APP_VERSION,
+    ReleaseInfo,
+    UpdateCheckResult,
+    build_windows_updater_script,
+    check_for_updates,
+    clean_pyinstaller_env,
+    download_release_asset,
+    format_releases_changelog,
+    is_newer_version,
+    load_local_changelog,
+    parse_releases_payload,
+    parse_version,
+    select_windows_asset,
+)
 
 
 def test_catalog_parsing_and_search() -> None:
@@ -1496,6 +1520,186 @@ def test_chart_clustering_and_zoom() -> None:
     print("[chart clustering & zoom] OK")
 
 
+def test_updater_and_dialog_smoke() -> None:
+    import tkinter as tk
+
+    # Version parsing & comparison
+    assert parse_version("v1.1.0") == (1, 1, 0)
+    assert parse_version("1.10.2-beta") == (1, 10, 2)
+    assert parse_version("invalid") == (0,)
+    assert is_newer_version("1.1.0", "1.0.0") is True
+    assert is_newer_version("v1.10.0", "1.2.0") is True
+    assert is_newer_version("1.1", "1.1.0") is False
+    assert is_newer_version("1.0.9", "1.1.0") is False
+
+    # Asset selection & releases parsing (draft/prerelease skipped, newest first)
+    name, url, size = select_windows_asset(
+        [
+            {"name": "other.exe", "browser_download_url": "https://ex/other.exe", "size": 100},
+            {"name": "STALZONE-Auction-Monitor.exe", "browser_download_url": "https://ex/main.exe", "size": 200},
+        ]
+    )
+    assert (name, url, size) == ("STALZONE-Auction-Monitor.exe", "https://ex/main.exe", 200)
+
+    payload = [
+        {
+            "tag_name": "v1.0.0",
+            "name": "v1.0.0",
+            "body": "Initial release",
+            "html_url": "https://github.com/ex/1.0.0",
+            "published_at": "2026-12-05T10:00:00Z",
+            "draft": False,
+            "prerelease": False,
+            "assets": [{"name": "STALZONE-Auction-Monitor.exe", "browser_download_url": "https://ex/1.0.exe", "size": 50}],
+        },
+        {
+            "tag_name": "v1.2.0-rc1",
+            "draft": False,
+            "prerelease": True,
+            "assets": [],
+        },
+        {
+            "tag_name": "v1.1.0",
+            "name": "STALZONE Auction Monitor v1.1.0",
+            "body": "Auto-updater + Changelog",
+            "html_url": "https://github.com/ex/1.1.0",
+            "published_at": "2026-12-06T03:00:00Z",
+            "draft": False,
+            "prerelease": False,
+            "assets": [{"name": "STALZONE-Auction-Monitor.exe", "browser_download_url": "https://ex/1.1.exe", "size": 60}],
+        },
+    ]
+    rels = parse_releases_payload(payload)
+    assert [r.tag for r in rels] == ["v1.1.0", "v1.0.0"]
+    cl_txt = format_releases_changelog(rels)
+    assert "STALZONE Auction Monitor v1.1.0 (2026-12-06)" in cl_txt
+    assert "Auto-updater + Changelog" in cl_txt
+    assert "1.1.0" in load_local_changelog()
+
+    # check_for_updates with fake Session
+    class _Resp:
+        def __init__(self, status_code: int, data=None, headers=None, chunks=None):
+            self.status_code = status_code
+            self._data = data
+            self.headers = headers or {}
+            self._chunks = chunks or []
+
+        def json(self):
+            return self._data
+
+        def iter_content(self, chunk_size: int = 65536):
+            for c in self._chunks:
+                yield c
+
+    class _FakeSess:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def get(self, *args, **kwargs):
+            return self._resp
+
+        def close(self):
+            pass
+
+    res_new = check_for_updates("1.0.0", session=_FakeSess(_Resp(200, payload)))
+    assert res_new.has_update is True
+    assert res_new.latest is not None and res_new.latest.tag == "v1.1.0"
+
+    res_same = check_for_updates("1.1.0", session=_FakeSess(_Resp(200, payload)))
+    assert res_same.has_update is False
+
+    try:
+        check_for_updates("1.0.0", session=_FakeSess(_Resp(403, {})))
+        assert False, "Expected RuntimeError on 403"
+    except RuntimeError as exc:
+        assert "403" in str(exc)
+
+    # download_release_asset: valid MZ, size mismatch, invalid header, cancel
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        valid_bytes = b"MZ" + b"\x00" * 100
+        progress_calls: list[tuple[int, int]] = []
+        out = download_release_asset(
+            "https://ex/app.exe",
+            tmp_dir / "app.exe",
+            expected_size=len(valid_bytes),
+            on_progress=lambda d, t: progress_calls.append((d, t)),
+            session=_FakeSess(
+                _Resp(200, headers={"Content-Length": str(len(valid_bytes))}, chunks=[valid_bytes[:40], valid_bytes[40:]])
+            ),
+        )
+        assert out.exists() and out.read_bytes() == valid_bytes
+        assert progress_calls[-1] == (len(valid_bytes), len(valid_bytes))
+
+        # Invalid MZ header -> raises and removes .part
+        bad_dest = tmp_dir / "bad.exe"
+        try:
+            download_release_asset(
+                "https://ex/bad.exe",
+                bad_dest,
+                session=_FakeSess(_Resp(200, chunks=[b"<!DOCTYPE html>"])),
+            )
+            assert False, "Expected RuntimeError on non-MZ"
+        except RuntimeError:
+            pass
+        assert not bad_dest.exists()
+        assert not (tmp_dir / "bad.exe.part").exists()
+
+        # Size mismatch -> raises
+        try:
+            download_release_asset(
+                "https://ex/sz.exe",
+                tmp_dir / "sz.exe",
+                expected_size=999,
+                session=_FakeSess(_Resp(200, chunks=[valid_bytes])),
+            )
+            assert False, "Expected RuntimeError on size mismatch"
+        except RuntimeError:
+            pass
+
+        # Cancel event
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        try:
+            download_release_asset(
+                "https://ex/c.exe",
+                tmp_dir / "c.exe",
+                cancel_event=cancel_ev,
+                session=_FakeSess(_Resp(200, chunks=[valid_bytes])),
+            )
+            assert False, "Expected RuntimeError on cancel"
+        except RuntimeError:
+            pass
+
+    # Windows updater script & PyInstaller env cleanup
+    bat = build_windows_updater_script(Path(r"C:\100%App\app.exe"), Path(r"C:\100%App\app.update.exe"), 4321)
+    assert "4321" in bat
+    assert "100%%App" in bat
+    assert 'move /y "%NEWFILE%" "%TARGET%"' in bat
+    assert 'start "" "%TARGET%"' in bat
+
+    cleaned_env = clean_pyinstaller_env({"PATH": "C:\\Windows", "_MEIPASS": "C:\\temp\\mei", "TCL_LIBRARY": "x"})
+    assert cleaned_env == {"PATH": "C:\\Windows"}
+
+    # UpdateDialog GUI smoke test
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        dlg_up = UpdateDialog(root, initial_result=res_new)
+        assert str(dlg_up.check_btn.cget("state")) == "normal"
+        assert str(dlg_up.download_btn.cget("state")) == "normal"
+        assert "1.1.0" in dlg_up.changelog_text.get("1.0", tk.END)
+        dlg_up._on_close()
+
+        dlg_cur = UpdateDialog(root, initial_result=res_same)
+        assert str(dlg_cur.download_btn.cget("state")) == "disabled"
+        dlg_cur._on_close()
+    finally:
+        root.destroy()
+
+    print("[updater & dialog smoke] OK")
+
+
 def main() -> None:
     test_catalog_parsing_and_search()
     test_analyzer_math_tiers_and_ceiling()
@@ -1522,6 +1726,7 @@ def main() -> None:
     test_merge_history_and_cache_meta()
     test_deep_history_sequential_and_sampled()
     test_chart_clustering_and_zoom()
+    test_updater_and_dialog_smoke()
     print("ALL TESTS PASSED")
 
 

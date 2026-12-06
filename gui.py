@@ -3,8 +3,10 @@
 import ctypes
 from datetime import datetime
 import math
+import os
 from pathlib import Path
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -37,6 +39,17 @@ from catalog import (
 )
 from market_view import MarketExplorerPage
 from monitor import AuctionMonitor, MonitorConfig
+from updater import (
+    APP_VERSION,
+    GITHUB_RELEASES_PAGE,
+    UpdateCheckResult,
+    apply_windows_exe_update,
+    check_for_updates,
+    download_release_asset,
+    format_releases_changelog,
+    is_frozen_exe,
+    load_local_changelog,
+)
 
 
 SPEED_KEY_TO_LABEL = {k: str(v["label"]) for k, v in SPEED_PRESETS.items()}
@@ -297,6 +310,338 @@ class ApiSettingsDialog(tk.Toplevel):
         self.destroy()
 
 
+class UpdateDialog(tk.Toplevel):
+    """Modal dialog for checking GitHub Releases, downloading updates, and viewing Changelog."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        *,
+        initial_result: UpdateCheckResult | None = None,
+        on_result=None,
+        on_restart_requested=None,
+        download_dir: Path | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Обновления и Changelog")
+        self.configure(bg=BG_PANEL)
+        self.geometry("640x520")
+        self.minsize(520, 420)
+        self.transient(parent)
+        self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._on_result = on_result
+        self._on_restart_requested = on_restart_requested
+        self._download_dir = download_dir
+        self._result: UpdateCheckResult | None = initial_result
+        self._cancel_event = threading.Event()
+        self._busy = False
+
+        # Top info card
+        info_card = tk.Frame(self, bg=BG_ROOT, padx=12, pady=10)
+        info_card.pack(fill=tk.X, padx=12, pady=(12, 8))
+
+        ver_row = tk.Frame(info_card, bg=BG_ROOT)
+        ver_row.pack(fill=tk.X)
+        tk.Label(
+            ver_row,
+            text=f"Текущая версия: v{APP_VERSION}",
+            bg=BG_ROOT,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        gh_link = tk.Label(
+            ver_row,
+            text="GitHub Releases ↗",
+            bg=BG_ROOT,
+            fg="#60A5FA",
+            cursor="hand2",
+            font=("Segoe UI", 9, "underline"),
+        )
+        gh_link.pack(side=tk.RIGHT)
+        gh_link.bind("<Button-1>", lambda _e: webbrowser.open(GITHUB_RELEASES_PAGE))
+
+        self.latest_lbl = tk.Label(
+            info_card,
+            text="Последняя на GitHub: не проверялось",
+            bg=BG_ROOT,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.latest_lbl.pack(fill=tk.X, pady=(4, 2))
+
+        self.status_lbl = tk.Label(
+            info_card,
+            text="Нажмите «Проверить обновления» для поиска новой версии на GitHub.",
+            bg=BG_ROOT,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.status_lbl.pack(fill=tk.X, pady=(2, 6))
+
+        self.progress = ttk.Progressbar(info_card, mode="determinate", maximum=100)
+        self.progress.pack(fill=tk.X)
+
+        # Action buttons row (two main update buttons + Close)
+        btn_row = tk.Frame(self, bg=BG_PANEL)
+        btn_row.pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        self.check_btn = ttk.Button(
+            btn_row,
+            text="↻ Проверить обновления",
+            command=self._start_check,
+        )
+        self.check_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.download_btn = ttk.Button(
+            btn_row,
+            text="⬇ Скачать и обновить",
+            style="Accent.TButton",
+            command=self._start_download,
+            state=tk.DISABLED,
+        )
+        self.download_btn.pack(side=tk.LEFT)
+
+        ttk.Button(btn_row, text="Закрыть", command=self._on_close).pack(side=tk.RIGHT)
+
+        # Changelog header & text area
+        cl_header = tk.Frame(self, bg=BG_PANEL)
+        cl_header.pack(fill=tk.X, padx=12, pady=(0, 4))
+        tk.Label(
+            cl_header,
+            text="История изменений (Changelog)",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        self.changelog_source_lbl = tk.Label(
+            cl_header,
+            text="Локальный",
+            bg=BG_INPUT,
+            fg=FG_MUTED,
+            padx=6,
+            pady=1,
+            font=("Segoe UI", 8),
+        )
+        self.changelog_source_lbl.pack(side=tk.RIGHT)
+
+        cl_wrap = tk.Frame(self, bg=BG_ROOT)
+        cl_wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+
+        self.changelog_text = tk.Text(
+            cl_wrap,
+            bg=BG_ROOT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief=tk.FLAT,
+            wrap=tk.WORD,
+            padx=10,
+            pady=8,
+            font=("Consolas", 9),
+        )
+        cl_sb = ttk.Scrollbar(cl_wrap, orient=tk.VERTICAL, command=self.changelog_text.yview)
+        self.changelog_text.configure(yscrollcommand=cl_sb.set)
+        self.changelog_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        cl_sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.changelog_text.tag_configure("heading", foreground=ACCENT_YELLOW, font=("Consolas", 10, "bold"))
+        self.changelog_text.tag_configure("subheading", foreground=ACCENT_GREEN, font=("Consolas", 9, "bold"))
+        self.changelog_text.tag_configure("body", foreground=FG_TEXT, font=("Consolas", 9))
+
+        self._set_changelog_text(load_local_changelog(), source="Локальный")
+        if initial_result is not None:
+            self._apply_check_result(initial_result)
+
+    def _set_changelog_text(self, text: str, *, source: str) -> None:
+        self.changelog_source_lbl.configure(text=source)
+        self.changelog_text.configure(state=tk.NORMAL)
+        self.changelog_text.delete("1.0", tk.END)
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("# ") or stripped.startswith("## ") or stripped.startswith("==="):
+                tag = "heading"
+            elif stripped.startswith("### "):
+                tag = "subheading"
+            else:
+                tag = "body"
+            self.changelog_text.insert(tk.END, line + "\n", tag)
+        self.changelog_text.configure(state=tk.DISABLED)
+
+    def _apply_check_result(self, result: UpdateCheckResult) -> None:
+        self._result = result
+        latest = result.latest
+        if latest is None:
+            self.latest_lbl.configure(text="Последняя на GitHub: релизы не найдены", fg=FG_MUTED)
+            self.status_lbl.configure(text="На GitHub пока нет опубликованных релизов.", fg=FG_MUTED)
+            self.download_btn.configure(text="⬇ Скачать и обновить", state=tk.DISABLED)
+            return
+
+        date_str = latest.published_at[:10] if latest.published_at else "—"
+        self.latest_lbl.configure(text=f"Последняя на GitHub: v{latest.version} ({date_str})", fg=FG_TEXT)
+
+        gh_changelog = format_releases_changelog(result.releases)
+        if gh_changelog.strip():
+            self._set_changelog_text(gh_changelog, source="GitHub Releases")
+
+        if result.has_update:
+            if latest.asset_url:
+                btn_lbl = (
+                    f"⬇ Скачать и обновить (v{latest.version})"
+                    if is_frozen_exe()
+                    else f"⬇ Скачать v{latest.version}"
+                )
+                self.download_btn.configure(text=btn_lbl, state=tk.NORMAL)
+            else:
+                self.download_btn.configure(text="🌐 Открыть релиз на GitHub", state=tk.NORMAL)
+            self.status_lbl.configure(text=f"Доступна новая версия v{latest.version}!", fg=ACCENT_GREEN)
+        else:
+            self.download_btn.configure(text="⬇ Скачать и обновить", state=tk.DISABLED)
+            self.status_lbl.configure(text="У вас установлена последняя версия.", fg=ACCENT_GREEN)
+
+    def _start_check(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.check_btn.configure(state=tk.DISABLED)
+        self.download_btn.configure(state=tk.DISABLED)
+        self.progress["value"] = 0
+        self.status_lbl.configure(text="Проверка обновлений на GitHub...", fg=ACCENT_YELLOW)
+
+        def _worker() -> None:
+            res: UpdateCheckResult | None = None
+            err: str | None = None
+            try:
+                res = check_for_updates(APP_VERSION)
+            except Exception as exc:
+                err = str(exc)
+
+            def _done() -> None:
+                if not self.winfo_exists():
+                    return
+                self._busy = False
+                self.check_btn.configure(state=tk.NORMAL)
+                if err is not None:
+                    self.status_lbl.configure(text=f"Ошибка проверки: {err}", fg=ACCENT_RED)
+                elif res is not None:
+                    self._apply_check_result(res)
+                    if self._on_result is not None:
+                        self._on_result(res)
+
+            try:
+                self.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _start_download(self) -> None:
+        if self._busy or self._result is None or self._result.latest is None:
+            return
+        latest = self._result.latest
+        if not latest.asset_url:
+            webbrowser.open(latest.html_url or GITHUB_RELEASES_PAGE)
+            return
+
+        if is_frozen_exe():
+            cur_exe = Path(sys.executable).resolve()
+            dest = cur_exe.with_name(f"{cur_exe.stem}.update.exe")
+        else:
+            base = self._download_dir or (Path(__file__).resolve().parent / "updates")
+            dest = base / (latest.asset_name or "STALZONE-Auction-Monitor.exe")
+
+        self._busy = True
+        self._cancel_event.clear()
+        self.check_btn.configure(state=tk.DISABLED)
+        self.download_btn.configure(state=tk.DISABLED)
+        self.progress["value"] = 0
+        self.status_lbl.configure(text="Подключение к GitHub для скачивания...", fg=ACCENT_YELLOW)
+
+        def _on_progress(downloaded: int, total: int) -> None:
+            def _ui() -> None:
+                if not self.winfo_exists():
+                    return
+                mb_done = downloaded / (1024 * 1024)
+                if total > 0:
+                    pct = min(100.0, (downloaded / total) * 100.0)
+                    mb_tot = total / (1024 * 1024)
+                    self.progress["value"] = pct
+                    self.status_lbl.configure(
+                        text=f"Скачивание... {mb_done:.1f} / {mb_tot:.1f} МБ ({pct:.0f}%)",
+                        fg=ACCENT_YELLOW,
+                    )
+                else:
+                    self.status_lbl.configure(text=f"Скачивание... {mb_done:.1f} МБ", fg=ACCENT_YELLOW)
+
+            try:
+                self.after(0, _ui)
+            except Exception:
+                pass
+
+        def _worker() -> None:
+            err: str | None = None
+            saved_path: Path | None = None
+            try:
+                saved_path = download_release_asset(
+                    latest.asset_url,
+                    dest,
+                    expected_size=latest.asset_size,
+                    on_progress=_on_progress,
+                    cancel_event=self._cancel_event,
+                )
+            except Exception as exc:
+                err = str(exc)
+
+            def _done() -> None:
+                if not self.winfo_exists():
+                    return
+                self._busy = False
+                self.check_btn.configure(state=tk.NORMAL)
+                if err is not None:
+                    self.download_btn.configure(state=tk.NORMAL)
+                    self.status_lbl.configure(text=f"Ошибка скачивания: {err}", fg=ACCENT_RED)
+                    return
+
+                self.progress["value"] = 100
+                if is_frozen_exe() and saved_path is not None:
+                    try:
+                        apply_windows_exe_update(saved_path)
+                    except Exception as exc:
+                        self.download_btn.configure(state=tk.NORMAL)
+                        self.status_lbl.configure(text=f"Ошибка запуска установщика: {exc}", fg=ACCENT_RED)
+                        return
+                    self.status_lbl.configure(text="Обновление скачано. Перезапуск...", fg=ACCENT_GREEN)
+                    self.destroy()
+                    if self._on_restart_requested is not None:
+                        self._on_restart_requested()
+                elif saved_path is not None:
+                    self.download_btn.configure(state=tk.NORMAL)
+                    self.status_lbl.configure(text=f"Скачано: {saved_path}", fg=ACCENT_GREEN)
+                    if messagebox.askyesno(
+                        "Обновление скачано",
+                        f"Файл сохранён:\n{saved_path}\n\nОткрыть папку с загруженным файлом?",
+                        parent=self,
+                    ):
+                        try:
+                            os.startfile(str(saved_path.parent))
+                        except Exception:
+                            pass
+
+            try:
+                self.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_close(self) -> None:
+        self._cancel_event.set()
+        self.destroy()
+
+
 class MonitorApp:
     """Main application window for STALZONE Auction Monitor."""
 
@@ -309,6 +654,7 @@ class MonitorApp:
         api: StalzoneApiClient,
         cache: DiskCache,
         credentials_path: str | Path | None = None,
+        check_updates_on_start: bool = False,
     ) -> None:
         self.root = root
         self.config = config
@@ -319,6 +665,7 @@ class MonitorApp:
         self.cache = cache
         self.event_queue: queue.Queue = queue.Queue()
         self.monitor = AuctionMonitor(catalog, api, cache, self.event_queue)
+        self._update_check_result: UpdateCheckResult | None = None
 
         self.deals: list[DealResult] = []
         self._visible_deals: list[DealResult] = []
@@ -351,9 +698,11 @@ class MonitorApp:
         self._bind_shortcuts()
         self.switch_page("monitor")
         self._poll_events()
+        if check_updates_on_start:
+            self.root.after(1500, self._start_silent_update_check)
 
     def _setup_window_and_styles(self) -> None:
-        self.root.title("STALZONE Auction Monitor")
+        self.root.title(f"STALZONE Auction Monitor v{APP_VERSION}")
         self.root.geometry("1360x820")
         self.root.minsize(1060, 640)
         self.root.configure(bg=BG_ROOT)
@@ -472,6 +821,12 @@ class MonitorApp:
         reg_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_config_from_ui())
 
         ttk.Button(right_ctrl, text="⚙ API", command=self._open_api_dialog).pack(side=tk.LEFT, padx=(10, 0))
+        self.update_btn = ttk.Button(
+            right_ctrl,
+            text=f"v{APP_VERSION}",
+            command=self._open_update_dialog,
+        )
+        self.update_btn.pack(side=tk.LEFT, padx=(6, 0))
 
     def _build_main_panes(self) -> None:
         self.page_container = tk.Frame(self.root, bg=BG_ROOT)
@@ -1191,6 +1546,47 @@ class MonitorApp:
             self.monitor.update_config(self.config)
 
         dlg = ApiSettingsDialog(self.root, self.config, self.api, _on_dialog_save)
+        self.root.wait_window(dlg)
+
+    def _on_update_check_result(self, result: UpdateCheckResult) -> None:
+        self._update_check_result = result
+        if hasattr(self, "update_btn"):
+            if result.has_update and result.latest is not None:
+                self.update_btn.configure(
+                    text=f"⬆ v{result.latest.version}",
+                    style="Accent.TButton",
+                )
+            else:
+                self.update_btn.configure(
+                    text=f"v{APP_VERSION}",
+                    style="TButton",
+                )
+
+    def _start_silent_update_check(self) -> None:
+        def _worker() -> None:
+            try:
+                res = check_for_updates(APP_VERSION)
+            except Exception:
+                return
+
+            def _apply() -> None:
+                if self.root.winfo_exists():
+                    self._on_update_check_result(res)
+
+            try:
+                self.root.after(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_update_dialog(self) -> None:
+        dlg = UpdateDialog(
+            self.root,
+            initial_result=self._update_check_result,
+            on_result=self._on_update_check_result,
+            on_restart_requested=self._on_close,
+        )
         self.root.wait_window(dlg)
 
     def _toggle_monitor(self) -> None:

@@ -15,6 +15,7 @@
   - Ленивая загрузка `/history`: история продаж запрашивается только при наличии активных лотов с выкупом и кэшируется на диск.
   - Авто-отсев пустых и неторгуемых позиций (`data/dead_cache.json`, `data/non_auction.json`) и кнопка «Сброс пустых».
 - **Честный расчёт выгоды:** медиана реальных продаж с анти-RMT фильтрацией аномалий, учётом качества и заточки (`qlt`/`ptn`) и комиссии аукциона (по умолчанию 5%).
+- **Обновления с GitHub и Changelog:** кнопка версии в верхней панели позволяет проверить новые релизы на GitHub, скачать и установить обновление в два клика, а также просмотреть историю изменений ([CHANGELOG.md](CHANGELOG.md)).
 - **Удобство:** сортировка по любому столбцу, копирование названия предмета в буфер обмена двойным кликом, звуковое оповещение о новых выгодных лотах.
 
 ## Запуск
@@ -43,7 +44,7 @@ python test_monitor.py
 
 Сборка автономного `.exe` через PyInstaller:
 ```bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name STALZONE-Auction-Monitor main.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --add-data "CHANGELOG.md;." --name STALZONE-Auction-Monitor main.py
 ```
 
 ## Лицензия
