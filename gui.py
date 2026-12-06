@@ -52,6 +52,7 @@ from updater import (
     check_for_updates,
     download_release_asset,
     format_releases_changelog,
+    get_update_staging_path,
     is_frozen_exe,
     load_local_changelog,
 )
@@ -589,7 +590,7 @@ class UpdateDialog(tk.Toplevel):
 
         if is_frozen_exe():
             cur_exe = Path(sys.executable).resolve()
-            dest = cur_exe.with_name(f"{cur_exe.stem}.update.exe")
+            dest = get_update_staging_path(cur_exe)
         else:
             base = self._download_dir or (Path(__file__).resolve().parent / "updates")
             dest = base / (latest.asset_name or "STALZONE-Auction-Monitor.exe")
@@ -1619,7 +1620,7 @@ class MonitorApp:
             self.root,
             initial_result=self._update_check_result,
             on_result=self._on_update_check_result,
-            on_restart_requested=self._on_close,
+            on_restart_requested=self._restart_for_update,
         )
         self.root.wait_window(dlg)
 
@@ -2175,6 +2176,11 @@ class MonitorApp:
                 self._refresh_category_labels()
 
         self.root.after(100, self._poll_events)
+
+    def _restart_for_update(self) -> None:
+        self._on_close()
+        if is_frozen_exe():
+            os._exit(0)
 
     def _on_close(self) -> None:
         self._ob_stop_event.set()

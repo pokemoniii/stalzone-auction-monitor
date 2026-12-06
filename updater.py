@@ -1,26 +1,39 @@
 """GitHub Releases auto-updater and changelog utilities for STALZONE Auction Monitor."""
 
+import ctypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Callable
 
 import requests
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 GITHUB_REPO = "pokemoniii/stalzone-auction-monitor"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 EXPECTED_ASSET_NAME = "STALZONE-Auction-Monitor.exe"
 
-EMBEDDED_CHANGELOG = """# Changelog
+EMBEDDED_CHANGELOG = r"""# Changelog
 
 Все заметные изменения в **STALZONE Auction Monitor** документируются в этом файле.
+
+## [2.0.2] - 2026-12-06
+
+### Исправлено
+- Исправлено наложение элементов при сужении окна и открытой боковой панели «Категории и Избранное»: карточки сделок (`DealCardWidget`) и строки «РАНЕЕ» (`EarlierDealRowWidget`) автоматически переходят в аккуратный двухстрочный режим на узкой ширине, а длинные названия и бейджи корректно обрезаются без наезда на колонки цен и прибыли.
+- Панель фильтров переведена на адаптивную раскладку с переносом строк (`FlowLayout`): кнопки выбора региона (`RU/EU/NA/SEA`), поиск, категории и сортировка больше не сжимаются и не перекрывают друг друга; адаптированы заголовок стакана, боковая панель категорий и вкладка «Рынок и история», минимальная ширина окна снижена до `880px`.
+- Полностью переработан механизм автообновления `.exe` на Windows: загрузка перенесена во временную директорию `%TEMP%\stalzone_update_<pid>` (без мусорных `.update.exe` рядом с приложением), реализована атомарная замена запущенного `.exe` «на месте» (in-place NTFS swap) с PowerShell-установщиком (и `.bat`-фолбэком), ожиданием родительского и дочернего процессов PyInstaller и корректным завершением перед перезапуском.
+
+### Улучшено
+- Расширена очистка переменных окружения PyInstaller (`_PYI_*`, `_MEI*`, `QT_*`, `PYSIDE_*`, записи `_MEIPASS` в `PATH`) при перезапуске после обновления и добавлена автоочистка устаревших файлов обновлений при старте приложения.
 
 ## [2.0.1] - 2026-12-06
 
@@ -329,66 +342,504 @@ def is_frozen_exe() -> bool:
 
 def clean_pyinstaller_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a copy of *env* stripped of PyInstaller onefile environment variables."""
-    cleaned = dict(os.environ if env is None else env)
-    for key in _PYI_ENV_KEYS:
-        cleaned.pop(key, None)
+    source = os.environ if env is None else env
+    meipass_raw = source.get("_MEIPASS") if env is not None else (source.get("_MEIPASS") or getattr(sys, "_MEIPASS", None))
+    norm_mei = os.path.normcase(os.path.abspath(str(meipass_raw))) if meipass_raw else None
+
+    cleaned: dict[str, str] = {}
+    for key, val in source.items():
+        if key in _PYI_ENV_KEYS or key.startswith("_PYI_") or key.startswith("_MEI"):
+            continue
+        if norm_mei and (
+            key.startswith("QT_")
+            or key.startswith("PYSIDE_")
+            or key in ("PYTHONHOME", "PYTHONPATH")
+        ):
+            if norm_mei in os.path.normcase(str(val)):
+                continue
+        if key.upper() == "PATH" and norm_mei:
+            parts = str(val).split(os.pathsep)
+            kept: list[str] = []
+            for part in parts:
+                if not part:
+                    continue
+                norm_part = os.path.normcase(os.path.abspath(part))
+                if norm_part == norm_mei or norm_part.startswith(norm_mei + os.sep):
+                    continue
+                kept.append(part)
+            cleaned[key] = os.pathsep.join(kept)
+            continue
+        cleaned[key] = val
     return cleaned
 
 
-def build_windows_updater_script(current_exe: Path, new_exe: Path, pid: int) -> str:
+def get_update_staging_path(current_exe: Path, pid: int | None = None) -> Path:
+    """Return a %TEMP% staging path for downloading an update with the same filename."""
+    resolved_pid = os.getpid() if pid is None else pid
+    return Path(tempfile.gettempdir()) / f"stalzone_update_{resolved_pid}" / Path(current_exe).name
+
+
+def cleanup_stale_update_files(current_exe: Path | None = None) -> list[Path]:
+    """Remove leftover update artifacts next to the executable, returning deleted paths."""
+    cur = Path(sys.executable).resolve() if current_exe is None else Path(current_exe).resolve()
+    cur_norm = os.path.normcase(str(cur))
+    candidates = [
+        cur.with_name(f"{cur.stem}.update.exe"),
+        cur.with_name(f"{cur.stem}.update.exe.part"),
+        cur.with_name(f".{cur.name}.old"),
+        cur.with_name(f".{cur.name}.new"),
+    ]
+    removed: list[Path] = []
+    for cand in candidates:
+        try:
+            if not cand.exists():
+                continue
+            if os.path.normcase(str(cand.resolve())) == cur_norm:
+                continue
+            cand.unlink()
+            removed.append(cand)
+        except OSError:
+            continue
+    return removed
+
+
+def _get_process_image_path(pid: int) -> Path | None:
+    """Return the full executable path for *pid* on Windows, or None on failure."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return None
+    try:
+        buf_len = ctypes.c_ulong(32768)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))
+        if not ok or not buf.value:
+            return None
+        return Path(buf.value)
+    except Exception:
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def collect_self_process_pids(current_exe: Path, pid: int | None = None) -> list[int]:
+    """Collect PIDs of the current process (and PyInstaller parent bootloader if applicable)."""
+    resolved_pid = os.getpid() if pid is None else int(pid)
+    pids = [resolved_pid]
+    if pid is None and sys.platform == "win32":
+        try:
+            ppid = os.getppid()
+        except Exception:
+            ppid = 0
+        if ppid > 0 and ppid != resolved_pid:
+            parent_img = _get_process_image_path(ppid)
+            if parent_img is not None:
+                try:
+                    if os.path.normcase(str(parent_img.resolve())) == os.path.normcase(str(current_exe.resolve())):
+                        pids.append(ppid)
+                except OSError:
+                    pass
+    return pids
+
+
+def _set_windows_hidden(path: Path, hidden: bool) -> None:
+    """Best-effort set or clear the Windows FILE_ATTRIBUTE_HIDDEN flag on *path*."""
+    if sys.platform != "win32":
+        return
+    FILE_ATTRIBUTE_HIDDEN = 0x02
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+    try:
+        kernel32 = ctypes.windll.kernel32
+        attrs = kernel32.GetFileAttributesW(str(path))
+        if attrs == INVALID_FILE_ATTRIBUTES:
+            return
+        if hidden:
+            new_attrs = attrs | FILE_ATTRIBUTE_HIDDEN
+        else:
+            new_attrs = attrs & ~FILE_ATTRIBUTE_HIDDEN
+            if new_attrs == 0:
+                new_attrs = FILE_ATTRIBUTE_NORMAL
+        kernel32.SetFileAttributesW(str(path), new_attrs)
+    except Exception:
+        pass
+
+
+def _try_swap_exe_in_place(
+    current_exe: Path,
+    new_exe: Path,
+    pid: int,
+    stage_dir: Path | None,
+) -> Path | None:
+    """Swap *current_exe* with *new_exe* while running (NTFS allows renaming running exes).
+
+    Returns the backup path of the old executable to be deleted after exit, or None if
+    the in-place swap could not be completed and deferred replacement should be used.
+    """
+    try:
+        if os.path.normcase(str(current_exe.resolve())) == os.path.normcase(str(new_exe.resolve())):
+            return None
+    except OSError:
+        return None
+    if not current_exe.exists() or not new_exe.exists():
+        return None
+
+    same_drive = bool(
+        current_exe.drive
+        and new_exe.drive
+        and os.path.normcase(current_exe.drive) == os.path.normcase(new_exe.drive)
+    )
+
+    if same_drive:
+        backup_dir = stage_dir if stage_dir is not None else Path(tempfile.gettempdir())
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        old_backup = backup_dir / f"{current_exe.stem}.old_{pid}{current_exe.suffix}"
+        try:
+            os.replace(current_exe, old_backup)
+        except OSError:
+            return None
+
+        moved_new = False
+        for _ in range(5):
+            try:
+                os.replace(new_exe, current_exe)
+                moved_new = True
+                break
+            except OSError:
+                time.sleep(0.2)
+
+        if not moved_new:
+            try:
+                if not current_exe.exists() and old_backup.exists():
+                    os.replace(old_backup, current_exe)
+            except OSError:
+                pass
+            return None
+        return old_backup
+
+    # Different drives: stage copy inside current_exe.parent, then swap atomically
+    old_backup = current_exe.with_name(f".{current_exe.name}.old")
+    tmp_copy = current_exe.with_name(f".{current_exe.name}.new")
+    try:
+        shutil.copy2(new_exe, tmp_copy)
+        os.replace(current_exe, old_backup)
+        _set_windows_hidden(old_backup, True)
+        os.replace(tmp_copy, current_exe)
+        _set_windows_hidden(current_exe, False)
+        try:
+            new_exe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return old_backup
+    except OSError:
+        try:
+            if tmp_copy.exists():
+                tmp_copy.unlink()
+        except OSError:
+            pass
+        try:
+            if not current_exe.exists() and old_backup.exists():
+                os.replace(old_backup, current_exe)
+                _set_windows_hidden(current_exe, False)
+        except OSError:
+            pass
+        return None
+
+
+def _ps_quote(value: str | Path) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_windows_updater_ps1(
+    current_exe: Path,
+    new_exe: Path,
+    wait_pids: list[int],
+    *,
+    already_swapped: bool = False,
+    cleanup_paths: list[Path] | None = None,
+    stage_dir: Path | None = None,
+    relaunch: bool = True,
+) -> str:
+    """Build a PowerShell script that waits for *wait_pids*, swaps/cleans files, and relaunches."""
+    pid_list = ", ".join(str(int(p)) for p in (wait_pids or [os.getpid()]))
+    target_q = _ps_quote(current_exe)
+    new_q = _ps_quote(new_exe)
+    work_dir_q = _ps_quote(current_exe.parent)
+    legacy_upd_q = _ps_quote(current_exe.with_name(f"{current_exe.stem}.update.exe"))
+    legacy_part_q = _ps_quote(current_exe.with_name(f"{current_exe.stem}.update.exe.part"))
+    cleanup_q_items = ", ".join(_ps_quote(p) for p in (cleanup_paths or []))
+    stage_q = _ps_quote(stage_dir) if stage_dir is not None else "''"
+
+    lines = [
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        f"$target = {target_q}",
+        f"$newFile = {new_q}",
+        f"$workDir = {work_dir_q}",
+        f"$waitPids = @({pid_list})",
+        "$deadline = (Get-Date).AddSeconds(45)",
+        "while ((Get-Date) -lt $deadline) {",
+        "    $alive = $false",
+        "    foreach ($p in $waitPids) {",
+        "        if (Get-Process -Id $p -ErrorAction SilentlyContinue) { $alive = $true; break }",
+        "    }",
+        "    if (-not $alive) { break }",
+        "    Start-Sleep -Milliseconds 250",
+        "}",
+    ]
+
+    if not already_swapped:
+        lines.extend(
+            [
+                "$swapOk = $false",
+                "$swapDeadline = (Get-Date).AddSeconds(60)",
+                "while ((Get-Date) -lt $swapDeadline) {",
+                "    try {",
+                "        Move-Item -LiteralPath $newFile -Destination $target -Force -ErrorAction Stop",
+                "        $swapOk = $true",
+                "        break",
+                "    } catch {",
+                "        try {",
+                "            [System.IO.File]::Copy($newFile, $target, $true)",
+                "            Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue",
+                "            $swapOk = $true",
+                "            break",
+                "        } catch {",
+                "            Start-Sleep -Milliseconds 350",
+                "        }",
+                "    }",
+                "}",
+            ]
+        )
+    else:
+        lines.append("$swapOk = $true")
+
+    if cleanup_q_items:
+        lines.extend(
+            [
+                f"$cleanupPaths = @({cleanup_q_items})",
+                "foreach ($cp in $cleanupPaths) {",
+                "    if (-not $cp) { continue }",
+                "    $cDeadline = (Get-Date).AddSeconds(30)",
+                "    while ((Get-Date) -lt $cDeadline) {",
+                "        if (-not (Test-Path -LiteralPath $cp)) { break }",
+                "        Remove-Item -LiteralPath $cp -Force -ErrorAction SilentlyContinue",
+                "        if (-not (Test-Path -LiteralPath $cp)) { break }",
+                "        Start-Sleep -Milliseconds 300",
+                "    }",
+                "}",
+            ]
+        )
+
+    lines.extend(
+        [
+            f"foreach ($leg in @({legacy_upd_q}, {legacy_part_q})) {{",
+            "    if ($leg -and ($leg.ToLowerInvariant() -ne $target.ToLowerInvariant())) {",
+            "        if (Test-Path -LiteralPath $leg) {",
+            "            Remove-Item -LiteralPath $leg -Force -ErrorAction SilentlyContinue",
+            "        }",
+            "    }",
+            "}",
+        ]
+    )
+
+    if stage_dir is not None:
+        lines.extend(
+            [
+                f"$stageDir = {stage_q}",
+                "if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {",
+                "    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue",
+                "}",
+            ]
+        )
+
+    if relaunch:
+        lines.extend(
+            [
+                "if (Test-Path -LiteralPath $target) {",
+                "    Start-Process -FilePath $target -WorkingDirectory $workDir",
+                "}",
+            ]
+        )
+
+    lines.append("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def build_windows_updater_script(
+    current_exe: Path,
+    new_exe: Path,
+    pid: int,
+    *,
+    wait_pids: list[int] | None = None,
+    already_swapped: bool = False,
+    cleanup_paths: list[Path] | None = None,
+    stage_dir: Path | None = None,
+) -> str:
     """Build a Windows .bat script that waits for *pid*, replaces *current_exe*, and relaunches it."""
     cur_esc = str(current_exe).replace("%", "%%")
     new_esc = str(new_exe).replace("%", "%%")
+    legacy_upd = str(current_exe.with_name(f"{current_exe.stem}.update.exe")).replace("%", "%%")
+    legacy_part = str(current_exe.with_name(f"{current_exe.stem}.update.exe.part")).replace("%", "%%")
+    pids_to_wait = wait_pids or [pid]
+
     lines = [
         "@echo off",
         "chcp 65001 >nul",
         "setlocal",
         f'set "TARGET={cur_esc}"',
         f'set "NEWFILE={new_esc}"',
-        "set /a TRIES=0",
-        ":wait_pid",
-        f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
-        "if not errorlevel 1 (",
-        "    set /a TRIES+=1",
-        "    if %TRIES% GEQ 30 goto do_move",
-        "    timeout /t 1 /nobreak >nul",
-        "    goto wait_pid",
-        ")",
-        ":do_move",
-        "set /a MTRIES=0",
-        ":move_loop",
-        'move /y "%NEWFILE%" "%TARGET%" >nul 2>&1',
-        "if errorlevel 1 (",
-        "    set /a MTRIES+=1",
-        "    if %MTRIES% GEQ 15 goto end_fail",
-        "    timeout /t 1 /nobreak >nul",
-        "    goto move_loop",
-        ")",
-        'start "" "%TARGET%"',
-        ":end_fail",
-        'del "%~f0" >nul 2>&1',
     ]
+
+    for idx, wpid in enumerate(pids_to_wait):
+        lines.extend(
+            [
+                f"set /a TRIES_{idx}=0",
+                f":wait_pid_{idx}",
+                f'"%SystemRoot%\\System32\\tasklist.exe" /NH /FI "PID eq {int(wpid)}" 2>nul | "%SystemRoot%\\System32\\findstr.exe" /R "\\<{int(wpid)}\\>" >nul',
+                "if not errorlevel 1 (",
+                f"    set /a TRIES_{idx}+=1",
+                f"    if %TRIES_{idx}% GEQ 45 goto after_wait_{idx}",
+                "    ping -n 2 127.0.0.1 >nul",
+                f"    goto wait_pid_{idx}",
+                ")",
+                f":after_wait_{idx}",
+            ]
+        )
+
+    if not already_swapped:
+        lines.extend(
+            [
+                "set /a MTRIES=0",
+                ":move_loop",
+                'move /y "%NEWFILE%" "%TARGET%" >nul 2>&1',
+                "if errorlevel 1 (",
+                "    set /a MTRIES+=1",
+                "    if %MTRIES% GEQ 45 goto end_fail",
+                "    ping -n 2 127.0.0.1 >nul",
+                "    goto move_loop",
+                ")",
+            ]
+        )
+
+    for cp in cleanup_paths or []:
+        cp_esc = str(cp).replace("%", "%%")
+        lines.append(f'del /f /q "{cp_esc}" >nul 2>&1')
+
+    if os.path.normcase(legacy_upd) != os.path.normcase(cur_esc):
+        lines.append(f'del /f /q "{legacy_upd}" >nul 2>&1')
+    lines.append(f'del /f /q "{legacy_part}" >nul 2>&1')
+
+    if stage_dir is not None:
+        stage_esc = str(stage_dir).replace("%", "%%")
+        lines.append(f'rmdir /s /q "{stage_esc}" >nul 2>&1')
+
+    lines.extend(
+        [
+            'start "" "%TARGET%"',
+            ":end_fail",
+            'del "%~f0" >nul 2>&1',
+        ]
+    )
     return "\r\n".join(lines) + "\r\n"
+
+
+def _resolve_powershell_exe() -> Path | None:
+    sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    candidate = sys_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if candidate.is_file():
+        return candidate
+    found = shutil.which("powershell.exe")
+    return Path(found) if found else None
+
+
+def _is_temp_stage_dir(path: Path) -> bool:
+    if not path.name.startswith("stalzone_update_"):
+        return False
+    try:
+        temp_root = os.path.normcase(str(Path(tempfile.gettempdir()).resolve()))
+        parent_norm = os.path.normcase(str(path.parent.resolve()))
+        return parent_norm == temp_root
+    except OSError:
+        return False
 
 
 def apply_windows_exe_update(
     new_exe: Path,
     current_exe: Path | None = None,
     pid: int | None = None,
+    *,
+    relaunch: bool = True,
+    allow_in_place_swap: bool = True,
 ) -> Path:
-    """Write and launch a detached Windows .bat updater to swap the running .exe and restart."""
+    """Swap the running .exe (in-place when possible), clean up old files, and restart."""
     resolved_cur = Path(sys.executable).resolve() if current_exe is None else Path(current_exe).resolve()
-    resolved_pid = os.getpid() if pid is None else pid
-    bat_path = Path(tempfile.gettempdir()) / f"stalzone_updater_{resolved_pid}.bat"
-    script = build_windows_updater_script(resolved_cur, Path(new_exe).resolve(), resolved_pid)
-    with open(bat_path, "w", encoding="utf-8", newline="") as f:
-        f.write(script)
+    resolved_new = Path(new_exe).resolve()
+    resolved_pid = os.getpid() if pid is None else int(pid)
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    # Collect PIDs before any rename so parent image path comparison remains accurate
+    wait_pids = collect_self_process_pids(resolved_cur, pid=pid)
+    stage_dir = resolved_new.parent if _is_temp_stage_dir(resolved_new.parent) else None
+
+    old_backup: Path | None = None
+    if allow_in_place_swap:
+        old_backup = _try_swap_exe_in_place(resolved_cur, resolved_new, resolved_pid, stage_dir)
+
+    already_swapped = old_backup is not None
+    cleanup_paths = [old_backup] if old_backup is not None else []
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    ps_exe = _resolve_powershell_exe()
+
+    if ps_exe is not None:
+        script_path = Path(tempfile.gettempdir()) / f"stalzone_updater_{resolved_pid}.ps1"
+        script_text = build_windows_updater_ps1(
+            resolved_cur,
+            resolved_new,
+            wait_pids,
+            already_swapped=already_swapped,
+            cleanup_paths=cleanup_paths,
+            stage_dir=stage_dir,
+            relaunch=relaunch,
+        )
+        with open(script_path, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(script_text)
+        cmd = [
+            str(ps_exe),
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+        ]
+    else:
+        script_path = Path(tempfile.gettempdir()) / f"stalzone_updater_{resolved_pid}.bat"
+        script_text = build_windows_updater_script(
+            resolved_cur,
+            resolved_new,
+            resolved_pid,
+            wait_pids=wait_pids,
+            already_swapped=already_swapped,
+            cleanup_paths=cleanup_paths,
+            stage_dir=stage_dir,
+        )
+        with open(script_path, "w", encoding="utf-8", newline="") as f:
+            f.write(script_text)
+        comspec = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+        cmd = [comspec, "/c", str(script_path)]
+
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        cmd,
         env=clean_pyinstaller_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=flags,
         close_fds=True,
     )
-    return bat_path
+    return script_path

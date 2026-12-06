@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import queue
+import sys
 import tempfile
 import threading
 import time
@@ -66,11 +67,15 @@ from updater import (
     APP_VERSION,
     ReleaseInfo,
     UpdateCheckResult,
+    apply_windows_exe_update,
+    build_windows_updater_ps1,
     build_windows_updater_script,
     check_for_updates,
     clean_pyinstaller_env,
+    cleanup_stale_update_files,
     download_release_asset,
     format_releases_changelog,
+    get_update_staging_path,
     is_newer_version,
     load_local_changelog,
     parse_releases_payload,
@@ -1710,6 +1715,107 @@ def test_updater_and_dialog_smoke() -> None:
     cleaned_env = clean_pyinstaller_env({"PATH": "C:\\Windows", "_MEIPASS": "C:\\temp\\mei", "TCL_LIBRARY": "x"})
     assert cleaned_env == {"PATH": "C:\\Windows"}
 
+    # Staging path lives in %TEMP%, never next to the running exe with .update.exe suffix
+    staged = get_update_staging_path(Path(r"C:\MyFolder\MyApp.exe"), pid=777)
+    assert staged.name == "MyApp.exe"
+    assert staged.parent.name == "stalzone_update_777"
+    assert staged.parent.parent.resolve() == Path(tempfile.gettempdir()).resolve()
+
+    # Stale update artifact cleanup
+    with tempfile.TemporaryDirectory() as tmp_c:
+        c_dir = Path(tmp_c)
+        main_exe = c_dir / "MyApp.exe"
+        upd_exe = c_dir / "MyApp.update.exe"
+        upd_part = c_dir / "MyApp.update.exe.part"
+        old_dot = c_dir / ".MyApp.exe.old"
+        new_dot = c_dir / ".MyApp.exe.new"
+        for p in (main_exe, upd_exe, upd_part, old_dot, new_dot):
+            p.write_bytes(b"x")
+        removed = cleanup_stale_update_files(main_exe)
+        assert len(removed) == 4
+        assert [p.name for p in c_dir.iterdir()] == ["MyApp.exe"]
+        # Never deletes itself if current_exe happens to be named *.update.exe
+        upd_exe.write_bytes(b"self")
+        assert cleanup_stale_update_files(upd_exe) == []
+        assert upd_exe.exists()
+
+    # Extended clean_pyinstaller_env: strips _PYI_*, _MEI*, _MEIPASS PATH entries, QT_* pointing inside _MEIPASS
+    ext_env = clean_pyinstaller_env(
+        {
+            "PATH": r"C:\temp\mei\bin;C:\Windows\System32;C:\temp\mei",
+            "_MEIPASS": r"C:\temp\mei",
+            "_PYI_CUSTOM": "1",
+            "_MEI12345": "1",
+            "QT_PLUGIN_PATH": r"C:\temp\mei\PySide6\plugins",
+            "KEEP_VAR": "ok",
+        }
+    )
+    assert ext_env == {"PATH": r"C:\Windows\System32", "KEEP_VAR": "ok"}
+
+    # PowerShell script builder sanity check
+    ps1_text = build_windows_updater_ps1(
+        Path(r"C:\Игры & Тест (100%)\app'1.exe"),
+        Path(r"C:\Temp\stalzone_update_1\app'1.exe"),
+        [111, 222],
+        already_swapped=False,
+        relaunch=False,
+    )
+    assert "app''1.exe" in ps1_text
+    assert "111, 222" in ps1_text
+
+    # Real end-to-end Windows self-update tests (in-place NTFS swap + deferred fallback)
+    if sys.platform == "win32":
+        import shutil
+        import subprocess
+        import time
+
+        for allow_in_place in (True, False):
+            with tempfile.TemporaryDirectory() as tmp_e2e:
+                e2e_root = Path(tmp_e2e)
+                app_dir = e2e_root / "Игры & Тест (100%)"
+                app_dir.mkdir(parents=True)
+                live_exe = app_dir / "STALZONE-Auction-Monitor.exe"
+                legacy_upd = app_dir / "STALZONE-Auction-Monitor.update.exe"
+                legacy_upd.write_bytes(b"LEGACY_STALE")
+
+                shutil.copy2(sys.executable, live_exe)
+                proc = subprocess.Popen([str(live_exe), "-c", "import time; time.sleep(1.0)"])
+                try:
+                    staged_exe = get_update_staging_path(live_exe, pid=proc.pid)
+                    staged_exe.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sys.executable, staged_exe)
+                    with open(staged_exe, "ab") as f:
+                        f.write(b"UPDATED_V2")
+
+                    script_path = apply_windows_exe_update(
+                        staged_exe,
+                        current_exe=live_exe,
+                        pid=proc.pid,
+                        relaunch=False,
+                        allow_in_place_swap=allow_in_place,
+                    )
+
+                    if allow_in_place:
+                        assert live_exe.read_bytes().endswith(b"UPDATED_V2")
+                        assert not staged_exe.exists()
+
+                    proc.wait(timeout=15)
+                    deadline = time.monotonic() + 20.0
+                    while time.monotonic() < deadline:
+                        if not script_path.exists() and not staged_exe.parent.exists() and not legacy_upd.exists():
+                            break
+                        time.sleep(0.2)
+
+                    assert [p.name for p in app_dir.iterdir()] == ["STALZONE-Auction-Monitor.exe"]
+                    assert live_exe.read_bytes().endswith(b"UPDATED_V2")
+                    assert not staged_exe.parent.exists()
+                    assert not script_path.exists()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    shutil.rmtree(Path(tempfile.gettempdir()) / f"stalzone_update_{proc.pid}", ignore_errors=True)
+
     # UpdateDialog GUI smoke test
     root = tk.Tk()
     root.withdraw()
@@ -2327,6 +2433,106 @@ def test_qt_app_and_icon_loader_smoke() -> None:
     print("[qt app & icon loader smoke] OK")
 
 
+def test_qt_responsive_layout_no_overlap() -> None:
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import DealCardWidget, EarlierDealRowWidget, QtMonitorWindow
+
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog(
+            [
+                ItemInfo("y1q9", "Рюкзак «Хелбой-У» длинное название", "Backpack", "backpacks", "Рюкзаки и сумки", "RANK_STALKER", "NONE"),
+                ItemInfo("4l1r", "Нервяк", "Nervyak", "artefact", "Артефакты", "DEFAULT", "NONE"),
+            ]
+        )
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cache.set_history("4l1r", [{"amount": 1, "price": 1794250, "time": now_iso, "additional": {"qlt": 3, "ptn": 15}}] * 5, mode="demo", region="ru")
+        api = _MockApi()
+        cfg = MonitorConfig(mode="demo", region="ru", min_profit_total=0, min_reliability=0)
+        win = QtMonitorWindow(
+            cfg,
+            Path(tmp) / "cfg.json",
+            cat,
+            api,  # type: ignore[arg-type]
+            cache,
+            credentials_path=Path(tmp) / "cred.json",
+        )
+        deals = [
+            DealResult(
+                f"4l1r|1|{1550000 + i}||",
+                "4l1r" if i % 2 else "y1q9",
+                "Нервяк" if i % 2 else "Рюкзак «Хелбой-У» очень длинное название",
+                "Нервяк [Редкий, +15] (ролл 98%)",
+                "Артефакты" if i % 2 else "Рюкзаки и сумки",
+                1 if i % 2 else 3,
+                1550000 + i * 1000,
+                1550000.0 + i * 1000,
+                1794250.0,
+                "рынок",
+                154537.0,
+                154537.0,
+                10.0,
+                "1д 2ч",
+                i == 0,
+                category="artefact" if i % 2 else "backpacks",
+                tier=(3, 15) if i % 2 else (2, 0),
+                sales_72h=18,
+                order_book_count=8,
+                reliability_score=99,
+                reliability_label="Смело",
+                discount_pct=27.6,
+            )
+            for i in range(8)
+        ]
+        win.show()
+        win.populate_deals(deals)
+        win._drawer_btn.click()
+        win._on_deal_clicked(deals[0])
+        app.processEvents()
+
+        for w_size, h_size in ((960, 820), (1024, 900)):
+            win.resize(w_size, h_size)
+            app.processEvents()
+
+            fb_rect = win._filter_bar.rect()
+            fb_children = [
+                c for c in win._filter_bar.children()
+                if hasattr(c, "geometry") and c.isWidgetType() and not c.isHidden()
+            ]
+            for c in fb_children:
+                g = c.geometry()
+                assert fb_rect.contains(g), f"Filter child {c} {g} outside {fb_rect} at {w_size}x{h_size}"
+            for idx_a in range(len(fb_children)):
+                for idx_b in range(idx_a + 1, len(fb_children)):
+                    ra = fb_children[idx_a].geometry()
+                    rb = fb_children[idx_b].geometry()
+                    assert not ra.intersects(rb), f"Filter children overlap at {w_size}x{h_size}: {ra} vs {rb}"
+
+            for reg_btn in win._region_btns.values():
+                assert reg_btn.width() >= 30, f"Region button crushed: {reg_btn.width()}"
+
+            cards = [w for w in win._deal_widgets if isinstance(w, DealCardWidget)]
+            rows = [w for w in win._deal_widgets if isinstance(w, EarlierDealRowWidget)]
+            assert cards and all(c._stacked and c.height() == DealCardWidget.STACKED_HEIGHT for c in cards)
+            assert rows and all(r._stacked and r.height() == EarlierDealRowWidget.STACKED_HEIGHT for r in rows)
+            pix = win.grab()
+            assert not pix.isNull()
+
+        # Expand to wide layout with sidebar closed -> cards/rows switch back to single-row mode
+        win._drawer_btn.click()
+        win.resize(1420, 860)
+        app.processEvents()
+        cards = [w for w in win._deal_widgets if isinstance(w, DealCardWidget)]
+        rows = [w for w in win._deal_widgets if isinstance(w, EarlierDealRowWidget)]
+        assert cards and all((not c._stacked) and c.height() == DealCardWidget.WIDE_HEIGHT for c in cards)
+        assert rows and all((not r._stacked) and r.height() == EarlierDealRowWidget.WIDE_HEIGHT for r in rows)
+        win.close()
+    print("[qt responsive layout no overlap] OK")
+
+
 def test_monitor_active_deals_priority_and_stale_history_fastpath() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         cat = ItemCatalog(
@@ -2444,6 +2650,7 @@ def main() -> None:
     test_catalog_icon_path_parsing()
     test_deal_reliability_and_discount_metrics()
     test_qt_app_and_icon_loader_smoke()
+    test_qt_responsive_layout_no_overlap()
     test_monitor_active_deals_priority_and_stale_history_fastpath()
     print("ALL TESTS PASSED")
 

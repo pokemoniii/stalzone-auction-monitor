@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -106,7 +107,7 @@ from gui import (
 )
 from icon_loader import ItemIconLoader, make_fallback_pixmap
 from monitor import AuctionMonitor, MonitorConfig
-from qt_market import QtMarketExplorerPage
+from qt_market import FlowLayout, QtMarketExplorerPage, make_inline_group
 from updater import (
     APP_VERSION,
     GITHUB_RELEASES_PAGE,
@@ -115,6 +116,7 @@ from updater import (
     check_for_updates,
     download_release_asset,
     format_releases_changelog,
+    get_update_staging_path,
     is_frozen_exe,
     load_local_changelog,
 )
@@ -663,11 +665,18 @@ class _BaseDealItemWidget(QWidget):
 
 
 class DealCardWidget(_BaseDealItemWidget):
-    """Featured 'НОВОЕ' deal card painted with QPainter to match the reference."""
+    """Featured 'НОВОЕ' deal card painted with QPainter, switching to 2-row stacked layout when narrow."""
 
-    def __init__(self, *args, **kwargs) -> None:
+    WIDE_MIN_W = 880
+    WIDE_HEIGHT = 86
+    STACKED_HEIGHT = 132
+
+    def __init__(self, *args, initial_width: int | None = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.setFixedHeight(86)
+        self._stacked = False
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(self.WIDE_HEIGHT)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 12, 16, 12)
@@ -685,6 +694,34 @@ class DealCardWidget(_BaseDealItemWidget):
         btn_chart.setToolTip("Стакан и аналитика")
         btn_chart.clicked.connect(lambda: self.inspect_clicked.emit(self.deal))
         lay.addWidget(btn_chart)
+
+        self._btn_layout = lay
+        self._btn_buy = btn_buy
+        self._btn_chart = btn_chart
+
+        if initial_width is not None and initial_width > 0:
+            self._update_responsive_mode(initial_width)
+
+    def _update_responsive_mode(self, width: int) -> None:
+        want_stacked = width < self.WIDE_MIN_W
+        if want_stacked == self._stacked:
+            return
+        self._stacked = want_stacked
+        self.setFixedHeight(self.STACKED_HEIGHT if want_stacked else self.WIDE_HEIGHT)
+        if want_stacked:
+            self._btn_layout.setContentsMargins(14, 18, 16, 12)
+            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignTop)
+            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignTop)
+        else:
+            self._btn_layout.setContentsMargins(14, 12, 16, 12)
+            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignVCenter)
+            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignVCenter)
+        self.updateGeometry()
+        self.update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_responsive_mode(self.width())
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -734,8 +771,60 @@ class DealCardWidget(_BaseDealItemWidget):
             p.drawPath(snow)
             p.restore()
 
+        stacked = self._stacked or (w < self.WIDE_MIN_W)
+
+        if not stacked:
+            icon_box = QRectF(16.0, (h - 48.0) / 2.0, 48.0, 48.0)
+            right_end = w - 122.0
+            col_profit = QRectF(right_end - 116.0, 14.0, 112.0, h - 28.0)
+            col_disc = QRectF(col_profit.left() - 94.0, 14.0, 86.0, h - 28.0)
+            col_sell = QRectF(col_disc.left() - 130.0, 14.0, 122.0, h - 28.0)
+            col_price = QRectF(col_sell.left() - 112.0, 14.0, 104.0, h - 28.0)
+            id_left = 78.0
+            id_right = max(id_left, col_price.left() - 12.0)
+            y_top = 18.0
+            y_bot = 48.0
+            metric_cols = (
+                (col_price, Qt.AlignRight),
+                (col_sell, Qt.AlignRight),
+                (col_disc, Qt.AlignRight),
+                (col_profit, Qt.AlignRight),
+            )
+        else:
+            icon_box = QRectF(14.0, 13.0, 48.0, 48.0)
+            id_left = 74.0
+            id_right = max(id_left, w - 126.0)
+            y_top = 14.0
+            y_bot = 44.0
+
+            p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
+            p.drawLine(QPointF(14.0, 73.0), QPointF(w - 14.0, 73.0))
+
+            avail_w = max(200.0, w - 28.0)
+            gap = 10.0
+            u_w = avail_w - 3.0 * gap
+            w_price = 0.23 * u_w
+            w_sell = 0.29 * u_w
+            w_disc = 0.21 * u_w
+            w_profit = 0.27 * u_w
+            m_y = 77.0
+            m_h = 50.0
+            x_m = 14.0
+            col_price = QRectF(x_m, m_y, w_price, m_h)
+            x_m += w_price + gap
+            col_sell = QRectF(x_m, m_y, w_sell, m_h)
+            x_m += w_sell + gap
+            col_disc = QRectF(x_m, m_y, w_disc, m_h)
+            x_m += w_disc + gap
+            col_profit = QRectF(x_m, m_y, w_profit, m_h)
+            metric_cols = (
+                (col_price, Qt.AlignLeft),
+                (col_sell, Qt.AlignLeft),
+                (col_disc, Qt.AlignLeft),
+                (col_profit, Qt.AlignRight),
+            )
+
         # Left 48x48 icon box
-        icon_box = QRectF(16.0, (h - 48.0) / 2.0, 48.0, 48.0)
         p.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
         p.setBrush(QColor(8, 10, 16, 195))
         p.drawRoundedRect(icon_box, 10.0, 10.0)
@@ -744,135 +833,151 @@ class DealCardWidget(_BaseDealItemWidget):
         px_y = icon_box.y() + (48.0 - pix.height()) / 2.0
         p.drawPixmap(QPointF(px_x, px_y), pix)
 
-        # Right-side metric columns anchored from right edge (leaving 122px for buttons)
-        right_end = w - 124.0
-        col_profit = QRectF(right_end - 125.0, 14.0, 120.0, h - 28.0)
-        col_disc = QRectF(col_profit.left() - 105.0, 14.0, 98.0, h - 28.0)
-        col_sell = QRectF(col_disc.left() - 135.0, 14.0, 128.0, h - 28.0)
-        col_price = QRectF(col_sell.left() - 115.0, 14.0, 108.0, h - 28.0)
+        id_avail = max(0.0, id_right - id_left)
 
-        id_left = 78.0
-        id_right = col_price.left() - 12.0
-        id_w = max(180.0, id_right - id_left)
-
-        # Identity Row 1
-        x_cur = id_left
-        y_top = 18.0
-        name_font = _get_font("Segoe UI", 12, QFont.Bold)
-        p.setFont(name_font)
-        fm_name = p.fontMetrics()
-        name_txt = fm_name.elidedText(self.deal.item_name, Qt.ElideRight, int(max(90.0, id_w - 230.0)))
-        name_w = fm_name.horizontalAdvance(name_txt)
-        p.setPen(QColor("#f8fafc"))
-        p.drawText(QRectF(x_cur, y_top, name_w + 4, 22), Qt.AlignLeft | Qt.AlignVCenter, name_txt)
-        x_cur += name_w + 8
-
-        # Upgrade +N
+        # Identity Row 1: pre-measure optional badges and reserve space while preserving min_name_w
+        badges: list[tuple[str, float, str, int]] = []
         if self.deal.tier[1] > 0:
             upg_txt = f"+{self.deal.tier[1]}"
             p.setFont(_get_font("Consolas", 10, QFont.Bold))
-            uw = p.fontMetrics().horizontalAdvance(upg_txt)
-            p.setPen(QColor("#4ade80"))
-            p.drawText(QRectF(x_cur, y_top + 1, uw + 4, 20), Qt.AlignLeft | Qt.AlignVCenter, upg_txt)
-            x_cur += uw + 8
-
-        # Amount xN
+            badges.append(("upg", p.fontMetrics().horizontalAdvance(upg_txt) + 4.0, upg_txt, 1))
         if self.deal.amount > 1:
             amt_txt = f"×{self.deal.amount}"
             p.setFont(_get_font("Consolas", 9, QFont.Bold))
-            aw = p.fontMetrics().horizontalAdvance(amt_txt) + 10
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 22))
-            p.drawRoundedRect(QRectF(x_cur, y_top + 2, aw, 18), 4, 4)
-            p.setPen(QColor("#cbd5e1"))
-            p.drawText(QRectF(x_cur, y_top + 2, aw, 18), Qt.AlignCenter, amt_txt)
-            x_cur += aw + 6
-
-        # Roll XX%
+            badges.append(("amt", p.fontMetrics().horizontalAdvance(amt_txt) + 10.0, amt_txt, 4))
         if self._roll_txt:
-            r_txt = self._roll_txt
             p.setFont(_get_font("Consolas", 9, QFont.Bold))
-            rw = p.fontMetrics().horizontalAdvance(r_txt) + 10
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 20))
-            p.drawRoundedRect(QRectF(x_cur, y_top + 2, rw, 18), 4, 4)
-            p.setPen(QColor("#cbd5e1"))
-            p.drawText(QRectF(x_cur, y_top + 2, rw, 18), Qt.AlignCenter, r_txt)
-            x_cur += rw + 6
-
-        # НОВОЕ pill
-        p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
-        nw = 48.0
-        p.setPen(QPen(QColor(250, 204, 21, 95), 1))
-        p.setBrush(QColor(250, 204, 21, 35))
-        p.drawRoundedRect(QRectF(x_cur, y_top + 2, nw, 18), 4, 4)
-        p.setPen(QColor("#facc15"))
-        p.drawText(QRectF(x_cur, y_top + 2, nw, 18), Qt.AlignCenter, "НОВОЕ")
-        x_cur += nw + 6
-
+            badges.append(("roll", p.fontMetrics().horizontalAdvance(self._roll_txt) + 10.0, self._roll_txt, 5))
+        badges.append(("new", 48.0, "НОВОЕ", 2))
         if self.deal.is_watchlist:
-            p.setPen(QColor("#f5b82e"))
-            p.drawText(QRectF(x_cur, y_top + 1, 16, 20), Qt.AlignCenter, "★")
+            badges.append(("star", 16.0, "★", 3))
 
-        # Time meta right-aligned inside identity column
+        min_name_w = min(110.0, id_avail)
+        budget = max(0.0, id_avail - min_name_w)
+        kept_kinds: set[str] = set()
+        used_badge_w = 0.0
+        for kind, bw, _txt, _prio in sorted(badges, key=lambda b: b[3]):
+            need = bw + 6.0
+            if used_badge_w + need <= budget + 0.5:
+                kept_kinds.add(kind)
+                used_badge_w += need
+
+        p.save()
+        p.setClipRect(QRectF(id_left, y_top - 2.0, id_avail, 26.0))
+        x_cur = id_left
+        name_font = _get_font("Segoe UI", 12, QFont.Bold)
+        p.setFont(name_font)
+        fm_name = p.fontMetrics()
+        max_name_w = max(0.0, id_avail - used_badge_w - 6.0)
+        name_txt = fm_name.elidedText(self.deal.item_name, Qt.ElideRight, int(max_name_w))
+        name_w = fm_name.horizontalAdvance(name_txt)
+        p.setPen(QColor("#f8fafc"))
+        p.drawText(QRectF(x_cur, y_top, name_w + 4.0, 22.0), Qt.AlignLeft | Qt.AlignVCenter, name_txt)
+        x_cur += name_w + 8.0
+
+        for kind, bw, txt, _prio in badges:
+            if kind not in kept_kinds or x_cur + bw > id_right:
+                continue
+            if kind == "upg":
+                p.setFont(_get_font("Consolas", 10, QFont.Bold))
+                p.setPen(QColor("#4ade80"))
+                p.drawText(QRectF(x_cur, y_top + 1, bw, 20), Qt.AlignLeft | Qt.AlignVCenter, txt)
+                x_cur += bw + 4.0
+            elif kind == "amt":
+                p.setFont(_get_font("Consolas", 9, QFont.Bold))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 22))
+                p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 4, 4)
+                p.setPen(QColor("#cbd5e1"))
+                p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
+                x_cur += bw + 6.0
+            elif kind == "roll":
+                p.setFont(_get_font("Consolas", 9, QFont.Bold))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 20))
+                p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 4, 4)
+                p.setPen(QColor("#cbd5e1"))
+                p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
+                x_cur += bw + 6.0
+            elif kind == "new":
+                p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
+                p.setPen(QPen(QColor(250, 204, 21, 95), 1))
+                p.setBrush(QColor(250, 204, 21, 35))
+                p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 4, 4)
+                p.setPen(QColor("#facc15"))
+                p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
+                x_cur += bw + 6.0
+            elif kind == "star":
+                p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
+                p.setPen(QColor("#f5b82e"))
+                p.drawText(QRectF(x_cur, y_top + 1, bw, 20), Qt.AlignCenter, txt)
+                x_cur += bw + 4.0
+
+        # Time meta right-aligned inside identity column only when it fits cleanly
         age_secs = max(0, int(time.time() - self._recency_ts))
         age_str = "только что" if age_secs < 60 else (f"{age_secs // 60} мин" if age_secs < 3600 else f"{age_secs // 3600} ч")
         time_txt = f"{age_str} · ещё {self.deal.end_time_str}"
         p.setFont(_get_font("Segoe UI", 9))
         p.setPen(QColor("#7c879e"))
-        if id_right - x_cur > 110:
+        time_w = p.fontMetrics().horizontalAdvance(time_txt)
+        if id_right - x_cur >= time_w + 12.0:
             p.drawText(QRectF(x_cur, y_top + 1, id_right - x_cur, 20), Qt.AlignRight | Qt.AlignVCenter, time_txt)
+        p.restore()
 
         # Identity Row 2: • CAT | Rarity | Reliability Ring | Sales + OB count
+        p.save()
+        p.setClipRect(QRectF(id_left, y_bot - 2.0, id_avail, 24.0))
         x2 = id_left
-        y_bot = 48.0
         p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
         cat_txt = f"• {self.cat_short}"
-        cw = p.fontMetrics().horizontalAdvance(cat_txt) + 12
-        p.setPen(QPen(QColor(139, 92, 246, 85), 1))
-        p.setBrush(QColor(139, 92, 246, 40))
-        p.drawRoundedRect(QRectF(x2, y_bot, cw, 20), 5, 5)
-        p.setPen(QColor("#c4b5fd"))
-        p.drawText(QRectF(x2, y_bot, cw, 20), Qt.AlignCenter, cat_txt)
-        x2 += cw + 6
+        cw = p.fontMetrics().horizontalAdvance(cat_txt) + 12.0
+        if x2 + cw <= id_right:
+            p.setPen(QPen(QColor(139, 92, 246, 85), 1))
+            p.setBrush(QColor(139, 92, 246, 40))
+            p.drawRoundedRect(QRectF(x2, y_bot, cw, 20), 5, 5)
+            p.setPen(QColor("#c4b5fd"))
+            p.drawText(QRectF(x2, y_bot, cw, 20), Qt.AlignCenter, cat_txt)
+            x2 += cw + 6.0
 
         # Rarity pill
-        rw = p.fontMetrics().horizontalAdvance(self.rarity_name) + 14
-        r_col = QColor(self.palette_cfg["text"])
-        r_bg = QColor(r_col)
-        r_bg.setAlpha(45)
-        r_bd = QColor(r_col)
-        r_bd.setAlpha(130)
-        p.setPen(QPen(r_bd, 1))
-        p.setBrush(r_bg)
-        p.drawRoundedRect(QRectF(x2, y_bot, rw, 20), 5, 5)
-        p.setPen(r_col)
-        p.drawText(QRectF(x2, y_bot, rw, 20), Qt.AlignCenter, self.rarity_name)
-        x2 += rw + 6
+        rw = p.fontMetrics().horizontalAdvance(self.rarity_name) + 14.0
+        if x2 + rw <= id_right:
+            r_col = QColor(self.palette_cfg["text"])
+            r_bg = QColor(r_col)
+            r_bg.setAlpha(45)
+            r_bd = QColor(r_col)
+            r_bd.setAlpha(130)
+            p.setPen(QPen(r_bd, 1))
+            p.setBrush(r_bg)
+            p.drawRoundedRect(QRectF(x2, y_bot, rw, 20), 5, 5)
+            p.setPen(r_col)
+            p.drawText(QRectF(x2, y_bot, rw, 20), Qt.AlignCenter, self.rarity_name)
+            x2 += rw + 6.0
 
         # Reliability pill with circular ring
         score = int(self.deal.reliability_score)
         rel_col = QColor("#4ade80" if score >= 70 else ("#fbbf24" if score >= 40 else "#f87171"))
         rel_txt = f"{score} {self.deal.reliability_label}"
-        rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 28
-        rel_bg = QColor(rel_col)
-        rel_bg.setAlpha(30)
-        rel_bd = QColor(rel_col)
-        rel_bd.setAlpha(90)
-        p.setPen(QPen(rel_bd, 1))
-        p.setBrush(rel_bg)
-        p.drawRoundedRect(QRectF(x2, y_bot, rel_w, 20), 5, 5)
+        rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 28.0
+        if x2 + rel_w <= id_right:
+            rel_bg = QColor(rel_col)
+            rel_bg.setAlpha(30)
+            rel_bd = QColor(rel_col)
+            rel_bd.setAlpha(90)
+            p.setPen(QPen(rel_bd, 1))
+            p.setBrush(rel_bg)
+            p.drawRoundedRect(QRectF(x2, y_bot, rel_w, 20), 5, 5)
 
-        ring_rect = QRectF(x2 + 6, y_bot + 4, 12, 12)
-        p.setPen(QPen(QColor(255, 255, 255, 38), 2.0))
-        p.setBrush(Qt.NoBrush)
-        p.drawEllipse(ring_rect)
-        p.setPen(QPen(rel_col, 2.0, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(ring_rect, 90 * 16, -int((score / 100.0) * 360 * 16))
+            ring_rect = QRectF(x2 + 6, y_bot + 4, 12, 12)
+            p.setPen(QPen(QColor(255, 255, 255, 38), 2.0))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(ring_rect)
+            p.setPen(QPen(rel_col, 2.0, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(ring_rect, 90 * 16, -int((score / 100.0) * 360 * 16))
 
-        p.setPen(rel_col)
-        p.drawText(QRectF(x2 + 21, y_bot, rel_w - 24, 20), Qt.AlignLeft | Qt.AlignVCenter, rel_txt)
-        x2 += rel_w + 8
+            p.setPen(rel_col)
+            p.drawText(QRectF(x2 + 21, y_bot, rel_w - 24, 20), Qt.AlignLeft | Qt.AlignVCenter, rel_txt)
+            x2 += rel_w + 8.0
 
         # Sales & order book text
         s72 = self.deal.sales_72h if self.deal.sales_72h is not None else self.deal.sales_24h
@@ -885,54 +990,77 @@ class DealCardWidget(_BaseDealItemWidget):
             s_str = "нет истории"
         p.setFont(_get_font("Segoe UI", 9))
         p.setPen(QColor("#f59e0b" if (s72 is not None and s72 <= 2) else "#7c879e"))
-        if id_right - x2 > 40:
+        if id_right - x2 >= 50.0:
             s_elided = p.fontMetrics().elidedText(s_str, Qt.ElideRight, int(id_right - x2))
             p.drawText(QRectF(x2, y_bot, id_right - x2, 20), Qt.AlignLeft | Qt.AlignVCenter, s_elided)
+        p.restore()
 
         # Metric Columns
         lbl_font = _get_font("Segoe UI", 8, QFont.Bold)
-        val_font = _get_font("Consolas", 12, QFont.Bold)
         sub_font = _get_font("Consolas", 8)
 
-        def draw_metric(rect_m: QRectF, lbl: str, val: str, val_col: str, sub: str = "") -> None:
+        def draw_metric(rect_m: QRectF, align_h: Qt.AlignmentFlag, lbl: str, val: str, val_col: str, sub: str = "") -> None:
+            p.save()
+            p.setClipRect(rect_m)
             p.setFont(lbl_font)
             p.setPen(QColor("#545f76"))
-            p.drawText(QRectF(rect_m.x(), rect_m.y(), rect_m.width(), 14), Qt.AlignRight | Qt.AlignVCenter, lbl)
-            p.setFont(val_font)
+            p.drawText(QRectF(rect_m.x(), rect_m.y(), rect_m.width(), 14), align_h | Qt.AlignVCenter, lbl)
+
+            val_f = _get_font("Consolas", 12, QFont.Bold)
+            p.setFont(val_f)
+            if p.fontMetrics().horizontalAdvance(val) > rect_m.width():
+                val_f = _get_font("Consolas", 10, QFont.Bold)
+                p.setFont(val_f)
+                if p.fontMetrics().horizontalAdvance(val) > rect_m.width():
+                    val_f = _get_font("Consolas", 9, QFont.Bold)
+                    p.setFont(val_f)
             p.setPen(QColor(val_col))
-            p.drawText(QRectF(rect_m.x(), rect_m.y() + 16, rect_m.width(), 22), Qt.AlignRight | Qt.AlignVCenter, val)
+            p.drawText(QRectF(rect_m.x(), rect_m.y() + 15, rect_m.width(), 21), align_h | Qt.AlignVCenter, val)
             if sub:
                 p.setFont(sub_font)
                 p.setPen(QColor("#7c879e"))
-                p.drawText(QRectF(rect_m.x(), rect_m.y() + 40, rect_m.width(), 14), Qt.AlignRight | Qt.AlignVCenter, sub)
+                sub_el = p.fontMetrics().elidedText(sub, Qt.ElideRight, int(rect_m.width()))
+                p.drawText(QRectF(rect_m.x(), rect_m.y() + 37, rect_m.width(), 13), align_h | Qt.AlignVCenter, sub_el)
+            p.restore()
 
         buy_sub = f"выкуп {format_compact_price(self.deal.buyout_price)}" if self.deal.amount > 1 else ""
-        draw_metric(col_price, "ЦЕНА/ШТ", fmt_rub(self.deal.unit_buyout), "#f8fafc", buy_sub)
+        draw_metric(metric_cols[0][0], metric_cols[0][1], "ЦЕНА/ШТ", fmt_rub(self.deal.unit_buyout), "#f8fafc", buy_sub)
 
         net_sell = self.deal.market_unit * (1.0 - self.commission_pct / 100.0)
-        draw_metric(col_sell, "ВЫСТАВИТЬ", f"→ {fmt_rub(self.deal.market_unit)}", "#f8fafc", f"чист. {format_compact_price(net_sell)}")
+        draw_metric(metric_cols[1][0], metric_cols[1][1], "ВЫСТАВИТЬ", f"→ {fmt_rub(self.deal.market_unit)}", "#f8fafc", f"чист. {format_compact_price(net_sell)}")
 
         disc = max(0.0, float(self.deal.discount_pct))
-        draw_metric(col_disc, "СКИДКА", f"-{disc:.1f}%", "#fbbf24")
+        draw_metric(metric_cols[2][0], metric_cols[2][1], "СКИДКА", f"-{disc:.1f}%", "#fbbf24")
         # 10-segment discount bar
         segs_on = max(1, min(10, round(disc / 3.0)))
-        bar_x = col_disc.right() - (10 * 7 - 2)
-        bar_y = col_disc.y() + 43
+        bar_w = 10 * 7 - 2
+        bar_x = col_disc.left() if metric_cols[2][1] == Qt.AlignLeft else (col_disc.right() - bar_w)
+        bar_y = col_disc.y() + 40
+        p.save()
+        p.setClipRect(col_disc)
         p.setPen(Qt.NoPen)
         for i in range(10):
             p.setBrush(QColor("#f59e0b" if i < segs_on else "#1f2738"))
             p.drawRoundedRect(QRectF(bar_x + i * 7, bar_y, 5, 5), 1, 1)
+        p.restore()
 
-        draw_metric(col_profit, "ПРИБЫЛЬ", f"+{fmt_rub(self.deal.profit_total)}", "#4ade80", f"ROI {self.deal.profit_pct:.1f}%")
+        draw_metric(metric_cols[3][0], metric_cols[3][1], "ПРИБЫЛЬ", f"+{fmt_rub(self.deal.profit_total)}", "#4ade80", f"ROI {self.deal.profit_pct:.1f}%")
         p.end()
 
 
 class EarlierDealRowWidget(_BaseDealItemWidget):
-    """Compact single-line 'РАНЕЕ' row painted with QPainter."""
+    """Compact 'РАНЕЕ' row painted with QPainter, switching to 2-row stacked layout when narrow."""
 
-    def __init__(self, *args, **kwargs) -> None:
+    WIDE_MIN_W = 840
+    WIDE_HEIGHT = 42
+    STACKED_HEIGHT = 68
+
+    def __init__(self, *args, initial_width: int | None = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.setFixedHeight(42)
+        self._stacked = False
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(self.WIDE_HEIGHT)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 6, 10, 6)
@@ -950,6 +1078,34 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
         btn_chart.setFixedSize(26, 24)
         btn_chart.clicked.connect(lambda: self.inspect_clicked.emit(self.deal))
         lay.addWidget(btn_chart)
+
+        self._btn_layout = lay
+        self._btn_buy = btn_buy
+        self._btn_chart = btn_chart
+
+        if initial_width is not None and initial_width > 0:
+            self._update_responsive_mode(initial_width)
+
+    def _update_responsive_mode(self, width: int) -> None:
+        want_stacked = width < self.WIDE_MIN_W
+        if want_stacked == self._stacked:
+            return
+        self._stacked = want_stacked
+        self.setFixedHeight(self.STACKED_HEIGHT if want_stacked else self.WIDE_HEIGHT)
+        if want_stacked:
+            self._btn_layout.setContentsMargins(10, 6, 10, 6)
+            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignTop)
+            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignTop)
+        else:
+            self._btn_layout.setContentsMargins(10, 6, 10, 6)
+            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignVCenter)
+            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignVCenter)
+        self.updateGeometry()
+        self.update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_responsive_mode(self.width())
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -975,78 +1131,135 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
         p.setBrush(QColor(self.palette_cfg["border"]))
         p.drawRoundedRect(QRectF(1.0, 4.0, 3.0, h - 8.0), 1.5, 1.5)
 
-        # 24x24 icon
+        stacked = self._stacked or (w < self.WIDE_MIN_W)
         pix = self._pixmap(22)
-        p.drawPixmap(QPointF(14.0, (h - pix.height()) / 2.0), pix)
 
-        # Right metrics (before 88px buttons)
-        r_end = w - 96.0
-        r_time = QRectF(r_end - 76.0, 0, 72.0, h)
-        r_prof = QRectF(r_time.left() - 80.0, 0, 76.0, h)
-        r_disc = QRectF(r_prof.left() - 66.0, 0, 62.0, h)
-        r_sell = QRectF(r_disc.left() - 82.0, 0, 78.0, h)
-        r_price = QRectF(r_sell.left() - 78.0, 0, 74.0, h)
+        if not stacked:
+            p.drawPixmap(QPointF(14.0, (h - pix.height()) / 2.0), pix)
+            r_end = w - 96.0
+            r_time = QRectF(r_end - 76.0, 0, 72.0, h)
+            r_prof = QRectF(r_time.left() - 80.0, 0, 76.0, h)
+            r_disc = QRectF(r_prof.left() - 66.0, 0, 62.0, h)
+            r_sell = QRectF(r_disc.left() - 82.0, 0, 78.0, h)
+            r_price = QRectF(r_sell.left() - 78.0, 0, 74.0, h)
+            id_left = 46.0
+            id_right = max(id_left, r_price.left() - 8.0)
+            id_y = 0.0
+            id_h = h
+            pill_y = 11.0
+            m_align = Qt.AlignRight
+        else:
+            p.drawPixmap(QPointF(14.0, 8.0), pix)
+            id_left = 44.0
+            id_right = max(id_left, w - 98.0)
+            id_y = 4.0
+            id_h = 30.0
+            pill_y = 9.0
 
-        x = 46.0
-        p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
-        p.setPen(QColor("#eef2f9"))
-        nw = p.fontMetrics().horizontalAdvance(self.deal.item_name)
-        nw = min(nw, 190)
-        p.drawText(QRectF(x, 0, nw + 4, h), Qt.AlignLeft | Qt.AlignVCenter, self.deal.item_name)
-        x += nw + 8
+            p.setPen(QPen(QColor(255, 255, 255, 12), 1.0))
+            p.drawLine(QPointF(14.0, 36.0), QPointF(w - 14.0, 36.0))
 
+            avail_w = max(200.0, w - 26.0)
+            gap = 6.0
+            u_w = avail_w - 4.0 * gap
+            w_p = 0.21 * u_w
+            w_s = 0.23 * u_w
+            w_d = 0.16 * u_w
+            w_pr = 0.22 * u_w
+            w_t = 0.18 * u_w
+            my = 38.0
+            mh = 26.0
+            xm = 14.0
+            r_price = QRectF(xm, my, w_p, mh)
+            xm += w_p + gap
+            r_sell = QRectF(xm, my, w_s, mh)
+            xm += w_s + gap
+            r_disc = QRectF(xm, my, w_d, mh)
+            xm += w_d + gap
+            r_prof = QRectF(xm, my, w_pr, mh)
+            xm += w_pr + gap
+            r_time = QRectF(xm, my, w_t, mh)
+            m_align = Qt.AlignLeft
+
+        id_avail = max(0.0, id_right - id_left)
+        p.save()
+        p.setClipRect(QRectF(id_left, id_y, id_avail, id_h))
+        x = id_left
+
+        # Reserve space for +N if present while keeping at least min_name_w for name
+        upg_w = 0.0
+        ut = ""
         if self.deal.tier[1] > 0:
+            ut = f"+{self.deal.tier[1]}"
+            p.setFont(_get_font("Consolas", 9, QFont.Bold))
+            upg_w = p.fontMetrics().horizontalAdvance(ut) + 8.0
+
+        p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
+        fm_n = p.fontMetrics()
+        min_name_w = min(110.0, id_avail)
+        max_name_w = max(min_name_w, id_avail - upg_w - 6.0)
+        name_txt = fm_n.elidedText(self.deal.item_name, Qt.ElideRight, int(min(190.0, max_name_w)))
+        nw = fm_n.horizontalAdvance(name_txt)
+        p.setPen(QColor("#eef2f9"))
+        p.drawText(QRectF(x, id_y, nw + 4.0, id_h), Qt.AlignLeft | Qt.AlignVCenter, name_txt)
+        x += nw + 8.0
+
+        if ut and x + upg_w <= id_right:
             p.setFont(_get_font("Consolas", 9, QFont.Bold))
             p.setPen(QColor("#4ade80"))
-            ut = f"+{self.deal.tier[1]}"
-            uw = p.fontMetrics().horizontalAdvance(ut)
-            p.drawText(QRectF(x, 0, uw + 4, h), Qt.AlignLeft | Qt.AlignVCenter, ut)
-            x += uw + 8
+            p.drawText(QRectF(x, id_y, upg_w, id_h), Qt.AlignLeft | Qt.AlignVCenter, ut)
+            x += upg_w
 
         # Rarity pill
         p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
-        rw = p.fontMetrics().horizontalAdvance(self.rarity_name) + 12
-        r_col = QColor(self.palette_cfg["text"])
-        r_bg = QColor(r_col)
-        r_bg.setAlpha(40)
-        p.setPen(QPen(r_col, 0.8))
-        p.setBrush(r_bg)
-        p.drawRoundedRect(QRectF(x, 11, rw, 20), 4, 4)
-        p.drawText(QRectF(x, 11, rw, 20), Qt.AlignCenter, self.rarity_name)
-        x += rw + 6
+        rw = p.fontMetrics().horizontalAdvance(self.rarity_name) + 12.0
+        if x + rw <= id_right:
+            r_col = QColor(self.palette_cfg["text"])
+            r_bg = QColor(r_col)
+            r_bg.setAlpha(40)
+            p.setPen(QPen(r_col, 0.8))
+            p.setBrush(r_bg)
+            p.drawRoundedRect(QRectF(x, pill_y, rw, 20), 4, 4)
+            p.drawText(QRectF(x, pill_y, rw, 20), Qt.AlignCenter, self.rarity_name)
+            x += rw + 6.0
 
         # Reliability pill
         sc = int(self.deal.reliability_score)
         rel_col = QColor("#4ade80" if sc >= 70 else ("#fbbf24" if sc >= 40 else "#f87171"))
         rel_txt = f"{sc} {self.deal.reliability_label}"
-        rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 14
-        rel_bg = QColor(rel_col)
-        rel_bg.setAlpha(28)
-        p.setPen(QPen(rel_col, 0.8))
-        p.setBrush(rel_bg)
-        p.drawRoundedRect(QRectF(x, 11, rel_w, 20), 4, 4)
-        p.drawText(QRectF(x, 11, rel_w, 20), Qt.AlignCenter, rel_txt)
-        x += rel_w + 8
+        rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 14.0
+        if x + rel_w <= id_right:
+            rel_bg = QColor(rel_col)
+            rel_bg.setAlpha(28)
+            p.setPen(QPen(rel_col, 0.8))
+            p.setBrush(rel_bg)
+            p.drawRoundedRect(QRectF(x, pill_y, rel_w, 20), 4, 4)
+            p.drawText(QRectF(x, pill_y, rel_w, 20), Qt.AlignCenter, rel_txt)
+            x += rel_w + 8.0
 
         s72 = self.deal.sales_72h if self.deal.sales_72h is not None else self.deal.sales_24h
-        if s72 is not None and r_price.left() - x > 65:
+        if s72 is not None and id_right - x >= 60.0:
             p.setFont(_get_font("Segoe UI", 9))
             p.setPen(QColor("#7c879e"))
-            p.drawText(QRectF(x, 0, r_price.left() - x, h), Qt.AlignLeft | Qt.AlignVCenter, f"{s72} продаж")
+            p.drawText(QRectF(x, id_y, id_right - x, id_h), Qt.AlignLeft | Qt.AlignVCenter, f"{s72} продаж")
+        p.restore()
 
-        p.setFont(_get_font("Consolas", 9))
-        p.setPen(QColor("#cbd5e1"))
-        p.drawText(r_price, Qt.AlignRight | Qt.AlignVCenter, format_compact_price(self.deal.unit_buyout))
-        p.setPen(QColor("#94a3b8"))
-        p.drawText(r_sell, Qt.AlignRight | Qt.AlignVCenter, f"→ {format_compact_price(self.deal.market_unit)}")
-        p.setFont(_get_font("Consolas", 9, QFont.Bold))
-        p.setPen(QColor("#fbbf24"))
-        p.drawText(r_disc, Qt.AlignRight | Qt.AlignVCenter, f"-{max(0.0, self.deal.discount_pct):.1f}%")
-        p.setPen(QColor("#4ade80"))
-        p.drawText(r_prof, Qt.AlignRight | Qt.AlignVCenter, f"+{format_compact_price(self.deal.profit_total)}")
-        p.setFont(_get_font("Segoe UI", 9))
-        p.setPen(QColor("#7c879e"))
-        p.drawText(r_time, Qt.AlignRight | Qt.AlignVCenter, f"ещё {self.deal.end_time_str}")
+        def _draw_cell(rect_c: QRectF, align_c: Qt.AlignmentFlag, txt: str, col: str, font: QFont) -> None:
+            p.save()
+            p.setClipRect(rect_c)
+            p.setFont(font)
+            p.setPen(QColor(col))
+            p.drawText(rect_c, align_c | Qt.AlignVCenter, txt)
+            p.restore()
+
+        f_mono = _get_font("Consolas", 9)
+        f_mono_b = _get_font("Consolas", 9, QFont.Bold)
+        f_ui = _get_font("Segoe UI", 9)
+        _draw_cell(r_price, m_align, format_compact_price(self.deal.unit_buyout), "#cbd5e1", f_mono)
+        _draw_cell(r_sell, m_align, f"→ {format_compact_price(self.deal.market_unit)}", "#94a3b8", f_mono)
+        _draw_cell(r_disc, m_align, f"-{max(0.0, self.deal.discount_pct):.1f}%", "#fbbf24", f_mono_b)
+        _draw_cell(r_prof, m_align, f"+{format_compact_price(self.deal.profit_total)}", "#4ade80", f_mono_b)
+        _draw_cell(r_time, Qt.AlignRight, f"ещё {self.deal.end_time_str}", "#7c879e", f_ui)
         p.end()
 
 
@@ -1318,7 +1531,7 @@ class QtUpdateDialog(QDialog):
             return
         if is_frozen_exe():
             cur_exe = Path(sys.executable).resolve()
-            dest = cur_exe.with_name(f"{cur_exe.stem}.update.exe")
+            dest = get_update_staging_path(cur_exe)
         else:
             dest = Path(__file__).resolve().parent / "updates" / (latest.asset_name or "STALZONE-Auction-Monitor.exe")
 
@@ -1485,6 +1698,7 @@ class QtMonitorWindow(QMainWindow):
         self._deals_cat_key = "all"
         self._active_page = "monitor"
         self._update_check_result: UpdateCheckResult | None = None
+        self._did_shutdown = False
 
         self._inspected_item_id: str | None = None
         self._inspected_item_name: str = ""
@@ -1521,7 +1735,7 @@ class QtMonitorWindow(QMainWindow):
         if icon_path is not None:
             self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(1420, 860)
-        self.setMinimumSize(1060, 640)
+        self.setMinimumSize(880, 600)
         self.setStyleSheet(APP_QSS)
         _apply_dark_titlebar(self)
 
@@ -1574,8 +1788,8 @@ class QtMonitorWindow(QMainWindow):
         nav.setObjectName("navbar")
         nav.setFixedHeight(44)
         nl = QHBoxLayout(nav)
-        nl.setContentsMargins(14, 0, 14, 0)
-        nl.setSpacing(8)
+        nl.setContentsMargins(12, 0, 12, 0)
+        nl.setSpacing(6)
 
         brand = QLabel("STALZONE")
         brand.setStyleSheet("font-weight: 800; font-size: 13px; letter-spacing: 1px; color: #f8fafc;")
@@ -1639,21 +1853,22 @@ class QtMonitorWindow(QMainWindow):
         mp_lay.setContentsMargins(0, 0, 0, 0)
         mp_lay.setSpacing(0)
 
-        # Reference Filter Bar
+        # Reference Filter Bar (responsive FlowLayout so narrow windows wrap instead of crushing controls)
         fbar = QFrame()
         fbar.setObjectName("filterBar")
-        fl = QHBoxLayout(fbar)
-        fl.setContentsMargins(16, 8, 16, 8)
-        fl.setSpacing(10)
+        fbar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._filter_bar = fbar
+        fl = FlowLayout(fbar, h_spacing=10, v_spacing=6)
+        fl.setContentsMargins(14, 7, 14, 7)
 
         def flbl(t: str) -> QLabel:
             l = QLabel(t)
             l.setStyleSheet("font-size: 10px; font-weight: 700; color: #7c879e; letter-spacing: 0.6px;")
             return l
 
-        fl.addWidget(flbl("РЫНОК"))
         seg_wrap = QFrame()
         seg_wrap.setObjectName("segWrap")
+        seg_wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         sl = QHBoxLayout(seg_wrap)
         sl.setContentsMargins(2, 2, 2, 2)
         sl.setSpacing(2)
@@ -1662,12 +1877,12 @@ class QtMonitorWindow(QMainWindow):
             b = QPushButton(reg.upper())
             b.setObjectName("segBtn")
             b.setCheckable(True)
+            b.setMinimumWidth(34)
             b.clicked.connect(lambda _c=False, r=reg: self._set_region(r))
             sl.addWidget(b)
             self._region_btns[reg] = b
-        fl.addWidget(seg_wrap)
+        fl.addWidget(make_inline_group(flbl("РЫНОК"), seg_wrap))
 
-        fl.addWidget(flbl("РЕДКОСТЬ"))
         self._rarity_btn = QPushButton("все ▾")
         self._rarity_menu = QMenu(self)
         allowed_q = set(self.config.allowed_qualities)
@@ -1679,41 +1894,34 @@ class QtMonitorWindow(QMainWindow):
             self._rarity_menu.addAction(act)
             self._quality_actions[qlt] = act
         self._rarity_btn.setMenu(self._rarity_menu)
-        fl.addWidget(self._rarity_btn)
+        fl.addWidget(make_inline_group(flbl("РЕДКОСТЬ"), self._rarity_btn))
 
-        fl.addWidget(flbl("ПРИБЫЛЬ ≥"))
         self._min_profit_inp = QLineEdit(_fmt_shorthand_profit(self.config.min_profit_total))
         self._min_profit_inp.setFixedWidth(72)
         self._min_profit_inp.setAlignment(Qt.AlignCenter)
         self._min_profit_inp.setStyleSheet("font-family: Consolas;")
         self._min_profit_inp.editingFinished.connect(self._on_profit_rel_changed)
-        fl.addWidget(self._min_profit_inp)
+        fl.addWidget(make_inline_group(flbl("ПРИБЫЛЬ ≥"), self._min_profit_inp))
 
-        fl.addWidget(flbl("НАДЁЖНОСТЬ ≥"))
         self._min_rel_inp = QLineEdit(str(self.config.min_reliability))
         self._min_rel_inp.setFixedWidth(48)
         self._min_rel_inp.setAlignment(Qt.AlignCenter)
         self._min_rel_inp.setStyleSheet("font-family: Consolas;")
         self._min_rel_inp.editingFinished.connect(self._on_profit_rel_changed)
-        fl.addWidget(self._min_rel_inp)
+        fl.addWidget(make_inline_group(flbl("НАДЁЖНОСТЬ ≥"), self._min_rel_inp))
 
-        fl.addWidget(flbl("ЗАТОЧКА"))
         self._min_upg_inp = QLineEdit("" if self.config.min_upgrade_level == 0 else f"+{self.config.min_upgrade_level}")
         self._min_upg_inp.setPlaceholderText("от")
         self._min_upg_inp.setFixedWidth(40)
         self._min_upg_inp.setAlignment(Qt.AlignCenter)
         self._min_upg_inp.editingFinished.connect(self._on_upgrade_inputs_changed)
-        fl.addWidget(self._min_upg_inp)
 
-        fl.addWidget(QLabel("–"))
         self._max_upg_inp = QLineEdit("" if self.config.max_upgrade_level == 15 else f"+{self.config.max_upgrade_level}")
         self._max_upg_inp.setPlaceholderText("до")
         self._max_upg_inp.setFixedWidth(40)
         self._max_upg_inp.setAlignment(Qt.AlignCenter)
         self._max_upg_inp.editingFinished.connect(self._on_upgrade_inputs_changed)
-        fl.addWidget(self._max_upg_inp)
-
-        fl.addStretch(1)
+        fl.addWidget(make_inline_group(flbl("ЗАТОЧКА"), self._min_upg_inp, QLabel("–"), self._max_upg_inp, spacing=5))
 
         self._deals_search_inp = QLineEdit()
         self._deals_search_inp.setPlaceholderText("Поиск по лотам...")
@@ -1722,11 +1930,13 @@ class QtMonitorWindow(QMainWindow):
         fl.addWidget(self._deals_search_inp)
 
         self._deals_cat_cb = QComboBox()
-        self._deals_cat_cb.setMaximumWidth(150)
+        self._deals_cat_cb.setMinimumWidth(130)
+        self._deals_cat_cb.setMaximumWidth(165)
         self._deals_cat_cb.currentIndexChanged.connect(self._on_deals_cat_changed)
         fl.addWidget(self._deals_cat_cb)
 
         self._sort_cb = QComboBox()
+        self._sort_cb.setMinimumWidth(115)
         self._sort_cb.addItem("Свежие ↓", ("newest", True))
         self._sort_cb.addItem("Прибыль ↓", ("profit_total", True))
         self._sort_cb.addItem("ROI % ↓", ("profit_pct", True))
@@ -1751,9 +1961,11 @@ class QtMonitorWindow(QMainWindow):
 
         # Horizontal splitter: Left (Feed + OrderBook) | Right (Categories & Watchlist Drawer)
         main_hsplit = QSplitter(Qt.Horizontal)
+        main_hsplit.setChildrenCollapsible(False)
         mp_lay.addWidget(main_hsplit, 1)
 
         left_vsplit = QSplitter(Qt.Vertical)
+        left_vsplit.setChildrenCollapsible(False)
         main_hsplit.addWidget(left_vsplit)
 
         # Feed scroll area
@@ -1846,37 +2058,43 @@ class QtMonitorWindow(QMainWindow):
         lay.setSpacing(6)
 
         top = QHBoxLayout()
+        top.setSpacing(6)
+        top_flow_box = QWidget()
+        top_flow_box.setStyleSheet("background: transparent;")
+        top_flow = FlowLayout(top_flow_box, margin=0, h_spacing=8, v_spacing=4)
+
         self._ob_title_lbl = QLabel("Стакан")
         self._ob_title_lbl.setStyleSheet("font-weight: 700; font-size: 13px;")
-        top.addWidget(self._ob_title_lbl)
+        top_flow.addWidget(self._ob_title_lbl)
 
         self._ob_copy_btn = QPushButton("📋 Копировать")
         self._ob_copy_btn.clicked.connect(self._on_copy_inspected_name)
-        top.addWidget(self._ob_copy_btn)
+        top_flow.addWidget(self._ob_copy_btn)
 
         self._ob_market_btn = QPushButton("📈 В аналитику ↗")
         self._ob_market_btn.clicked.connect(self._open_inspected_in_market)
-        top.addWidget(self._ob_market_btn)
-
-        top.addStretch(1)
+        top_flow.addWidget(self._ob_market_btn)
 
         self._ob_same_tier_chk = QCheckBox("Только этот тир")
         self._ob_same_tier_chk.setChecked(True)
         self._ob_same_tier_chk.toggled.connect(self._render_order_book)
-        top.addWidget(self._ob_same_tier_chk)
+        top_flow.addWidget(self._ob_same_tier_chk)
 
         self._ob_refresh_btn = QPushButton("↻ Обновить")
         self._ob_refresh_btn.setObjectName("accentBtn")
         self._ob_refresh_btn.clicked.connect(self._refresh_order_book_live)
-        top.addWidget(self._ob_refresh_btn)
+        top_flow.addWidget(self._ob_refresh_btn)
+
+        top.addWidget(top_flow_box, 1)
 
         close_ob = QPushButton("✕")
         close_ob.setFixedWidth(26)
         close_ob.clicked.connect(self._close_order_book)
-        top.addWidget(close_ob)
+        top.addWidget(close_ob, 0, Qt.AlignTop)
         lay.addLayout(top)
 
         self._ob_stats_lbl = QLabel("")
+        self._ob_stats_lbl.setWordWrap(True)
         self._ob_stats_lbl.setStyleSheet("color: #7c879e; font-family: Consolas; font-size: 11px;")
         lay.addWidget(self._ob_stats_lbl)
 
@@ -1904,7 +2122,7 @@ class QtMonitorWindow(QMainWindow):
     def _build_side_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("panelFrame")
-        panel.setMinimumWidth(300)
+        panel.setMinimumWidth(260)
         panel.setMaximumWidth(380)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(8, 8, 8, 8)
@@ -1916,7 +2134,9 @@ class QtMonitorWindow(QMainWindow):
         cat_w = QWidget()
         cat_w.setStyleSheet("background: transparent;")
         cl = QVBoxLayout(cat_w)
+        cl.setContentsMargins(6, 6, 6, 6)
         btns = QHBoxLayout()
+        btns.setSpacing(4)
         b_all = QPushButton("Все")
         b_all.clicked.connect(lambda: self._set_all_cats(True))
         b_none = QPushButton("Снять")
@@ -2454,6 +2674,10 @@ class QtMonitorWindow(QMainWindow):
         self._reset_btn.setVisible(has_filters)
         self._bought_btn.setText(f"Куплено ({len(self._bought_lots)})")
         self._bought_btn.setVisible(len(self._bought_lots) > 0)
+        self._filter_bar.updateGeometry()
+
+        vp_w = self._scroll.viewport().width()
+        feed_w = (vp_w - 36) if vp_w > 100 else None
 
         self._scroll.setUpdatesEnabled(False)
         try:
@@ -2496,6 +2720,7 @@ class QtMonitorWindow(QMainWindow):
                     first_seen_ts=self._first_seen_ts.get(d.lot_key, now),
                     snow_enabled=self.config.snow_enabled,
                     selected=(d.lot_key == self._inspected_lot_key),
+                    initial_width=feed_w,
                 )
                 self._connect_deal_widget(w)
                 self._feat_lay.addWidget(w)
@@ -2513,6 +2738,7 @@ class QtMonitorWindow(QMainWindow):
                         first_seen_ts=self._first_seen_ts.get(d.lot_key, now),
                         snow_enabled=self.config.snow_enabled,
                         selected=(d.lot_key == self._inspected_lot_key),
+                        initial_width=feed_w,
                     )
                     self._connect_deal_widget(w)
                     self._earlier_lay.addWidget(w)
@@ -2831,7 +3057,7 @@ class QtMonitorWindow(QMainWindow):
             self,
             initial_result=self._update_check_result,
             on_result=self._on_update_check_result,
-            on_restart_requested=self.close,
+            on_restart_requested=self._restart_for_update,
         )
         dlg.exec()
 
@@ -2912,7 +3138,10 @@ class QtMonitorWindow(QMainWindow):
                 self._last_cat_refresh_mono = now_mono
                 self._refresh_category_labels()
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def _shutdown_before_exit(self) -> None:
+        if self._did_shutdown:
+            return
+        self._did_shutdown = True
         self._poll_timer.stop()
         self._freshness_timer.stop()
         self._ob_stop_event.set()
@@ -2921,6 +3150,18 @@ class QtMonitorWindow(QMainWindow):
         self._sync_config_from_ui()
         self.monitor.stop()
         self.cache.save()
+
+    def _restart_for_update(self) -> None:
+        self._shutdown_before_exit()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+        if is_frozen_exe():
+            os._exit(0)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._shutdown_before_exit()
         super().closeEvent(event)
 
 

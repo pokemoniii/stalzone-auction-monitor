@@ -8,7 +8,7 @@ import statistics
 import threading
 from typing import Callable
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -28,8 +28,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTableView,
@@ -95,6 +98,112 @@ RARITY_UI_HEX: dict[str, str] = {
     "RANK_MASTER": "#f87171",
     "RANK_LEGEND": "#fbbf24",
 }
+
+
+class FlowLayout(QLayout):
+    """Responsive wrapping layout that arranges child widgets into rows without overlap."""
+
+    def __init__(self, parent: QWidget | None = None, margin: int = 0, h_spacing: int = 8, v_spacing: int = 6) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        if margin >= 0:
+            self.setContentsMargins(margin, margin, margin, margin)
+
+    def __del__(self) -> None:
+        while self._items:
+            self.takeAt(0)
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize(0, 0)
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        left, top, right, bottom = self.getContentsMargins()
+        effective = rect.adjusted(left, top, -right, -bottom)
+        x = effective.x()
+        y = effective.y()
+        line_h = 0
+        line_items: list[tuple[QLayoutItem, int, QSize]] = []
+
+        def _flush_line() -> None:
+            if not test_only:
+                for it, ix, sz in line_items:
+                    iy = y + (line_h - sz.height()) // 2
+                    it.setGeometry(QRect(QPoint(ix, iy), sz))
+
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            sz = item.sizeHint()
+            next_x = x + sz.width()
+            if line_items and next_x > effective.right() + 1:
+                _flush_line()
+                line_items.clear()
+                x = effective.x()
+                y += line_h + self._v_space
+                line_h = 0
+                next_x = x + sz.width()
+            line_items.append((item, x, sz))
+            x = next_x + self._h_space
+            line_h = max(line_h, sz.height())
+
+        _flush_line()
+        return y + line_h - rect.y() + bottom
+
+
+def make_inline_group(*widgets: QWidget, spacing: int = 6) -> QWidget:
+    """Group related label/input widgets so they wrap together as one atomic unit in FlowLayout."""
+    box = QWidget()
+    box.setStyleSheet("background: transparent;")
+    box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(spacing)
+    for w in widgets:
+        lay.addWidget(w)
+    return box
 
 
 class _NumericTableItem(QTableWidgetItem):
@@ -231,8 +340,9 @@ class QtPriceHistoryChart(QWidget):
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
 
-        hdr = QHBoxLayout()
-        hdr.setSpacing(10)
+        hdr_box = QWidget()
+        hdr_box.setStyleSheet("background: transparent;")
+        hdr = FlowLayout(hdr_box, margin=0, h_spacing=8, v_spacing=4)
         title = QLabel("График истории цен (₽/шт)")
         title.setStyleSheet("font-weight: 700; font-size: 12px; color: #eef2f9;")
         hdr.addWidget(title)
@@ -246,8 +356,6 @@ class QtPriceHistoryChart(QWidget):
             s_lbl = QLabel(f"<span style='color:{col};font-weight:700'>{sym}</span> <span style='color:#7c879e'>{lbl}</span>")
             s_lbl.setStyleSheet("font-size: 11px;")
             hdr.addWidget(s_lbl)
-
-        hdr.addStretch(1)
 
         self._outlier_lbl = QLabel("")
         self._outlier_lbl.setStyleSheet("color: #7c879e; font-size: 11px;")
@@ -266,20 +374,18 @@ class QtPriceHistoryChart(QWidget):
         self._zoom_out_btn = QPushButton("−")
         self._zoom_out_btn.setFixedWidth(26)
         self._zoom_out_btn.clicked.connect(lambda: self._zoom_step(1.35, 0.5))
-        hdr.addWidget(self._zoom_out_btn)
 
         self._zoom_in_btn = QPushButton("+")
         self._zoom_in_btn.setFixedWidth(26)
         self._zoom_in_btn.clicked.connect(lambda: self._zoom_step(0.74, 0.5))
-        hdr.addWidget(self._zoom_in_btn)
 
         self._zoom_reset_btn = QPushButton("100%")
         self._zoom_reset_btn.setFixedWidth(48)
         self._zoom_reset_btn.setEnabled(False)
         self._zoom_reset_btn.clicked.connect(self.reset_zoom)
-        hdr.addWidget(self._zoom_reset_btn)
+        hdr.addWidget(make_inline_group(self._zoom_out_btn, self._zoom_in_btn, self._zoom_reset_btn, spacing=4))
 
-        root.addLayout(hdr)
+        root.addWidget(hdr_box)
 
         self._canvas = _ChartCanvas(self)
         self._canvas.setMinimumHeight(195)
@@ -743,7 +849,7 @@ class QtMarketExplorerPage(QWidget):
         # Left sidebar
         left = QFrame()
         left.setObjectName("panelFrame")
-        left.setMinimumWidth(290)
+        left.setMinimumWidth(260)
         left.setMaximumWidth(400)
         l_lay = QVBoxLayout(left)
         l_lay.setContentsMargins(10, 10, 10, 10)
@@ -845,105 +951,106 @@ class QtMarketExplorerPage(QWidget):
         # 1. Header bar
         hdr_card = QFrame()
         hdr_card.setObjectName("panelFrame")
-        h_lay = QHBoxLayout(hdr_card)
+        h_lay = QVBoxLayout(hdr_card)
         h_lay.setContentsMargins(12, 8, 12, 8)
-        h_lay.setSpacing(10)
+        h_lay.setSpacing(6)
 
+        h_top = QHBoxLayout()
+        h_top.setSpacing(10)
         self._item_icon_lbl = QLabel()
         self._item_icon_lbl.setFixedSize(40, 40)
         self._item_icon_lbl.setAlignment(Qt.AlignCenter)
         self._item_icon_lbl.setStyleSheet("background: #080a10; border: 1px solid #232c40; border-radius: 8px;")
-        h_lay.addWidget(self._item_icon_lbl)
+        h_top.addWidget(self._item_icon_lbl)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         self._item_title_lbl = QLabel("")
+        self._item_title_lbl.setMinimumWidth(80)
+        self._item_title_lbl.setWordWrap(True)
         self._item_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700;")
         title_col.addWidget(self._item_title_lbl)
         self._item_sub_lbl = QLabel("")
         self._item_sub_lbl.setStyleSheet("font-size: 11px; color: #7c879e;")
         title_col.addWidget(self._item_sub_lbl)
-        h_lay.addLayout(title_col, 1)
+        h_top.addLayout(title_col, 1)
+        h_lay.addLayout(h_top)
+
+        hdr_btns = QWidget()
+        hdr_btns.setStyleSheet("background: transparent;")
+        hb_lay = FlowLayout(hdr_btns, margin=0, h_spacing=6, v_spacing=4)
 
         self._wl_btn = QPushButton("★ В избранное")
         self._wl_btn.clicked.connect(self._toggle_selected_watchlist)
-        h_lay.addWidget(self._wl_btn)
+        hb_lay.addWidget(self._wl_btn)
 
         self._copy_btn = QPushButton("📋 Копировать")
         self._copy_btn.clicked.connect(self._copy_selected_name)
-        h_lay.addWidget(self._copy_btn)
+        hb_lay.addWidget(self._copy_btn)
 
         self._refresh_btn = QPushButton("↻ Обновить")
         self._refresh_btn.setObjectName("accentBtn")
         self._refresh_btn.clicked.connect(lambda: self.refresh_selected(force_history=True))
-        h_lay.addWidget(self._refresh_btn)
+        hb_lay.addWidget(self._refresh_btn)
 
         self._deeper_btn = QPushButton("⏬ Глубже")
         self._deeper_btn.clicked.connect(self._load_deeper_history)
-        h_lay.addWidget(self._deeper_btn)
+        hb_lay.addWidget(self._deeper_btn)
 
         self._auto_chk = QCheckBox("Авто:")
         self._auto_chk.toggled.connect(self._on_auto_toggle)
-        h_lay.addWidget(self._auto_chk)
 
         self._auto_cb = QComboBox()
         self._auto_cb.addItems(AUTO_INTERVAL_OPTIONS)
         self._auto_cb.setCurrentText("30с")
         self._auto_cb.currentIndexChanged.connect(self._on_auto_toggle)
-        h_lay.addWidget(self._auto_cb)
 
         self._auto_cd_lbl = QLabel("")
         self._auto_cd_lbl.setFixedWidth(36)
         self._auto_cd_lbl.setStyleSheet("color: #7c879e; font-family: Consolas;")
-        h_lay.addWidget(self._auto_cd_lbl)
+        hb_lay.addWidget(make_inline_group(self._auto_chk, self._auto_cb, self._auto_cd_lbl, spacing=4))
 
+        h_lay.addWidget(hdr_btns)
         d_lay.addWidget(hdr_card)
 
         # 2. Filter & timeframe bar
         fbar = QFrame()
         fbar.setObjectName("panelFrame")
-        fb_lay = QHBoxLayout(fbar)
-        fb_lay.setContentsMargins(12, 6, 12, 6)
-        fb_lay.setSpacing(8)
+        fb_lay = FlowLayout(fbar, h_spacing=8, v_spacing=6)
+        fb_lay.setContentsMargins(10, 6, 10, 6)
 
-        fb_lay.addWidget(QLabel("Период:"))
         self._tf_buttons: dict[str, QPushButton] = {}
+        tf_widgets: list[QWidget] = [QLabel("Период:")]
         for tf_key, tf_lbl in TIMEFRAME_OPTIONS:
             btn = QPushButton(tf_lbl)
             btn.setCheckable(True)
             btn.setChecked(tf_key == "all")
             btn.clicked.connect(lambda _c=False, k=tf_key: self._set_timeframe(k))
-            fb_lay.addWidget(btn)
+            tf_widgets.append(btn)
             self._tf_buttons[tf_key] = btn
+        fb_lay.addWidget(make_inline_group(*tf_widgets, spacing=4))
 
-        fb_lay.addSpacing(10)
-        fb_lay.addWidget(QLabel("Качество:"))
         self._qlt_cb = QComboBox()
         self._qlt_cb.addItem("Все", "all")
         for q in ALL_QUALITIES:
             self._qlt_cb.addItem(QUALITY_NAMES[q], str(q))
         self._qlt_cb.currentIndexChanged.connect(lambda: self._on_filter_changed())
-        fb_lay.addWidget(self._qlt_cb)
+        fb_lay.addWidget(make_inline_group(QLabel("Качество:"), self._qlt_cb, spacing=6))
 
-        fb_lay.addSpacing(8)
-        fb_lay.addWidget(QLabel("Заточка:"))
         self._min_upg_cb = QComboBox()
         self._min_upg_cb.addItems(UPGRADE_LABELS)
         self._min_upg_cb.currentIndexChanged.connect(lambda: self._on_filter_changed("min"))
-        fb_lay.addWidget(self._min_upg_cb)
 
-        fb_lay.addWidget(QLabel("–"))
         self._max_upg_cb = QComboBox()
         self._max_upg_cb.addItems(UPGRADE_LABELS)
         self._max_upg_cb.setCurrentText("+15")
         self._max_upg_cb.currentIndexChanged.connect(lambda: self._on_filter_changed("max"))
-        fb_lay.addWidget(self._max_upg_cb)
+        fb_lay.addWidget(make_inline_group(QLabel("Заточка:"), self._min_upg_cb, QLabel("–"), self._max_upg_cb, spacing=4))
 
         reset_btn = QPushButton("Сброс")
         reset_btn.clicked.connect(self._reset_item_filters)
         fb_lay.addWidget(reset_btn)
 
-        fb_lay.addStretch(1)
         self._tier_badge_lbl = QLabel("")
         self._tier_badge_lbl.setStyleSheet("color: #f5b82e; font-weight: 700; font-size: 11px;")
         fb_lay.addWidget(self._tier_badge_lbl)

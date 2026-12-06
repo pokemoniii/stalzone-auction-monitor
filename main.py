@@ -10,6 +10,7 @@ from api_client import StalzoneApiClient
 from catalog import ItemCatalog, ItemInfo
 from gui import MonitorApp, enable_dpi_awareness
 from monitor import MonitorConfig
+from updater import cleanup_stale_update_files, is_frozen_exe
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -105,6 +106,11 @@ def _build_smoke_sample_deals(catalog: ItemCatalog) -> list[DealResult]:
 
 
 def main() -> None:
+    if is_frozen_exe():
+        try:
+            cleanup_stale_update_files()
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="STALZONE Auction Monitor")
     parser.add_argument("--smoke-test", action="store_true", help="Render GUI briefly with sample data and exit")
     parser.add_argument("--legacy-ui", action="store_true", help="Use legacy Tkinter GUI instead of PySide6 UI")
