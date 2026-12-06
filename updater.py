@@ -15,7 +15,7 @@ from typing import Callable
 
 import requests
 
-APP_VERSION = "2.0.2.1"
+APP_VERSION = "2.1.0"
 GITHUB_REPO = "pokemoniii/stalzone-auction-monitor"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
@@ -24,6 +24,19 @@ EXPECTED_ASSET_NAME = "STALZONE-Auction-Monitor.exe"
 EMBEDDED_CHANGELOG = r"""# Changelog
 
 Все заметные изменения в **STALZONE Auction Monitor** документируются в этом файле.
+
+## [2.1.0] - 2026-12-07
+
+### Добавлено
+- Новая вкладка **«🎒 Оценка лута»** (`qt_loot.py`, `loot_catalog.py`, `loot_recognizer.py`, `loot_valuator.py`, быстрая клавиша `Ctrl+3`, вставка скриншота по `Ctrl+V` и Drag&Drop): распознавание инвентаря со скриншота локальным движком на OpenCV/NumPy (индекс иконок, определение сетки, объединённых слотов, редкости и количества в стаке) и опционально через Vision API (Gemini / OpenAI-совместимые модели с хранением API-ключа в `credentials.json`).
+- Расчёт стоимости лута и автоматическая рекомендация канала продажи (**🏛 Аукцион** / **🏪 Скупщик** / **🔒 Личный / Бартер**) с учётом комиссии аукциона, цен скупки у NPC (включая каталог открытого мира `stalzone.wiki` и пользовательские цены), веса и копированием отчёта.
+- Иерархическое дерево категорий с подкатегориями и поштучным выбором предметов в боковой панели (`QTreeWidget` с поиском и сохранением `category_selected_items`).
+- Встроенные дополнительные позиции каталога (**«Протоартефакт»** `dm6l2` и **«Крупный артефактный фрагмент»** `y4gr3`) и углублённое сканирование всех качеств (`DEEP_QLT_SCAN_IDS`: до 6000 лотов и расширенная история продаж).
+
+### Улучшено
+- В `icon_loader.py` добавлена регистрация дополнительных путей иконок (`register_icon_paths`) и загрузка по прямым URL (`cdn3.stalzone.wiki`).
+- На вкладке «Рынок и история» (`qt_market.py`) бейдж выбранного тира форматируется через `format_tier_label` с учётом качеств артефактов.
+- В `requirements.txt` добавлены зависимости `numpy>=1.26.0` и `opencv-python>=4.9.0`.
 
 ## [2.0.2.1] - 2026-12-06
 

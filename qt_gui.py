@@ -21,7 +21,7 @@ try:
 except ImportError:  # pragma: no cover
     winsound = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -63,6 +63,8 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTabWidget,
     QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -84,6 +86,7 @@ from analyzer import (
     format_item_variant,
     format_remaining_time,
     format_sales_24h,
+    format_tier_label,
     format_time_ago,
 )
 from api_client import SPEED_PRESETS, StalzoneApiClient
@@ -106,7 +109,9 @@ from gui import (
     sort_deals,
 )
 from icon_loader import ItemIconLoader, make_fallback_pixmap
+from loot_catalog import LootCatalog
 from monitor import AuctionMonitor, MonitorConfig
+from qt_loot import QtLootCalculatorPage
 from qt_market import FlowLayout, QtMarketExplorerPage, make_inline_group
 from updater import (
     APP_VERSION,
@@ -332,6 +337,25 @@ QScrollArea#catScroll {
     background-color: #0a0d15;
     border: 1px solid #181f30;
     border-radius: 7px;
+}
+QTreeWidget#catTree {
+    background-color: #0a0d15;
+    border: 1px solid #181f30;
+    border-radius: 7px;
+    color: #eef2f9;
+    outline: none;
+    padding: 4px;
+}
+QTreeWidget#catTree::item {
+    padding: 3px 4px;
+    border-radius: 5px;
+}
+QTreeWidget#catTree::item:hover {
+    background-color: #121826;
+}
+QTreeWidget#catTree::item:selected {
+    background-color: #162338;
+    color: #eef2f9;
 }
 QCheckBox {
     color: #eef2f9;
@@ -1686,6 +1710,13 @@ class QtMonitorWindow(QMainWindow):
         self.event_queue: queue.Queue = queue.Queue()
         self.monitor = AuctionMonitor(catalog, api, cache, self.event_queue)
         self.icon_loader = ItemIconLoader(catalog, self.config_path.parent / "icons", self)
+        self.loot_catalog = LootCatalog.load(
+            self.config_path.parent / "listing_ru.json",
+            excluded_ids=self.cache.get_excluded_ids(region=self.config.region),
+            fallback_catalog=catalog,
+            wiki_cache_path=self.config_path.parent / "stalzone_wiki_loot.json",
+        )
+        self.icon_loader.register_icon_paths(self.loot_catalog.icon_paths_map())
 
         self.deals: list[DealResult] = []
         self._visible_deals: list[DealResult] = []
@@ -1711,7 +1742,13 @@ class QtMonitorWindow(QMainWindow):
         self._ob_req_seq = 0
         self._ob_stop_event = threading.Event()
 
-        self._cat_cbs: dict[str, QCheckBox] = {}
+        self._cat_nodes: dict[str, QTreeWidgetItem] = {}
+        self._cat_sub_nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
+        self._cat_item_nodes: dict[str, QTreeWidgetItem] = {}
+        self._updating_cat_tree = False
+        self._last_cat_tree_sig: tuple[str, ...] | None = None
+        self._cat_filter_active = False
+        self._cat_pre_search_expanded: set[tuple[str, ...]] = set()
         self._quality_actions: dict[int, QAction] = {}
         self._search_results: list[ItemInfo] = []
         self._watchlist_ids: list[str] = []
@@ -1719,6 +1756,11 @@ class QtMonitorWindow(QMainWindow):
         self._cat_refresh_pending = False
         self._deals_render_dirty = False
         self._last_deals_cat_sig: tuple | None = None
+
+        self._cat_search_timer = QTimer(self)
+        self._cat_search_timer.setSingleShot(True)
+        self._cat_search_timer.setInterval(120)
+        self._cat_search_timer.timeout.connect(self._apply_cat_tree_filter)
 
         self._deals_search_timer = QTimer(self)
         self._deals_search_timer.setSingleShot(True)
@@ -1808,6 +1850,12 @@ class QtMonitorWindow(QMainWindow):
         self._tab_market.setCheckable(True)
         self._tab_market.clicked.connect(lambda: self.switch_page("market"))
         nl.addWidget(self._tab_market)
+
+        self._tab_loot = QPushButton("🎒 Оценка лута")
+        self._tab_loot.setObjectName("navTab")
+        self._tab_loot.setCheckable(True)
+        self._tab_loot.clicked.connect(lambda: self.switch_page("loot"))
+        nl.addWidget(self._tab_loot)
 
         self._start_btn = QPushButton("▶ Старт")
         self._start_btn.setObjectName("scanBtn")
@@ -2033,6 +2081,24 @@ class QtMonitorWindow(QMainWindow):
         )
         self._pages.addWidget(self.market_page)
 
+        # Loot Calculator page
+        data_dir = self.config_path.parent
+        self.loot_page = QtLootCalculatorPage(
+            config=self.config,
+            loot_catalog=self.loot_catalog,
+            api=self.api,
+            cache=self.cache,
+            monitor=self.monitor,
+            icon_loader=self.icon_loader,
+            icons_dir=data_dir / "icons",
+            vendor_cache_path=data_dir / "vendor_prices_cache.json",
+            index_path=data_dir / "loot_icon_index.npz",
+            on_status=self._set_status_safe,
+            on_open_in_market=self.open_item_in_market,
+            on_sync_config=lambda save_creds: self._save_config(save_credentials=save_creds),
+        )
+        self._pages.addWidget(self.loot_page)
+
         # 3. Footer
         footer = QFrame()
         footer.setObjectName("statusFooter")
@@ -2123,7 +2189,7 @@ class QtMonitorWindow(QMainWindow):
         panel = QFrame()
         panel.setObjectName("panelFrame")
         panel.setMinimumWidth(260)
-        panel.setMaximumWidth(380)
+        panel.setMaximumWidth(400)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(8, 8, 8, 8)
 
@@ -2135,6 +2201,7 @@ class QtMonitorWindow(QMainWindow):
         cat_w.setStyleSheet("background: transparent;")
         cl = QVBoxLayout(cat_w)
         cl.setContentsMargins(6, 6, 6, 6)
+        cl.setSpacing(6)
         btns = QHBoxLayout()
         btns.setSpacing(4)
         b_all = QPushButton("Все")
@@ -2149,27 +2216,32 @@ class QtMonitorWindow(QMainWindow):
         btns.addWidget(b_dead)
         cl.addLayout(btns)
 
-        cat_scroll = QScrollArea()
-        cat_scroll.setObjectName("catScroll")
-        cat_scroll.setWidgetResizable(True)
-        cat_scroll.viewport().setStyleSheet("background-color: #0a0d15;")
-        cat_inner = QWidget()
-        cat_inner.setStyleSheet("background-color: #0a0d15;")
-        cil = QVBoxLayout(cat_inner)
-        cil.setContentsMargins(8, 8, 8, 8)
-        cil.setSpacing(3)
-        selected = set(self.config.selected_categories)
-        for cat_key, cat_ru, count in self.catalog.category_counts():
-            cb = QCheckBox(f"{cat_ru} ({count})")
-            cb.setChecked(cat_key in selected)
-            cb.toggled.connect(self._on_cats_changed)
-            cil.addWidget(cb)
-            self._cat_cbs[cat_key] = cb
-        cil.addStretch(1)
-        cat_scroll.setWidget(cat_inner)
-        self._cat_scroll = cat_scroll
-        self._cat_inner = cat_inner
-        cl.addWidget(cat_scroll, 1)
+        self._cat_search_inp = QLineEdit()
+        self._cat_search_inp.setPlaceholderText("Поиск категории или предмета...")
+        self._cat_search_inp.setClearButtonEnabled(True)
+        self._cat_search_inp.textChanged.connect(lambda: self._cat_search_timer.start())
+        cl.addWidget(self._cat_search_inp)
+
+        self._cat_tree = QTreeWidget()
+        self._cat_tree.setObjectName("catTree")
+        self._cat_tree.setHeaderHidden(True)
+        self._cat_tree.setRootIsDecorated(True)
+        self._cat_tree.setAnimated(True)
+        self._cat_tree.setUniformRowHeights(True)
+        self._cat_tree.setIndentation(16)
+        self._cat_tree.setIconSize(QSize(16, 16))
+        self._cat_tree.setTextElideMode(Qt.ElideRight)
+        self._cat_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._cat_tree.viewport().setStyleSheet("background-color: #0a0d15;")
+        self._cat_tree.itemChanged.connect(self._on_cat_tree_item_changed)
+        self._cat_tree.itemExpanded.connect(self._on_cat_node_expanded)
+        cl.addWidget(self._cat_tree, 1)
+
+        self._cat_summary_lbl = QLabel()
+        self._cat_summary_lbl.setStyleSheet("font-size: 11px; color: #7c879e; padding: 0 2px;")
+        cl.addWidget(self._cat_summary_lbl)
+
+        self._rebuild_category_tree(force=True)
         tabs.addTab(cat_w, "Категории")
 
         # Watchlist tab
@@ -2219,6 +2291,8 @@ class QtMonitorWindow(QMainWindow):
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switch_page("monitor"))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.switch_page("market"))
+        QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.switch_page("loot"))
+        QShortcut(QKeySequence("Ctrl+V"), self, activated=self._on_ctrl_v)
         QShortcut(
             QKeySequence("F5"),
             self,
@@ -2227,6 +2301,14 @@ class QtMonitorWindow(QMainWindow):
             else None,
         )
         QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
+
+    def _on_ctrl_v(self) -> None:
+        if self._active_page != "loot":
+            return
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit)) and QApplication.clipboard().image().isNull():
+            return
+        self.loot_page.paste_from_clipboard()
 
     def _on_escape(self) -> None:
         if self._ob_panel.isVisible():
@@ -2288,6 +2370,7 @@ class QtMonitorWindow(QMainWindow):
             self.monitor.update_config(self.config)
             if self.config.mode != prev_mode:
                 self.market_page.on_context_changed()
+            self.loot_page.on_context_changed()
             self._render_deals()
 
         mode_cb.currentIndexChanged.connect(_apply)
@@ -2323,6 +2406,7 @@ class QtMonitorWindow(QMainWindow):
             self._refresh_category_labels()
             self._refresh_watchlist_box()
             self.market_page.on_context_changed()
+            self.loot_page.on_context_changed()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
 
@@ -2420,22 +2504,30 @@ class QtMonitorWindow(QMainWindow):
         self._status_lbl.setText(msg)
 
     def switch_page(self, page_name: str) -> None:
-        if page_name not in ("monitor", "market"):
+        if page_name not in ("monitor", "market", "loot"):
             return
         self._active_page = page_name
         self._tab_monitor.setChecked(page_name == "monitor")
         self._tab_market.setChecked(page_name == "market")
+        self._tab_loot.setChecked(page_name == "loot")
         if page_name == "monitor":
             self.market_page.set_active(False)
+            self.loot_page.set_active(False)
             self._pages.setCurrentIndex(0)
             self._snow.set_paused(self.isMinimized())
             if self._deals_render_dirty:
                 self._deals_render_dirty = False
                 self._render_deals()
-        else:
+        elif page_name == "market":
             self._snow.set_paused(True)
+            self.loot_page.set_active(False)
             self._pages.setCurrentIndex(1)
             self.market_page.set_active(True)
+        else:
+            self._snow.set_paused(True)
+            self.market_page.set_active(False)
+            self._pages.setCurrentIndex(2)
+            self.loot_page.set_active(True)
 
     def open_item_in_market(self, item_id: str, tier: tuple[int, int] | None = None) -> None:
         self.switch_page("market")
@@ -2449,16 +2541,351 @@ class QtMonitorWindow(QMainWindow):
 
     # --- Categories & Watchlist ---
 
+    def _capture_cat_expanded_keys(self) -> set[tuple[str, ...]]:
+        keys: set[tuple[str, ...]] = set()
+        for cat_key, node in self._cat_nodes.items():
+            if node.isExpanded():
+                keys.add(("cat", cat_key))
+        for (cat_key, sub_key), node in self._cat_sub_nodes.items():
+            if node.isExpanded():
+                keys.add(("sub", cat_key, sub_key))
+        return keys
+
+    def _restore_cat_expanded_keys(self, keys: set[tuple[str, ...]]) -> None:
+        for key in keys:
+            if not key:
+                continue
+            if key[0] == "cat" and len(key) >= 2:
+                node = self._cat_nodes.get(key[1])
+                if node is not None:
+                    node.setExpanded(True)
+            elif key[0] == "sub" and len(key) >= 3:
+                node = self._cat_sub_nodes.get((key[1], key[2]))
+                if node is not None:
+                    node.setExpanded(True)
+
+    @staticmethod
+    def _set_subtree_check_state(node: QTreeWidgetItem, state: Qt.CheckState) -> None:
+        node.setCheckState(0, state)
+        for i in range(node.childCount()):
+            QtMonitorWindow._set_subtree_check_state(node.child(i), state)
+
+    @staticmethod
+    def _collect_item_nodes(node: QTreeWidgetItem) -> list[QTreeWidgetItem]:
+        out: list[QTreeWidgetItem] = []
+        for i in range(node.childCount()):
+            ch = node.child(i)
+            meta = ch.data(0, Qt.UserRole)
+            if isinstance(meta, tuple) and meta and meta[0] == "item":
+                out.append(ch)
+            else:
+                out.extend(QtMonitorWindow._collect_item_nodes(ch))
+        return out
+
+    def _refresh_cat_node_state(self, cat_key: str) -> None:
+        cat_node = self._cat_nodes.get(cat_key)
+        if cat_node is None:
+            return
+        cat_meta = cat_node.data(0, Qt.UserRole)
+        cat_ru = cat_meta[2] if isinstance(cat_meta, tuple) and len(cat_meta) >= 3 else CATEGORY_RU.get(cat_key, cat_key)
+
+        total = 0
+        selected = 0
+        for i in range(cat_node.childCount()):
+            ch = cat_node.child(i)
+            ch_meta = ch.data(0, Qt.UserRole)
+            if isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "sub":
+                sub_ru = ch_meta[3] if len(ch_meta) >= 4 else ""
+                sub_tot = ch.childCount()
+                sub_sel = sum(1 for j in range(sub_tot) if ch.child(j).checkState(0) == Qt.Checked)
+                total += sub_tot
+                selected += sub_sel
+                if sub_tot == 0 or sub_sel == 0:
+                    ch.setCheckState(0, Qt.Unchecked)
+                    ch.setText(0, f"{sub_ru} ({sub_tot})")
+                elif sub_sel == sub_tot:
+                    ch.setCheckState(0, Qt.Checked)
+                    ch.setText(0, f"{sub_ru} ({sub_tot})")
+                else:
+                    ch.setCheckState(0, Qt.PartiallyChecked)
+                    ch.setText(0, f"{sub_ru} ({sub_sel}/{sub_tot})")
+            elif isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "item":
+                total += 1
+                if ch.checkState(0) == Qt.Checked:
+                    selected += 1
+
+        if total == 0:
+            cat_node.setText(0, f"{cat_ru} (0)")
+        elif selected == 0:
+            cat_node.setCheckState(0, Qt.Unchecked)
+            cat_node.setText(0, f"{cat_ru} ({total})")
+        elif selected == total:
+            cat_node.setCheckState(0, Qt.Checked)
+            cat_node.setText(0, f"{cat_ru} ({total})")
+        else:
+            cat_node.setCheckState(0, Qt.PartiallyChecked)
+            cat_node.setText(0, f"{cat_ru} ({selected}/{total})")
+
+    def _update_cat_summary(self) -> None:
+        total = len(self._cat_item_nodes)
+        selected = sum(1 for n in self._cat_item_nodes.values() if n.checkState(0) == Qt.Checked)
+        self._cat_summary_lbl.setText(f"Выбрано: {selected} из {total} предм.")
+
+    def _rebuild_category_tree(self, force: bool = False) -> None:
+        with self.catalog._lock:
+            sig = tuple(it.item_id for it in self.catalog.items)
+        if not force and sig == self._last_cat_tree_sig:
+            self._update_cat_summary()
+            return
+        self._last_cat_tree_sig = sig
+
+        expanded_keys = self._capture_cat_expanded_keys()
+        scroll_val = self._cat_tree.verticalScrollBar().value()
+
+        self._updating_cat_tree = True
+        self._cat_tree.setUpdatesEnabled(False)
+        try:
+            self._cat_tree.clear()
+            self._cat_nodes.clear()
+            self._cat_sub_nodes.clear()
+            self._cat_item_nodes.clear()
+
+            selected_cats = set(self.config.selected_categories)
+            cat_overrides = {
+                k: set(v) for k, v in self.config.category_selected_items.items()
+            }
+
+            cat_font = _get_font("Segoe UI", 12, QFont.Bold)
+            sub_font = _get_font("Segoe UI", 11, QFont.DemiBold)
+            sub_fg = QColor("#94a3b8")
+
+            for cat_key, cat_ru, subgroups in self.catalog.category_tree():
+                cat_node = QTreeWidgetItem(self._cat_tree)
+                cat_node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                cat_node.setData(0, Qt.UserRole, ("cat", cat_key, cat_ru))
+                cat_node.setFont(0, cat_font)
+                self._cat_nodes[cat_key] = cat_node
+
+                cat_active = cat_key in selected_cats
+                allowed_ids = cat_overrides.get(cat_key) if cat_active else None
+
+                if not subgroups:
+                    cat_node.setCheckState(0, Qt.Checked if cat_active else Qt.Unchecked)
+                    cat_node.setText(0, f"{cat_ru} (0)")
+                    continue
+
+                is_flat = len(subgroups) == 1 and subgroups[0][0] == ""
+                for sub_key, sub_ru, sub_items in subgroups:
+                    if is_flat:
+                        parent_node = cat_node
+                    else:
+                        parent_node = QTreeWidgetItem(cat_node)
+                        parent_node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                        parent_node.setData(0, Qt.UserRole, ("sub", cat_key, sub_key, sub_ru))
+                        parent_node.setFont(0, sub_font)
+                        parent_node.setForeground(0, sub_fg)
+                        self._cat_sub_nodes[(cat_key, sub_key)] = parent_node
+
+                    for it in sub_items:
+                        item_node = QTreeWidgetItem(parent_node)
+                        item_node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                        item_node.setData(0, Qt.UserRole, ("item", cat_key, it.item_id))
+                        item_node.setText(0, it.name_ru)
+                        item_node.setToolTip(
+                            0,
+                            f"{it.name_ru} [{it.subcategory_ru or it.category_ru}] · ID: {it.item_id}",
+                        )
+                        col = get_rarity_hex(it.category, it.color)
+                        if col:
+                            item_node.setForeground(0, QColor(col))
+                        pix = self.icon_loader.get_pixmap(it.item_id, 16, fetch_if_missing=False)
+                        if pix is not None:
+                            item_node.setIcon(0, QIcon(pix))
+                        checked = cat_active and (allowed_ids is None or it.item_id in allowed_ids)
+                        item_node.setCheckState(0, Qt.Checked if checked else Qt.Unchecked)
+                        self._cat_item_nodes[it.item_id] = item_node
+
+                self._refresh_cat_node_state(cat_key)
+
+            self._restore_cat_expanded_keys(expanded_keys)
+            self._update_cat_summary()
+        finally:
+            self._cat_tree.setUpdatesEnabled(True)
+            self._updating_cat_tree = False
+
+        if self._cat_search_inp.text().strip():
+            self._apply_cat_tree_filter()
+        self._cat_tree.verticalScrollBar().setValue(scroll_val)
+
+    def _on_cat_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        if self._updating_cat_tree or column != 0:
+            return
+        meta = item.data(0, Qt.UserRole)
+        if not isinstance(meta, tuple) or not meta:
+            return
+        kind = meta[0]
+        cat_key = meta[1] if len(meta) >= 2 else ""
+
+        self._updating_cat_tree = True
+        try:
+            if kind in ("cat", "sub"):
+                target = Qt.Checked if item.checkState(0) != Qt.Unchecked else Qt.Unchecked
+                self._set_subtree_check_state(item, target)
+            if cat_key:
+                self._refresh_cat_node_state(cat_key)
+        finally:
+            self._updating_cat_tree = False
+
+        self._on_cats_changed()
+
+    def _on_cat_node_expanded(self, node: QTreeWidgetItem) -> None:
+        fetched = 0
+        for i in range(node.childCount()):
+            ch = node.child(i)
+            meta = ch.data(0, Qt.UserRole)
+            if not isinstance(meta, tuple) or len(meta) < 3 or meta[0] != "item":
+                continue
+            item_id = meta[2]
+            if not ch.icon(0).isNull():
+                continue
+            can_fetch = fetched < 60
+            pix = self.icon_loader.get_pixmap(item_id, 16, fetch_if_missing=can_fetch)
+            if pix is not None:
+                ch.setIcon(0, QIcon(pix))
+            elif can_fetch:
+                fetched += 1
+
+    def _apply_cat_tree_filter(self) -> None:
+        q = self._cat_search_inp.text().strip().lower()
+        if not q:
+            if self._cat_filter_active:
+                self._cat_filter_active = False
+                self._cat_tree.setUpdatesEnabled(False)
+                try:
+                    for cat_node in self._cat_nodes.values():
+                        cat_node.setHidden(False)
+                        cat_node.setExpanded(False)
+                    for sub_node in self._cat_sub_nodes.values():
+                        sub_node.setHidden(False)
+                        sub_node.setExpanded(False)
+                    for item_node in self._cat_item_nodes.values():
+                        item_node.setHidden(False)
+                    self._restore_cat_expanded_keys(self._cat_pre_search_expanded)
+                    self._cat_pre_search_expanded.clear()
+                finally:
+                    self._cat_tree.setUpdatesEnabled(True)
+            return
+
+        if not self._cat_filter_active:
+            self._cat_pre_search_expanded = self._capture_cat_expanded_keys()
+            self._cat_filter_active = True
+
+        self._cat_tree.setUpdatesEnabled(False)
+        fetched_icons = 0
+        try:
+            for cat_key, cat_node in self._cat_nodes.items():
+                cat_meta = cat_node.data(0, Qt.UserRole)
+                cat_ru = (cat_meta[2] if isinstance(cat_meta, tuple) and len(cat_meta) >= 3 else "").lower()
+                cat_match = q in cat_ru or q in cat_key.lower()
+
+                any_child_visible = False
+                for i in range(cat_node.childCount()):
+                    ch = cat_node.child(i)
+                    ch_meta = ch.data(0, Qt.UserRole)
+                    if isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "sub":
+                        sub_key = ch_meta[2] if len(ch_meta) >= 3 else ""
+                        sub_ru = (ch_meta[3] if len(ch_meta) >= 4 else "").lower()
+                        sub_match = cat_match or (q in sub_ru) or (q in sub_key.lower())
+                        any_sub_item_visible = False
+                        for j in range(ch.childCount()):
+                            item_node = ch.child(j)
+                            i_meta = item_node.data(0, Qt.UserRole)
+                            item_id = i_meta[2] if isinstance(i_meta, tuple) and len(i_meta) >= 3 else ""
+                            it = self.catalog.by_id.get(item_id)
+                            item_match = sub_match or (
+                                it is not None
+                                and (q in it.name_ru.lower() or q in it.name_en.lower() or q in item_id.lower())
+                            )
+                            item_node.setHidden(not item_match)
+                            if item_match:
+                                any_sub_item_visible = True
+                                if item_node.icon(0).isNull() and fetched_icons < 40:
+                                    pix = self.icon_loader.get_pixmap(item_id, 16, fetch_if_missing=True)
+                                    if pix is not None:
+                                        item_node.setIcon(0, QIcon(pix))
+                                    else:
+                                        fetched_icons += 1
+                        ch.setHidden(not any_sub_item_visible)
+                        if any_sub_item_visible:
+                            ch.setExpanded(True)
+                            any_child_visible = True
+                    elif isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "item":
+                        item_id = ch_meta[2] if len(ch_meta) >= 3 else ""
+                        it = self.catalog.by_id.get(item_id)
+                        item_match = cat_match or (
+                            it is not None
+                            and (q in it.name_ru.lower() or q in it.name_en.lower() or q in item_id.lower())
+                        )
+                        ch.setHidden(not item_match)
+                        if item_match:
+                            any_child_visible = True
+                            if ch.icon(0).isNull() and fetched_icons < 40:
+                                pix = self.icon_loader.get_pixmap(item_id, 16, fetch_if_missing=True)
+                                if pix is not None:
+                                    ch.setIcon(0, QIcon(pix))
+                                else:
+                                    fetched_icons += 1
+
+                if cat_node.childCount() == 0:
+                    cat_node.setHidden(not cat_match)
+                else:
+                    cat_node.setHidden(not any_child_visible)
+                    if any_child_visible:
+                        cat_node.setExpanded(True)
+        finally:
+            self._cat_tree.setUpdatesEnabled(True)
+
     def _on_cats_changed(self) -> None:
-        self.config.selected_categories = [k for k, cb in self._cat_cbs.items() if cb.isChecked()]
+        new_selected: list[str] = []
+        new_overrides: dict[str, list[str]] = {}
+        for cat_key in CATEGORY_ORDER:
+            cat_node = self._cat_nodes.get(cat_key)
+            if cat_node is None:
+                continue
+            item_nodes = self._collect_item_nodes(cat_node)
+            if not item_nodes:
+                if cat_node.checkState(0) == Qt.Checked:
+                    new_selected.append(cat_key)
+                    if cat_key in self.config.category_selected_items:
+                        new_overrides[cat_key] = list(self.config.category_selected_items[cat_key])
+                continue
+            checked_ids: list[str] = []
+            for n in item_nodes:
+                if n.checkState(0) == Qt.Checked:
+                    meta = n.data(0, Qt.UserRole)
+                    if isinstance(meta, tuple) and len(meta) >= 3:
+                        checked_ids.append(meta[2])
+            if len(checked_ids) == len(item_nodes):
+                new_selected.append(cat_key)
+            elif checked_ids:
+                new_selected.append(cat_key)
+                new_overrides[cat_key] = checked_ids
+
+        self.config.selected_categories = new_selected
+        self.config.category_selected_items = new_overrides
+        self._update_cat_summary()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
 
     def _set_all_cats(self, state: bool) -> None:
-        for cb in self._cat_cbs.values():
-            cb.blockSignals(True)
-            cb.setChecked(state)
-            cb.blockSignals(False)
+        target = Qt.Checked if state else Qt.Unchecked
+        self._updating_cat_tree = True
+        try:
+            for cat_key, cat_node in self._cat_nodes.items():
+                self._set_subtree_check_state(cat_node, target)
+                self._refresh_cat_node_state(cat_key)
+        finally:
+            self._updating_cat_tree = False
         self._on_cats_changed()
 
     def _clear_dead_cache(self) -> None:
@@ -2467,10 +2894,7 @@ class QtMonitorWindow(QMainWindow):
         self._status_lbl.setText(f"Кэш временно пустых предметов очищен ({removed} записей).")
 
     def _refresh_category_labels(self) -> None:
-        for cat_key, cat_ru, count in self.catalog.category_counts():
-            cb = self._cat_cbs.get(cat_key)
-            if cb is not None:
-                cb.setText(f"{cat_ru} ({count})")
+        self._rebuild_category_tree()
         if self._side_panel.isVisible():
             self._refresh_search_results()
         self.market_page.refresh_catalog()
@@ -2757,6 +3181,11 @@ class QtMonitorWindow(QMainWindow):
     def _on_icon_ready(self, item_id: str) -> None:
         for w in self._deal_widgets:
             w.on_icon_ready(item_id)
+        node = self._cat_item_nodes.get(item_id)
+        if node is not None:
+            pix = self.icon_loader.get_pixmap(item_id, 16, fetch_if_missing=False)
+            if pix is not None:
+                node.setIcon(0, QIcon(pix))
 
     def _update_deal_selection(self) -> None:
         for w in self._deal_widgets:
@@ -2896,14 +3325,9 @@ class QtMonitorWindow(QMainWindow):
         only_tier = self._inspected_tier if (self._inspected_tier is not None and self._ob_same_tier_chk.isChecked()) else None
         tier_label = ""
         if only_tier is not None:
-            t_add = {}
-            if only_tier[0] > 0:
-                t_add["qlt"] = only_tier[0]
-            if only_tier[1] > 0:
-                t_add["ptn"] = only_tier[1]
-            v = format_item_variant("", t_add).strip()
-            if v:
-                tier_label = f" {v}"
+            is_art = item is not None and item.category == "artefact"
+            if is_art or only_tier != (0, 0):
+                tier_label = f" [{format_tier_label(only_tier, is_artefact=is_art)}]"
 
         title_fg = "#eef2f9"
         if item is not None:
@@ -3146,6 +3570,7 @@ class QtMonitorWindow(QMainWindow):
         self._freshness_timer.stop()
         self._ob_stop_event.set()
         self.market_page.shutdown()
+        self.loot_page.shutdown()
         self.icon_loader.shutdown()
         self._sync_config_from_ui()
         self.monitor.stop()

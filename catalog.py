@@ -39,6 +39,60 @@ CATEGORY_ALIASES = {
 
 CATEGORY_ORDER = list(CATEGORY_RU.keys())
 
+SUBCATEGORY_RU: dict[str, dict[str, str]] = {
+    "artefact": {
+        "thermal": "Термические",
+        "electrophysical": "Электрофизические",
+        "biochemical": "Биохимические",
+        "gravity": "Гравитационные",
+        "other_arts": "Прочие артефакты",
+    },
+    "armor": {
+        "combat": "Боевые",
+        "combined": "Комбинированные",
+        "scientist": "Научные",
+        "clothes": "Одежда",
+        "device": "Устройства",
+    },
+    "weapon": {
+        "assault_rifle": "Автоматы",
+        "submachine_gun": "Пистолеты-пулемёты",
+        "sniper_rifle": "Снайперские винтовки",
+        "shotgun_rifle": "Дробовики и ружья",
+        "machine_gun": "Пулемёты",
+        "pistol": "Пистолеты",
+        "melee": "Ближний бой",
+        "heavy": "Тяжёлое",
+    },
+    "attachment": {
+        "collimator_sights": "Прицелы",
+        "barrel": "Надульники и глушители",
+        "mag": "Магазины",
+        "handgrips": "Рукоятки",
+        "forend": "Цевья",
+        "pistol_handle": "Пистолетные рукояти",
+        "accessory": "Аксессуары",
+        "weapon_modules": "Модули оружия",
+        "other": "Подствольники и прочее",
+    },
+    "supply": {
+        "medicine": "Медикаменты",
+        "food": "Еда",
+        "drink": "Напитки",
+    },
+    "other": {
+        "skins": "Облики",
+        "armor_motif": "Мотивы",
+        "": "Прочее",
+    },
+}
+
+SUBCATEGORY_ALIASES: dict[tuple[str, str], str] = {
+    ("attachment", "weapon_module"): "weapon_modules",
+    ("attachment", "weapon_module_core"): "weapon_modules",
+    ("attachment", "weapon_module_remover"): "weapon_modules",
+}
+
 GEAR_CATEGORIES = frozenset({
     "armor",
     "weapon",
@@ -117,6 +171,36 @@ class ItemInfo:
     color: str
     status: str
     icon_path: str = ""
+    subcategory: str = ""
+    subcategory_ru: str = ""
+
+
+BUILTIN_EXTRA_ITEMS: tuple[ItemInfo, ...] = (
+    ItemInfo(
+        item_id="dm6l2",
+        name_ru="Протоартефакт",
+        name_en="Protoartifact",
+        category="artefact",
+        category_ru=CATEGORY_RU["artefact"],
+        color="DEFAULT",
+        status="NONE",
+        icon_path="https://cdn3.stalzone.wiki/exbo_item_parser/other/useful/rdt1m5ve.png",
+        subcategory="other_arts",
+        subcategory_ru=SUBCATEGORY_RU["artefact"]["other_arts"],
+    ),
+    ItemInfo(
+        item_id="y4gr3",
+        name_ru="Крупный артефактный фрагмент",
+        name_en="Large Artifact Fragment",
+        category="misc",
+        category_ru=CATEGORY_RU["misc"],
+        color="DEFAULT",
+        status="NONE",
+        icon_path="https://cdn3.stalzone.wiki/exbo_item_parser/other/trash/HgdnRiQ6.png",
+    ),
+)
+
+DEEP_QLT_SCAN_IDS: frozenset[str] = frozenset({"dm6l2"})
 
 
 def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
@@ -151,6 +235,17 @@ def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
             continue
 
         seen_ids.add(item_id)
+        if len(parts) >= 4:
+            raw_sub = parts[2]
+        elif raw_cat == "medicine" and category == "supply":
+            raw_sub = "medicine"
+        else:
+            raw_sub = ""
+        subcategory = SUBCATEGORY_ALIASES.get((category, raw_sub), raw_sub)
+        subcategory_ru = SUBCATEGORY_RU.get(category, {}).get(subcategory, "")
+        if not subcategory_ru and subcategory:
+            subcategory_ru = subcategory.replace("_", " ").capitalize()
+
         items.append(
             ItemInfo(
                 item_id=item_id,
@@ -161,6 +256,8 @@ def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
                 color=entry.get("color", "DEFAULT"),
                 status=status_state,
                 icon_path=str(entry.get("icon") or ""),
+                subcategory=subcategory,
+                subcategory_ru=subcategory_ru,
             )
         )
     return items
@@ -238,7 +335,13 @@ class ItemCatalog:
                 else:
                     raise RuntimeError(f"Не удалось скачать каталог предметов: {last_err}")
 
-        return cls(parse_listing_entries(raw_entries), excluded_ids=excluded_ids)
+        parsed = parse_listing_entries(raw_entries)
+        existing_ids = {it.item_id for it in parsed}
+        for extra in BUILTIN_EXTRA_ITEMS:
+            if extra.item_id not in existing_ids and extra.item_id not in KNOWN_NON_AUCTION_IDS:
+                parsed.append(extra)
+                existing_ids.add(extra.item_id)
+        return cls(parsed, excluded_ids=excluded_ids)
 
     def search(self, query: str, limit: int = 80) -> list[ItemInfo]:
         q = query.strip().lower()
@@ -259,10 +362,77 @@ class ItemCatalog:
                 sub_hits.append(it)
         return (prefix_hits + sub_hits)[:limit]
 
-    def items_by_categories(self, categories: list[str] | set[str]) -> list[ItemInfo]:
+    def items_by_categories(
+        self,
+        categories: list[str] | set[str],
+        category_selected_items: dict[str, list[str]] | dict[str, set[str]] | None = None,
+    ) -> list[ItemInfo]:
         cat_set = set(categories)
+        overrides: dict[str, set[str]] = {}
+        if category_selected_items:
+            for cat_k, item_ids in category_selected_items.items():
+                if cat_k in cat_set and item_ids is not None:
+                    overrides[cat_k] = set(item_ids)
         with self._lock:
-            return [it for it in self.items if it.category in cat_set]
+            result: list[ItemInfo] = []
+            for it in self.items:
+                if it.category not in cat_set:
+                    continue
+                allowed = overrides.get(it.category)
+                if allowed is not None and it.item_id not in allowed:
+                    continue
+                result.append(it)
+            return result
+
+    def category_tree(self) -> list[tuple[str, str, list[tuple[str, str, list[ItemInfo]]]]]:
+        """Return [(cat_key, cat_ru, [(sub_key, sub_ru, [ItemInfo, ...]), ...]), ...]."""
+        with self._lock:
+            snapshot = list(self.items)
+
+        by_cat: dict[str, list[ItemInfo]] = {k: [] for k in CATEGORY_ORDER}
+        for it in snapshot:
+            by_cat.setdefault(it.category, []).append(it)
+
+        tree: list[tuple[str, str, list[tuple[str, str, list[ItemInfo]]]]] = []
+        for cat_key in CATEGORY_ORDER:
+            cat_ru = CATEGORY_RU[cat_key]
+            cat_items = by_cat.get(cat_key, [])
+            if not cat_items:
+                tree.append((cat_key, cat_ru, []))
+                continue
+
+            has_named_subs = any(it.subcategory for it in cat_items)
+            if not has_named_subs:
+                sorted_items = sorted(cat_items, key=lambda it: (it.name_ru.lower(), it.item_id))
+                tree.append((cat_key, cat_ru, [("", "", sorted_items)]))
+                continue
+
+            by_sub: dict[str, list[ItemInfo]] = {}
+            for it in cat_items:
+                by_sub.setdefault(it.subcategory, []).append(it)
+
+            sub_labels = SUBCATEGORY_RU.get(cat_key, {})
+            ordered_subs: list[str] = [sk for sk in sub_labels.keys() if sk in by_sub and sk != ""]
+            extra_subs = sorted(sk for sk in by_sub.keys() if sk and sk not in sub_labels)
+            ordered_subs.extend(extra_subs)
+            if "" in by_sub:
+                ordered_subs.append("")
+
+            subgroups: list[tuple[str, str, list[ItemInfo]]] = []
+            for sub_key in ordered_subs:
+                sub_items = sorted(by_sub[sub_key], key=lambda it: (it.name_ru.lower(), it.item_id))
+                sub_ru = sub_labels.get(sub_key, "")
+                if not sub_ru:
+                    if sub_items[0].subcategory_ru:
+                        sub_ru = sub_items[0].subcategory_ru
+                    elif sub_key == "":
+                        sub_ru = "Прочее"
+                    else:
+                        sub_ru = sub_key.replace("_", " ").capitalize()
+                subgroups.append((sub_key, sub_ru, sub_items))
+
+            tree.append((cat_key, cat_ru, subgroups))
+        return tree
 
     def category_counts(self) -> list[tuple[str, str, int]]:
         counts = {k: 0 for k in CATEGORY_ORDER}

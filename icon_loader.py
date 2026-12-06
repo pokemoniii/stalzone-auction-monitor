@@ -39,11 +39,21 @@ class ItemIconLoader(QObject):
         self._missing_on_disk: set[str] = set()
         self._in_flight: set[str] = set()
         self._negative: dict[str, float] = {}
+        self._extra_icon_paths: dict[str, str] = {}
         self._stopped = False
 
         self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="icon-dl")
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": f"STALZONE-Auction-Monitor/{APP_VERSION}"})
+
+    def register_icon_paths(self, mapping: dict[str, str]) -> None:
+        """Register additional item_id -> icon_path mappings (e.g. non-auctionable loot items)."""
+        if not mapping:
+            return
+        with self._lock:
+            for item_id, icon_path in mapping.items():
+                if item_id and icon_path:
+                    self._extra_icon_paths[item_id] = icon_path
 
     def get_pixmap(self, item_id: str, size: int = 40, *, fetch_if_missing: bool = True) -> QPixmap | None:
         """Return cached scaled QPixmap for item_id, or None while fetching asynchronously."""
@@ -103,10 +113,13 @@ class ItemIconLoader(QObject):
         if self._stopped:
             return
         item = self.catalog.by_id.get(item_id)
-        if item is None or not item.icon_path:
-            return
+        icon_path = item.icon_path if item is not None else ""
 
         with self._lock:
+            if not icon_path:
+                icon_path = self._extra_icon_paths.get(item_id, "")
+            if not icon_path:
+                return
             if item_id in self._in_flight:
                 return
             neg_ts = self._negative.get(item_id)
@@ -114,7 +127,10 @@ class ItemIconLoader(QObject):
                 return
             self._in_flight.add(item_id)
 
-        rel = item.icon_path if item.icon_path.startswith("/") else f"/{item.icon_path}"
+        if icon_path.startswith(("http://", "https://")):
+            rel = icon_path
+        else:
+            rel = icon_path if icon_path.startswith("/") else f"/{icon_path}"
         try:
             self._pool.submit(self._download_worker, item_id, rel)
         except RuntimeError:
@@ -124,12 +140,17 @@ class ItemIconLoader(QObject):
     def _download_worker(self, item_id: str, rel_path: str) -> None:
         local_path = self.icons_dir / f"{item_id}.png"
         loaded_img: QImage | None = None
+        urls = (
+            [rel_path, f"https://cdn3.stalzone.wiki/exbo_item_parser/other/{item_id}.png"]
+            if rel_path.startswith(("http://", "https://"))
+            else [f"{base_url}{rel_path}" for base_url in ICON_BASE_URLS]
+        )
         try:
-            for base_url in ICON_BASE_URLS:
+            for url in urls:
                 if self._stopped:
                     return
                 try:
-                    resp = self._session.get(f"{base_url}{rel_path}", timeout=6)
+                    resp = self._session.get(url, timeout=6)
                     if resp.status_code == 200 and resp.content:
                         img = QImage.fromData(resp.content)
                         if not img.isNull():

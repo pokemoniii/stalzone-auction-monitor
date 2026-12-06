@@ -58,6 +58,7 @@ from analyzer import (
     build_order_book,
     format_compact_price,
     format_depth_bar,
+    format_tier_label,
 )
 from api_client import StalzoneApiClient
 from catalog import (
@@ -1593,7 +1594,11 @@ class QtMarketExplorerPage(QWidget):
         )
         self._current_analytics = analytics
 
-        self._tier_badge_lbl.setText(f"Тир: +{self._only_tier[1]} (клик — сброс)" if self._only_tier else "")
+        self._tier_badge_lbl.setText(
+            f"Тир: {format_tier_label(self._only_tier, is_artefact=analytics.has_artefact_qualities)} (клик — сброс)"
+            if self._only_tier
+            else ""
+        )
 
         eff_lots = lots
         if self._only_tier is not None:

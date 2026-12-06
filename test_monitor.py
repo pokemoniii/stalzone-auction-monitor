@@ -2418,10 +2418,9 @@ def test_qt_app_and_icon_loader_smoke() -> None:
         win._drawer_btn.click()
         app.processEvents()
         assert not win._side_panel.isHidden()
-        assert len(win._cat_cbs) == len(cat.category_counts()) and len(win._cat_cbs) >= 2
-        assert win._cat_scroll.objectName() == "catScroll"
-        assert "#0a0d15" in win._cat_scroll.viewport().styleSheet()
-        assert "#0a0d15" in win._cat_inner.styleSheet()
+        assert win._cat_tree.topLevelItemCount() == len(cat.category_counts()) and len(win._cat_nodes) >= 2
+        assert win._cat_tree.objectName() == "catTree"
+        assert "#0a0d15" in win._cat_tree.viewport().styleSheet()
 
         win.switch_page("market")
         assert win._active_page == "market"
@@ -2612,6 +2611,262 @@ def test_monitor_active_deals_priority_and_stale_history_fastpath() -> None:
     print("[monitor active deals priority & stale fastpath] OK")
 
 
+def test_protoartefact_catalog_and_deep_qlt_scan() -> None:
+    from analyzer import _tier_key
+    from loot_catalog import LootCatalog
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        listing_p = tmp_path / "listing.json"
+        raw_listing = [
+            {
+                "data": "/items/misc/40vn.json",
+                "name": {"lines": {"ru": "Аммиак", "en": "Ammonia"}},
+                "color": "DEFAULT",
+                "status": {"state": "NON_DROP"},
+            }
+        ]
+        listing_p.write_text(json.dumps(raw_listing, ensure_ascii=False), encoding="utf-8")
+
+        cat = ItemCatalog.load(listing_p)
+        assert "dm6l2" in cat.by_id
+        assert cat.by_id["dm6l2"].name_ru == "Протоартефакт"
+        assert cat.by_id["dm6l2"].category == "artefact"
+        assert "y4gr3" in cat.by_id
+        assert cat.by_id["y4gr3"].category == "misc"
+
+        # No duplication if already present in listing.json
+        raw_with_dm6l2 = raw_listing + [
+            {
+                "data": "/items/artefact/dm6l2.json",
+                "name": {"lines": {"ru": "Протоартефакт", "en": "Protoartifact"}},
+                "color": "DEFAULT",
+                "status": {"state": "NONE"},
+            }
+        ]
+        listing_dup = tmp_path / "listing_dup.json"
+        listing_dup.write_text(json.dumps(raw_with_dm6l2, ensure_ascii=False), encoding="utf-8")
+        cat_dup = ItemCatalog.load(listing_dup)
+        assert sum(1 for it in cat_dup.items if it.item_id == "dm6l2") == 1
+
+        # Excluded IDs respected
+        cat_excl = ItemCatalog.load(listing_p, excluded_ids={"dm6l2"})
+        assert "dm6l2" not in cat_excl.by_id
+
+        # LootCatalog maps Протоартефакт to auctionable dm6l2
+        loot_cat = LootCatalog.load(listing_p)
+        assert "dm6l2" in loot_cat.by_id
+        assert loot_cat.by_id["dm6l2"].is_auctionable is True
+        matched, score = loot_cat.match_by_name("Протоартефакт")
+        assert matched is not None and matched.item_id == "dm6l2" and score == 1.0
+
+        # evaluate_lots & filter_deals separate qlt=0..4 independently with stacks
+        now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+        recent = (now - timedelta(hours=2)).isoformat()
+        proto = cat.by_id["dm6l2"]
+        hist_tiers = (
+            [{"amount": 10, "price": 23000, "time": recent, "additional": {}} for _ in range(5)]
+            + [{"amount": 10, "price": 45000, "time": recent, "additional": {"qlt": 1}} for _ in range(5)]
+            + [{"amount": 10, "price": 120000, "time": recent, "additional": {"qlt": 2}} for _ in range(5)]
+            + [{"amount": 5, "price": 150000, "time": recent, "additional": {"qlt": 3}} for _ in range(5)]
+            + [{"amount": 2, "price": 200000, "time": recent, "additional": {"qlt": 4}} for _ in range(5)]
+        )
+        lots_tiers = [
+            {"amount": 10, "buyoutPrice": 15000, "additional": {}},         # 1500 vs 2300 (qlt 0)
+            {"amount": 10, "buyoutPrice": 30000, "additional": {"qlt": 1}}, # 3000 vs 4500 (qlt 1)
+            {"amount": 5, "buyoutPrice": 40000, "additional": {"qlt": 2}},  # 8000 vs 12000 (qlt 2)
+            {"amount": 4, "buyoutPrice": 80000, "additional": {"qlt": 3}},  # 20000 vs 30000 (qlt 3)
+            {"amount": 2, "buyoutPrice": 140000, "additional": {"qlt": 4}}, # 70000 vs 100000 (qlt 4)
+        ]
+        deals = evaluate_lots(proto, lots_tiers, hist_tiers, commission_pct=5.0, min_profit_pct=5.0, now_utc=now)
+        assert len(deals) == 5
+        by_q = {d.tier[0]: d for d in deals}
+        assert by_q[0].is_common_artefact is True
+        for q in (1, 2, 3, 4):
+            assert by_q[q].is_common_artefact is False
+        assert round(by_q[4].profit_total) == round((100000 * 0.95 - 70000) * 2)
+        filtered_rare = filter_deals(deals, allowed_qualities=[3, 4], catalog_by_id=cat.by_id)
+        assert {d.tier[0] for d in filtered_rare} == {3, 4}
+
+        # Deep pagination & multi-page merged history in AuctionMonitor for dm6l2
+        cache = DiskCache(tmp_path / "h.json", tmp_path / "d.json")
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        class _DeepMockApi:
+            def __init__(self) -> None:
+                self.lot_offsets: list[int] = []
+                self.hist_offsets: list[int] = []
+
+            def get_lots(self, reg, iid, limit=200, offset=0, stop_event=None):
+                self.lot_offsets.append(offset)
+                if offset == 0:
+                    lots = [{"amount": 1, "buyoutPrice": 2500, "additional": {}} for _ in range(200)]
+                elif offset == 200:
+                    lots = [{"amount": 1, "buyoutPrice": 4500, "additional": {"qlt": 1}} for _ in range(200)]
+                elif offset == 400:
+                    lots = [{"amount": 1, "buyoutPrice": 12000, "additional": {"qlt": 2}} for _ in range(200)]
+                else:
+                    lots = [{"amount": 2, "buyoutPrice": 120000, "additional": {"qlt": 4}}] + [
+                        {"amount": 1, "buyoutPrice": 100000, "additional": {"qlt": 4}} for _ in range(99)
+                    ]
+                return {"total": 700, "lots": lots}
+
+            def get_history(self, reg, iid, limit=200, offset=0, stop_event=None):
+                self.hist_offsets.append(offset)
+                if offset in (0, 200):
+                    prices = [{"amount": 1, "price": 2300, "time": now_iso, "additional": {}} for _ in range(200)]
+                elif offset == 400:
+                    prices = [{"amount": 1, "price": 100000, "time": now_iso, "additional": {"qlt": 4}} for _ in range(10)]
+                else:
+                    prices = []
+                return {"total": 410, "prices": prices}
+
+        api = _DeepMockApi()
+        mon = AuctionMonitor(cat, api, cache, queue.Queue())
+        cfg = MonitorConfig(mode="prod", region="ru", selected_categories=["artefact"], commission_pct=5.0, min_profit_pct=5.0)
+        found = mon._scan_one_item(proto, is_watchlist=False, config=cfg)
+        assert sorted(api.lot_offsets) == [0, 200, 400, 600], f"Expected full lot pagination, got {api.lot_offsets}"
+        assert sorted(api.hist_offsets) == [0, 200, 400], f"Expected multi-page history, got {api.hist_offsets}"
+        assert any(d.tier == (4, 0) for d in found), f"Expected qlt=4 deal from offset 600, got {found}"
+
+        # fetch_item_snapshot preserves merged history
+        api.lot_offsets.clear()
+        api.hist_offsets.clear()
+        _ts, tot, snap_lots, snap_hist = mon.fetch_item_snapshot("dm6l2", cfg, force_refresh_history=True)
+        assert tot == 700 and len(snap_lots) == 700
+        assert any(_tier_key(p.get("additional")) == (4, 0) for p in snap_hist)
+    print("[protoartefact catalog & deep qlt scan] OK")
+
+
+def test_subcategory_tree_and_per_item_selection() -> None:
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import QtMonitorWindow
+
+    # 1. parse_listing_entries subcategory parsing & category_tree()
+    raw_entries = [
+        {"data": "/items/artefact/thermal/t1.json", "color": "DEFAULT", "status": {"state": "NONE"}, "name": {"lines": {"ru": "Огонек", "en": "Ogonek"}}},
+        {"data": "/items/artefact/gravity/g1.json", "color": "DEFAULT", "status": {"state": "NONE"}, "name": {"lines": {"ru": "Ягодка", "en": "Berry"}}},
+        {"data": "/items/weapon/assault_rifle/w1.json", "color": "RANK_MASTER", "status": {"state": "NONE"}, "name": {"lines": {"ru": "А-545", "en": "A-545"}}},
+        {"data": "/items/medicine/m1.json", "color": "DEFAULT", "status": {"state": "NONE"}, "name": {"lines": {"ru": "Аптечка", "en": "Medkit"}}},
+        {"data": "/items/weapon_modules/weapon_module_core/wm1.json", "color": "DEFAULT", "status": {"state": "NONE"}, "name": {"lines": {"ru": "Ядро модуля", "en": "Core"}}},
+        {"data": "/items/misc/c1.json", "color": "DEFAULT", "status": {"state": "NONE"}, "name": {"lines": {"ru": "Аммиак", "en": "Ammonia"}}},
+    ]
+    parsed = parse_listing_entries(raw_entries)
+    by_id = {it.item_id: it for it in parsed}
+    assert by_id["t1"].category == "artefact" and by_id["t1"].subcategory == "thermal" and by_id["t1"].subcategory_ru == "Термические"
+    assert by_id["w1"].category == "weapon" and by_id["w1"].subcategory == "assault_rifle" and by_id["w1"].subcategory_ru == "Автоматы"
+    assert by_id["m1"].category == "supply" and by_id["m1"].subcategory == "medicine" and by_id["m1"].subcategory_ru == "Медикаменты"
+    assert by_id["wm1"].category == "attachment" and by_id["wm1"].subcategory == "weapon_modules" and by_id["wm1"].subcategory_ru == "Модули оружия"
+    assert by_id["c1"].category == "misc" and by_id["c1"].subcategory == "" and by_id["c1"].subcategory_ru == ""
+
+    cat = ItemCatalog(parsed)
+    tree = dict((k, subs) for k, _ru, subs in cat.category_tree())
+    assert [s[0] for s in tree["artefact"]] == ["thermal", "gravity"]
+    assert len(tree["misc"]) == 1 and tree["misc"][0][0] == "" and tree["misc"][0][2][0].item_id == "c1"
+
+    # 2. items_by_categories with category_selected_items
+    assert {it.item_id for it in cat.items_by_categories(["artefact"])} == {"t1", "g1"}
+    assert {it.item_id for it in cat.items_by_categories(["artefact"], {"artefact": ["t1"]})} == {"t1"}
+    assert {it.item_id for it in cat.items_by_categories(["artefact"], {"artefact": []})} == set()
+    assert {it.item_id for it in cat.items_by_categories(["misc"], {"artefact": ["t1"]})} == {"c1"}
+
+    # 3. MonitorConfig save/load/snapshot round-trip & backwards compatibility
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = Path(tmp) / "cfg.json"
+        cred_path = Path(tmp) / "cred.json"
+        cfg = MonitorConfig(
+            mode="prod",
+            region="ru",
+            selected_categories=["artefact"],
+            category_selected_items={"artefact": ["t1"]},
+        )
+        snap = cfg.snapshot()
+        assert snap.category_selected_items == {"artefact": ["t1"]}
+        snap.category_selected_items["artefact"].append("g1")
+        assert cfg.category_selected_items == {"artefact": ["t1"]}
+        cfg.save(cfg_path, credentials_path=cred_path)
+        loaded = MonitorConfig.load(cfg_path, credentials_path=cred_path)
+        assert loaded.selected_categories == ["artefact"]
+        assert loaded.category_selected_items == {"artefact": ["t1"]}
+
+        # Config without category_selected_items loads cleanly
+        legacy_path = Path(tmp) / "legacy.json"
+        legacy_path.write_text(json.dumps({"selected_categories": ["artefact", "misc"]}), encoding="utf-8")
+        legacy_cfg = MonitorConfig.load(legacy_path, credentials_path=cred_path)
+        assert legacy_cfg.selected_categories == ["artefact", "misc"]
+        assert legacy_cfg.category_selected_items == {}
+
+        # 4. AuctionMonitor._build_scan_queue respects category_selected_items
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        mon = AuctionMonitor(cat, _MockApi(), cache, queue.Queue())  # type: ignore[arg-type]
+        q_items, *_ = mon._build_scan_queue(loaded, cycle_num=1)
+        assert [it.item_id for it, _ in q_items] == ["t1"]
+
+        # 5. QtMonitorWindow tri-state tree & search filter
+        app = QApplication.instance() or QApplication([])
+        qt_cat = ItemCatalog([
+            ItemInfo("t1", "Огонек", "Ogonek", "artefact", "Артефакты", "DEFAULT", "NONE", "", "thermal", "Термические"),
+            ItemInfo("t2", "Пиявка", "Leech", "artefact", "Артефакты", "DEFAULT", "NONE", "", "thermal", "Термические"),
+            ItemInfo("g1", "Ягодка", "Berry", "artefact", "Артефакты", "DEFAULT", "NONE", "", "gravity", "Гравитационные"),
+            ItemInfo("c1", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+        ])
+        qt_cfg = MonitorConfig(mode="demo", region="ru", selected_categories=["artefact"])
+        win = QtMonitorWindow(
+            qt_cfg,
+            Path(tmp) / "qt_cfg.json",
+            qt_cat,
+            _MockApi(),  # type: ignore[arg-type]
+            cache,
+            credentials_path=cred_path,
+        )
+        assert win._cat_nodes["artefact"].checkState(0) == Qt.Checked
+        assert win._cat_nodes["misc"].checkState(0) == Qt.Unchecked
+        assert win._cat_sub_nodes[("artefact", "thermal")].checkState(0) == Qt.Checked
+
+        # Uncheck single item -> subnode & catnode become PartiallyChecked and override is persisted
+        win._cat_item_nodes["t2"].setCheckState(0, Qt.Unchecked)
+        app.processEvents()
+        assert win._cat_sub_nodes[("artefact", "thermal")].checkState(0) == Qt.PartiallyChecked
+        assert win._cat_nodes["artefact"].checkState(0) == Qt.PartiallyChecked
+        assert win.config.selected_categories == ["artefact"]
+        assert set(win.config.category_selected_items["artefact"]) == {"t1", "g1"}
+
+        # Check whole subcategory -> both t1 & t2 checked; catnode now Checked -> override removed
+        win._cat_sub_nodes[("artefact", "thermal")].setCheckState(0, Qt.Checked)
+        app.processEvents()
+        assert win._cat_item_nodes["t2"].checkState(0) == Qt.Checked
+        assert win._cat_nodes["artefact"].checkState(0) == Qt.Checked
+        assert "artefact" not in win.config.category_selected_items
+
+        # Uncheck g1, then test _refresh_category_labels preserves partial selection on catalog exclusion
+        win._cat_item_nodes["g1"].setCheckState(0, Qt.Unchecked)
+        app.processEvents()
+        assert set(win.config.category_selected_items["artefact"]) == {"t1", "t2"}
+        qt_cat.exclude_id("c1")
+        win._refresh_category_labels()
+        assert set(win.config.category_selected_items["artefact"]) == {"t1", "t2"}
+        assert win._cat_item_nodes["t1"].checkState(0) == Qt.Checked
+        assert win._cat_item_nodes["g1"].checkState(0) == Qt.Unchecked
+
+        # Search filter hides non-matching items and restores on clear
+        win._cat_search_inp.setText("Огонек")
+        win._apply_cat_tree_filter()
+        assert not win._cat_nodes["artefact"].isHidden()
+        assert not win._cat_sub_nodes[("artefact", "thermal")].isHidden()
+        assert not win._cat_item_nodes["t1"].isHidden()
+        assert win._cat_item_nodes["t2"].isHidden()
+        assert win._cat_sub_nodes[("artefact", "gravity")].isHidden()
+        win._cat_search_inp.setText("")
+        win._apply_cat_tree_filter()
+        assert not win._cat_item_nodes["t2"].isHidden()
+        assert not win._cat_sub_nodes[("artefact", "gravity")].isHidden()
+        win.close()
+    print("[subcategory tree & per-item selection] OK")
+
+
 def main() -> None:
     test_catalog_parsing_and_search()
     test_analyzer_math_tiers_and_ceiling()
@@ -2652,6 +2907,8 @@ def main() -> None:
     test_qt_app_and_icon_loader_smoke()
     test_qt_responsive_layout_no_overlap()
     test_monitor_active_deals_priority_and_stale_history_fastpath()
+    test_protoartefact_catalog_and_deep_qlt_scan()
+    test_subcategory_tree_and_per_item_selection()
     print("ALL TESTS PASSED")
 
 

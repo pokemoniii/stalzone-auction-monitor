@@ -27,10 +27,12 @@ from analyzer import (
     is_history_stale_or_empty,
 )
 from api_client import SPEED_PRESETS, ApiAuthError, ApiError, StalzoneApiClient
-from catalog import ItemCatalog, ItemInfo
+from catalog import DEEP_QLT_SCAN_IDS, ItemCatalog, ItemInfo
 
 
-_SECRET_FIELDS = ("client_id", "client_secret", "bearer_token")
+_SECRET_FIELDS = ("client_id", "client_secret", "bearer_token", "loot_vision_api_key")
+DEEP_QLT_MAX_LOTS = 6000
+DEEP_QLT_HISTORY_PAGES = 6
 
 
 def _default_credentials_path() -> Path:
@@ -53,12 +55,20 @@ class MonitorConfig:
     min_upgrade_level: int = MIN_UPGRADE_LEVEL
     max_upgrade_level: int = MAX_UPGRADE_LEVEL
     selected_categories: list[str] = field(default_factory=lambda: ["artefact", "misc"])
+    category_selected_items: dict[str, list[str]] = field(default_factory=dict)
     watchlist: dict[str, float | None] = field(default_factory=dict)
     client_id: str = ""
     client_secret: str = ""
     bearer_token: str = ""
     min_reliability: int = 0
     snow_enabled: bool = True
+    loot_engine: str = "local"
+    loot_min_confidence: float = 0.68
+    loot_index_version: int = 2
+    loot_vision_provider: str = "gemini"
+    loot_vision_model: str = "gemini-2.5-flash"
+    loot_vision_base_url: str = ""
+    loot_vision_api_key: str = ""
 
     def snapshot(self) -> "MonitorConfig":
         return MonitorConfig(
@@ -75,12 +85,20 @@ class MonitorConfig:
             min_upgrade_level=self.min_upgrade_level,
             max_upgrade_level=self.max_upgrade_level,
             selected_categories=list(self.selected_categories),
+            category_selected_items={k: list(v) for k, v in self.category_selected_items.items()},
             watchlist=dict(self.watchlist),
             client_id=self.client_id,
             client_secret=self.client_secret,
             bearer_token=self.bearer_token,
             min_reliability=self.min_reliability,
             snow_enabled=self.snow_enabled,
+            loot_engine=self.loot_engine,
+            loot_min_confidence=self.loot_min_confidence,
+            loot_index_version=self.loot_index_version,
+            loot_vision_provider=self.loot_vision_provider,
+            loot_vision_model=self.loot_vision_model,
+            loot_vision_base_url=self.loot_vision_base_url,
+            loot_vision_api_key=self.loot_vision_api_key,
         )
 
     @classmethod
@@ -96,6 +114,7 @@ class MonitorConfig:
         has_allowed_qualities = False
         has_show_common = False
         raw_show_common = True
+        raw_loot_idx_ver = 0
 
         if p.exists():
             try:
@@ -103,6 +122,10 @@ class MonitorConfig:
                 if isinstance(raw, dict):
                     has_allowed_qualities = "allowed_qualities" in raw
                     has_show_common = "show_common_artefacts" in raw
+                    try:
+                        raw_loot_idx_ver = int(raw.get("loot_index_version") or 0)
+                    except (TypeError, ValueError):
+                        raw_loot_idx_ver = 0
                     if has_show_common:
                         raw_show_common = bool(raw["show_common_artefacts"])
                     for k, v in raw.items():
@@ -149,6 +172,57 @@ class MonitorConfig:
         except (TypeError, ValueError):
             cfg.min_reliability = 0
         cfg.snow_enabled = bool(cfg.snow_enabled)
+        if cfg.loot_engine not in ("local", "vision"):
+            cfg.loot_engine = "local"
+        try:
+            cfg.loot_min_confidence = max(0.35, min(0.90, float(cfg.loot_min_confidence)))
+        except (TypeError, ValueError):
+            cfg.loot_min_confidence = 0.68
+        if raw_loot_idx_ver < 2:
+            if cfg.loot_min_confidence < 0.65:
+                cfg.loot_min_confidence = 0.68
+            cfg.loot_index_version = 2
+        if cfg.loot_vision_provider not in ("gemini", "openai"):
+            cfg.loot_vision_provider = "gemini"
+        cfg.loot_vision_model = str(cfg.loot_vision_model or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        cfg.loot_vision_base_url = str(cfg.loot_vision_base_url or "").strip()
+
+        if isinstance(cfg.selected_categories, list):
+            clean_cats: list[str] = []
+            seen_cats: set[str] = set()
+            for c in cfg.selected_categories:
+                if isinstance(c, str):
+                    cs = c.strip()
+                    if cs and cs not in seen_cats:
+                        seen_cats.add(cs)
+                        clean_cats.append(cs)
+            cfg.selected_categories = clean_cats
+        else:
+            cfg.selected_categories = ["artefact", "misc"]
+
+        clean_cat_items: dict[str, list[str]] = {}
+        if isinstance(cfg.category_selected_items, dict):
+            selected_set = set(cfg.selected_categories)
+            for raw_cat, raw_ids in cfg.category_selected_items.items():
+                if not isinstance(raw_cat, str):
+                    continue
+                cat_k = raw_cat.strip()
+                if not cat_k or not isinstance(raw_ids, list):
+                    continue
+                dedup_ids: list[str] = []
+                seen_item_ids: set[str] = set()
+                for raw_id in raw_ids:
+                    if isinstance(raw_id, str):
+                        iid = raw_id.strip()
+                        if iid and iid not in seen_item_ids:
+                            seen_item_ids.add(iid)
+                            dedup_ids.append(iid)
+                if dedup_ids:
+                    clean_cat_items[cat_k] = dedup_ids
+                    if cat_k not in selected_set:
+                        cfg.selected_categories.append(cat_k)
+                        selected_set.add(cat_k)
+        cfg.category_selected_items = clean_cat_items
 
         cred_has_secrets = False
         if cred_path.exists():
@@ -176,6 +250,7 @@ class MonitorConfig:
             "client_id": os.environ.get("STALZONE_CLIENT_ID", "").strip(),
             "client_secret": os.environ.get("STALZONE_CLIENT_SECRET", "").strip(),
             "bearer_token": os.environ.get("STALZONE_BEARER_TOKEN", "").strip(),
+            "loot_vision_api_key": os.environ.get("STALZONE_VISION_API_KEY", "").strip(),
         }
         for k, v in env_map.items():
             if v:
@@ -351,7 +426,10 @@ class AuctionMonitor:
                 watchlist_items.append((it, True))
                 seen_ids.add(item_id)
 
-        cat_items = self.catalog.items_by_categories(config.selected_categories)
+        cat_items = self.catalog.items_by_categories(
+            config.selected_categories,
+            config.category_selected_items,
+        )
         tradable_ids = self.cache.get_tradable_ids(region=config.region)
         active_deal_items: list[tuple[ItemInfo, bool]] = []
         hot_items: list[tuple[ItemInfo, bool]] = []
@@ -433,7 +511,7 @@ class AuctionMonitor:
         if total <= len(lots) or len(lots) < 200 or max_lots <= 200:
             return first
 
-        if category:
+        if category and item_id not in DEEP_QLT_SCAN_IDS:
             buyout_p1 = [lt for lt in lots if int(lt.get("buyoutPrice") or 0) > 0]
             if category == "artefact":
                 non_common_p1 = sum(
@@ -473,6 +551,50 @@ class AuctionMonitor:
             lots.extend(page_results.get(off, ()))
         return {"total": total, "lots": lots}
 
+    def _fetch_item_history(
+        self,
+        region: str,
+        item_id: str,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[list[dict], int | None]:
+        ev = stop_event if stop_event is not None else self._stop_event
+        first = self.api.get_history(region, item_id, limit=200, stop_event=ev)
+        prices = list(first.get("prices") or [])
+        total = int(first["total"]) if first.get("total") is not None else None
+        if ev.is_set() or item_id not in DEEP_QLT_SCAN_IDS or len(prices) < 200:
+            return prices, total
+
+        max_hist = DEEP_QLT_HISTORY_PAGES * 200
+        limit_end = min(total, max_hist) if total is not None else max_hist
+        offsets = list(range(200, limit_end, 200))
+        if not offsets:
+            return prices, total
+
+        page_results: dict[int, list[dict]] = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as pool:
+            futs = {
+                pool.submit(
+                    self.api.get_history,
+                    region,
+                    item_id,
+                    limit=200,
+                    offset=off,
+                    stop_event=ev,
+                ): off
+                for off in offsets
+            }
+            for fut in as_completed(futs):
+                off = futs[fut]
+                resp = fut.result()
+                page_results[off] = list(resp.get("prices") or [])
+
+        if ev.is_set():
+            return prices, total
+
+        for off in offsets:
+            prices.extend(page_results.get(off, ()))
+        return prices, total
+
     def fetch_item_snapshot(
         self,
         item_id: str,
@@ -486,6 +608,8 @@ class AuctionMonitor:
     ) -> tuple[float, int, list[dict], list[dict]]:
         """Fetch live lots (and optionally history) for one item and update caches."""
         ev = stop_event if stop_event is not None else threading.Event()
+        is_deep = item_id in DEEP_QLT_SCAN_IDS
+        eff_max_lots = max(max_lots, DEEP_QLT_MAX_LOTS) if is_deep else max_lots
         cached_hist: list[dict] | None = None
         if not force_refresh_history and fetch_history_if_missing:
             cached_hist = self.cache.get_history(item_id, mode=config.mode, region=config.region)
@@ -499,17 +623,21 @@ class AuctionMonitor:
 
             def _fetch_hist() -> None:
                 try:
-                    resp = self.api.get_history(config.region, item_id, limit=200, stop_event=ev)
+                    fetched_prices, fetched_total = self._fetch_item_history(
+                        config.region,
+                        item_id,
+                        stop_event=ev,
+                    )
                     if not ev.is_set():
-                        hist_holder["prices"] = list(resp.get("prices") or [])
-                        if resp.get("total") is not None:
-                            hist_holder["total"] = int(resp["total"])
+                        hist_holder["prices"] = fetched_prices
+                        if fetched_total is not None:
+                            hist_holder["total"] = fetched_total
                 except BaseException as exc:
                     hist_errors.append(exc)
 
             t_hist = threading.Thread(target=_fetch_hist, daemon=True)
             t_hist.start()
-            lots_resp = self._fetch_lots_paginated(config.region, item_id, max_lots=max_lots, stop_event=ev)
+            lots_resp = self._fetch_lots_paginated(config.region, item_id, max_lots=eff_max_lots, stop_event=ev)
             t_hist.join()
 
             if ev.is_set():
@@ -521,20 +649,21 @@ class AuctionMonitor:
                 raise hist_errors[0]
             history_prices = hist_holder.get("prices", [])
             hist_total = hist_holder.get("total")
+            eff_merge = merge_history or is_deep
             self.cache.set_history(
                 item_id,
                 history_prices,
                 mode=config.mode,
                 region=config.region,
-                merge=merge_history,
+                merge=eff_merge,
                 total=hist_total,
             )
-            if merge_history:
+            if eff_merge:
                 history_prices = self.cache.get_history_any_age(item_id, mode=config.mode, region=config.region)
             if save_cache:
                 self.cache.save()
         else:
-            lots_resp = self._fetch_lots_paginated(config.region, item_id, max_lots=max_lots, stop_event=ev)
+            lots_resp = self._fetch_lots_paginated(config.region, item_id, max_lots=eff_max_lots, stop_event=ev)
             if ev.is_set():
                 return time.time(), 0, [], []
             if cached_hist is not None:
@@ -823,10 +952,15 @@ class AuctionMonitor:
         if self._stop_event.is_set():
             return []
 
+        is_deep = item.item_id in DEEP_QLT_SCAN_IDS
         max_lots = (
             max_lots_override
             if max_lots_override is not None
-            else (600 if is_watchlist else (400 if item.category == "artefact" else 200))
+            else (
+                DEEP_QLT_MAX_LOTS
+                if is_deep
+                else (600 if is_watchlist else (400 if item.category == "artefact" else 200))
+            )
         )
         target_price = config.watchlist.get(item.item_id) if is_watchlist else None
         need_history = target_price is None or target_price <= 0
@@ -848,19 +982,20 @@ class AuctionMonitor:
         # If item is already known hot/watchlist and neither fresh nor <24h history is cached, fetch both concurrently
         prefetched_hist: list[dict] | None = None
         if need_history and cached_hist is None and not stale_hist and (is_watchlist or is_hot):
-            hist_holder: dict[str, list[dict]] = {}
+            hist_holder: dict = {}
             hist_errors: list[BaseException] = []
 
             def _fetch_hist() -> None:
                 try:
-                    resp = self.api.get_history(
+                    fetched_prices, fetched_total = self._fetch_item_history(
                         config.region,
                         item.item_id,
-                        limit=200,
                         stop_event=self._stop_event,
                     )
                     if not self._stop_event.is_set():
-                        hist_holder["prices"] = resp.get("prices") or []
+                        hist_holder["prices"] = fetched_prices
+                        if fetched_total is not None:
+                            hist_holder["total"] = fetched_total
                 except BaseException as exc:
                     hist_errors.append(exc)
 
@@ -879,7 +1014,16 @@ class AuctionMonitor:
                 raise hist_errors[0]
             if "prices" in hist_holder:
                 prefetched_hist = hist_holder["prices"]
-                self.cache.set_history(item.item_id, prefetched_hist, mode=config.mode, region=config.region)
+                self.cache.set_history(
+                    item.item_id,
+                    prefetched_hist,
+                    mode=config.mode,
+                    region=config.region,
+                    merge=is_deep,
+                    total=hist_holder.get("total"),
+                )
+                if is_deep:
+                    prefetched_hist = self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
         else:
             lots_resp = self._fetch_lots_paginated(
                 config.region,
@@ -931,16 +1075,26 @@ class AuctionMonitor:
                 history_prices = stale_hist
                 used_stale_fastpath = True
             else:
-                hist_resp = self.api.get_history(
+                fetched_prices, fetched_total = self._fetch_item_history(
                     config.region,
                     item.item_id,
-                    limit=200,
                     stop_event=self._stop_event,
                 )
                 if self._stop_event.is_set():
                     return []
-                history_prices = hist_resp.get("prices") or []
-                self.cache.set_history(item.item_id, history_prices, mode=config.mode, region=config.region)
+                self.cache.set_history(
+                    item.item_id,
+                    fetched_prices,
+                    mode=config.mode,
+                    region=config.region,
+                    merge=is_deep,
+                    total=fetched_total,
+                )
+                history_prices = (
+                    self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
+                    if is_deep
+                    else fetched_prices
+                )
         else:
             fresh_hist = self.cache.get_history(item.item_id, mode=config.mode, region=config.region)
             if fresh_hist is not None:
@@ -963,16 +1117,26 @@ class AuctionMonitor:
 
         # Confirm candidate deals against fresh /history when we skipped it via stale-history fastpath
         if used_stale_fastpath and deals and not self._stop_event.is_set():
-            hist_resp = self.api.get_history(
+            fetched_prices, fetched_total = self._fetch_item_history(
                 config.region,
                 item.item_id,
-                limit=200,
                 stop_event=self._stop_event,
             )
             if self._stop_event.is_set():
                 return []
-            history_prices = hist_resp.get("prices") or []
-            self.cache.set_history(item.item_id, history_prices, mode=config.mode, region=config.region)
+            self.cache.set_history(
+                item.item_id,
+                fetched_prices,
+                mode=config.mode,
+                region=config.region,
+                merge=is_deep,
+                total=fetched_total,
+            )
+            history_prices = (
+                self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
+                if is_deep
+                else fetched_prices
+            )
             deals = evaluate_lots(
                 item=item,
                 lots=buyout_lots,
@@ -1086,7 +1250,11 @@ class AuctionMonitor:
                 # Prune deals ONLY for unchecked categories or permanently excluded items
                 # (keep deals for warm/cold items skipped in this cycle!)
                 all_selected_ids = set(config.watchlist.keys()) | {
-                    it.item_id for it in self.catalog.items_by_categories(config.selected_categories)
+                    it.item_id
+                    for it in self.catalog.items_by_categories(
+                        config.selected_categories,
+                        config.category_selected_items,
+                    )
                 }
                 pruned = False
                 for old_id in [k for k in deals_by_item if k not in all_selected_ids]:

@@ -1552,6 +1552,10 @@ class MonitorApp:
         self.config.min_upgrade_level = lo
         self.config.max_upgrade_level = hi
         self.config.selected_categories = [k for k, v in self._cat_vars.items() if v.get()]
+        selected_set = set(self.config.selected_categories)
+        self.config.category_selected_items = {
+            k: v for k, v in self.config.category_selected_items.items() if k in selected_set
+        }
         try:
             self.config.commission_pct = float(self.comm_var.get().replace(",", "."))
         except ValueError:
