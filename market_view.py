@@ -33,6 +33,7 @@ from catalog import (
     ItemCatalog,
     ItemInfo,
     get_rarity_hex,
+    item_matches_query,
 )
 from monitor import AuctionMonitor, MonitorConfig
 
@@ -125,13 +126,8 @@ def filter_and_sort_catalog(
             rec = hist.get(it.item_id)
             if rec is None or rec[1] <= 0:
                 continue
-        if q:
-            if (
-                q not in it.name_ru.lower()
-                and q not in it.name_en.lower()
-                and q not in it.item_id.lower()
-            ):
-                continue
+        if q and not item_matches_query(it, q):
+            continue
         filtered.append(it)
 
     if sort_col == "price":

@@ -13,6 +13,7 @@ from typing import Callable
 
 from analyzer import (
     ALL_QUALITIES,
+    ALL_UPGRADE_LEVELS,
     MAX_UPGRADE_LEVEL,
     MIN_UPGRADE_LEVEL,
     DealResult,
@@ -54,6 +55,7 @@ class MonitorConfig:
     allowed_qualities: list[int] = field(default_factory=lambda: list(ALL_QUALITIES))
     min_upgrade_level: int = MIN_UPGRADE_LEVEL
     max_upgrade_level: int = MAX_UPGRADE_LEVEL
+    allowed_upgrades: list[int] | None = None
     selected_categories: list[str] = field(default_factory=lambda: ["artefact", "misc"])
     category_selected_items: dict[str, list[str]] = field(default_factory=dict)
     watchlist: dict[str, float | None] = field(default_factory=dict)
@@ -84,6 +86,7 @@ class MonitorConfig:
             allowed_qualities=list(self.allowed_qualities),
             min_upgrade_level=self.min_upgrade_level,
             max_upgrade_level=self.max_upgrade_level,
+            allowed_upgrades=list(self.allowed_upgrades) if self.allowed_upgrades is not None else None,
             selected_categories=list(self.selected_categories),
             category_selected_items={k: list(v) for k, v in self.category_selected_items.items()},
             watchlist=dict(self.watchlist),
@@ -112,6 +115,7 @@ class MonitorConfig:
         cfg = cls()
         legacy_secrets: dict[str, str] = {}
         has_allowed_qualities = False
+        has_allowed_upgrades = False
         has_show_common = False
         raw_show_common = True
         raw_loot_idx_ver = 0
@@ -121,6 +125,7 @@ class MonitorConfig:
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     has_allowed_qualities = "allowed_qualities" in raw
+                    has_allowed_upgrades = "allowed_upgrades" in raw
                     has_show_common = "show_common_artefacts" in raw
                     try:
                         raw_loot_idx_ver = int(raw.get("loot_index_version") or 0)
@@ -166,6 +171,29 @@ class MonitorConfig:
         cfg.max_upgrade_level = _clamp_upgrade(cfg.max_upgrade_level, MAX_UPGRADE_LEVEL)
         if cfg.min_upgrade_level > cfg.max_upgrade_level:
             cfg.max_upgrade_level = cfg.min_upgrade_level
+        if has_allowed_upgrades:
+            if cfg.allowed_upgrades is None:
+                cfg.allowed_upgrades = None
+            elif isinstance(cfg.allowed_upgrades, list):
+                cleaned_upgs = sorted(
+                    {
+                        int(u)
+                        for u in cfg.allowed_upgrades
+                        if isinstance(u, int)
+                        and not isinstance(u, bool)
+                        and MIN_UPGRADE_LEVEL <= u <= MAX_UPGRADE_LEVEL
+                    }
+                )
+                if not cleaned_upgs or len(cleaned_upgs) == len(ALL_UPGRADE_LEVELS):
+                    cfg.allowed_upgrades = None
+                else:
+                    cfg.allowed_upgrades = cleaned_upgs
+            else:
+                cfg.allowed_upgrades = None
+        elif cfg.min_upgrade_level > MIN_UPGRADE_LEVEL or cfg.max_upgrade_level < MAX_UPGRADE_LEVEL:
+            cfg.allowed_upgrades = list(range(cfg.min_upgrade_level, cfg.max_upgrade_level + 1))
+        else:
+            cfg.allowed_upgrades = None
         cfg.show_common_artefacts = 0 in cfg.allowed_qualities
         try:
             cfg.min_reliability = max(0, min(100, int(cfg.min_reliability)))
@@ -1305,6 +1333,7 @@ class AuctionMonitor:
                     snapshot = self._flatten_active_deals(deals_by_item)
                     live_cfg = self._get_config_snapshot()
                     allowed_q = set(live_cfg.allowed_qualities)
+                    allowed_u = set(live_cfg.allowed_upgrades) if live_cfg.allowed_upgrades is not None else None
                     visible_keys = {
                         d.lot_key
                         for d in snapshot
@@ -1313,6 +1342,7 @@ class AuctionMonitor:
                             allowed_qualities=allowed_q,
                             min_upgrade=live_cfg.min_upgrade_level,
                             max_upgrade=live_cfg.max_upgrade_level,
+                            allowed_upgrades=allowed_u,
                         )
                     }
                     new_keys = visible_keys - self._seen_lot_keys
@@ -1448,6 +1478,7 @@ class AuctionMonitor:
                 cycle_deals = self._flatten_active_deals(deals_by_item)
                 live_cfg = self._get_config_snapshot()
                 allowed_q = set(live_cfg.allowed_qualities)
+                allowed_u = set(live_cfg.allowed_upgrades) if live_cfg.allowed_upgrades is not None else None
                 current_keys = {
                     d.lot_key
                     for d in cycle_deals
@@ -1456,6 +1487,7 @@ class AuctionMonitor:
                         allowed_qualities=allowed_q,
                         min_upgrade=live_cfg.min_upgrade_level,
                         max_upgrade=live_cfg.max_upgrade_level,
+                        allowed_upgrades=allowed_u,
                     )
                 }
                 new_count = len(current_keys - self._seen_lot_keys)

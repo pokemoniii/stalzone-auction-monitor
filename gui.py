@@ -19,6 +19,7 @@ from analyzer import (
     MAX_UPGRADE_LEVEL,
     MIN_UPGRADE_LEVEL,
     QUALITY_NAMES,
+    UPGRADE_PRESET_LEVELS,
     DealResult,
     DiskCache,
     OrderBookEntry,
@@ -82,11 +83,13 @@ def filter_deals(
     allowed_qualities: set[int] | list[int] | tuple[int, ...] | None = None,
     min_upgrade: int = MIN_UPGRADE_LEVEL,
     max_upgrade: int = MAX_UPGRADE_LEVEL,
+    allowed_upgrades: set[int] | list[int] | tuple[int, ...] | None = None,
     catalog_by_id: dict[str, ItemInfo] | None = None,
 ) -> list[DealResult]:
-    """Filter deals by category, quality, enhancement range, and text query."""
+    """Filter deals by category, quality, enhancement range or set, and text query."""
     q = query.strip().lower()
     allowed_set = set(allowed_qualities) if allowed_qualities is not None else None
+    allowed_upg_set = set(allowed_upgrades) if allowed_upgrades is not None else None
     result: list[DealResult] = []
     for d in deals:
         item = catalog_by_id.get(d.item_id) if catalog_by_id is not None else None
@@ -98,6 +101,7 @@ def filter_deals(
             allowed_qualities=allowed_set,
             min_upgrade=min_upgrade,
             max_upgrade=max_upgrade,
+            allowed_upgrades=allowed_upg_set,
             item=item,
         ):
             continue
@@ -1006,28 +1010,39 @@ class MonitorApp:
             ).pack(side=tk.LEFT, padx=(0, 2))
 
         tk.Label(tier_bar, text="Заточка:", bg=BG_PANEL, fg=FG_MUTED).pack(side=tk.LEFT, padx=(10, 4))
-        self.min_upgrade_var = tk.StringVar(value=f"+{self.config.min_upgrade_level}")
-        min_upg_cb = ttk.Combobox(
+        is_all_upg = self.config.allowed_upgrades is None
+        selected_upg = set(self.config.allowed_upgrades) if self.config.allowed_upgrades is not None else set()
+        self._upgrade_all_var = tk.BooleanVar(value=is_all_upg)
+        tk.Checkbutton(
             tier_bar,
-            textvariable=self.min_upgrade_var,
-            values=UPGRADE_LABELS,
-            width=4,
-            state="readonly",
-        )
-        min_upg_cb.pack(side=tk.LEFT)
-        min_upg_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_upgrade_filter_changed("min"))
-
-        tk.Label(tier_bar, text="–", bg=BG_PANEL, fg=FG_MUTED).pack(side=tk.LEFT, padx=3)
-        self.max_upgrade_var = tk.StringVar(value=f"+{self.config.max_upgrade_level}")
-        max_upg_cb = ttk.Combobox(
-            tier_bar,
-            textvariable=self.max_upgrade_var,
-            values=UPGRADE_LABELS,
-            width=4,
-            state="readonly",
-        )
-        max_upg_cb.pack(side=tk.LEFT)
-        max_upg_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_upgrade_filter_changed("max"))
+            text="все",
+            variable=self._upgrade_all_var,
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            selectcolor=BG_INPUT,
+            activebackground=BG_PANEL,
+            activeforeground=FG_TEXT,
+            padx=2,
+            pady=0,
+            command=self._on_upgrade_all_clicked,
+        ).pack(side=tk.LEFT, padx=(0, 2))
+        self._upgrade_preset_vars: dict[int, tk.BooleanVar] = {}
+        for lvl in UPGRADE_PRESET_LEVELS:
+            var = tk.BooleanVar(value=(not is_all_upg) and (lvl in selected_upg))
+            self._upgrade_preset_vars[lvl] = var
+            tk.Checkbutton(
+                tier_bar,
+                text=f"+{lvl}",
+                variable=var,
+                bg=BG_PANEL,
+                fg=FG_TEXT,
+                selectcolor=BG_INPUT,
+                activebackground=BG_PANEL,
+                activeforeground=FG_TEXT,
+                padx=2,
+                pady=0,
+                command=lambda lv=lvl: self._on_upgrade_preset_clicked(lv),
+            ).pack(side=tk.LEFT, padx=(0, 2))
 
         self.reset_tier_filters_btn = ttk.Button(
             tier_bar,
@@ -1467,54 +1482,74 @@ class MonitorApp:
         if hasattr(self, "market_page"):
             self.market_page.on_watchlist_changed()
 
-    def _current_tier_filters(self) -> tuple[list[int], int, int]:
+    def _current_tier_filters(self) -> tuple[list[int], list[int] | None]:
         if self._quality_vars:
             allowed = [q for q in ALL_QUALITIES if self._quality_vars[q].get()]
         else:
             allowed = list(self.config.allowed_qualities)
-        min_upg = (
-            parse_upgrade_level(self.min_upgrade_var.get(), MIN_UPGRADE_LEVEL)
-            if hasattr(self, "min_upgrade_var")
-            else self.config.min_upgrade_level
+        allowed_upg = (
+            list(self.config.allowed_upgrades)
+            if self.config.allowed_upgrades is not None
+            else None
         )
-        max_upg = (
-            parse_upgrade_level(self.max_upgrade_var.get(), MAX_UPGRADE_LEVEL)
-            if hasattr(self, "max_upgrade_var")
-            else self.config.max_upgrade_level
-        )
-        return allowed, min_upg, max_upg
+        return allowed, allowed_upg
+
+    def _sync_upgrade_vars_from_config(self) -> None:
+        is_all = self.config.allowed_upgrades is None
+        if hasattr(self, "_upgrade_all_var"):
+            self._upgrade_all_var.set(is_all)
+        selected = set(self.config.allowed_upgrades) if self.config.allowed_upgrades is not None else set()
+        if hasattr(self, "_upgrade_preset_vars"):
+            for lvl, var in self._upgrade_preset_vars.items():
+                var.set((not is_all) and (lvl in selected))
 
     def _update_tier_reset_btn(self) -> None:
         if not hasattr(self, "reset_tier_filters_btn"):
             return
-        allowed, min_upg, max_upg = self._current_tier_filters()
+        allowed, allowed_upg = self._current_tier_filters()
         has_active = (
             len(allowed) < len(ALL_QUALITIES)
-            or min_upg > MIN_UPGRADE_LEVEL
-            or max_upg < MAX_UPGRADE_LEVEL
+            or allowed_upg is not None
             or self._deals_cat_key != "all"
         )
         self.reset_tier_filters_btn.configure(state=tk.NORMAL if has_active else tk.DISABLED)
 
     def _on_quality_filter_changed(self) -> None:
-        allowed, _, _ = self._current_tier_filters()
+        allowed, _ = self._current_tier_filters()
         self.config.allowed_qualities = allowed
         self.config.show_common_artefacts = 0 in allowed
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
         self._render_deals()
 
-    def _on_upgrade_filter_changed(self, changed: str) -> None:
-        _, lo, hi = self._current_tier_filters()
-        if lo > hi:
-            if changed == "min":
-                hi = lo
-                self.max_upgrade_var.set(f"+{hi}")
+    def _on_upgrade_all_clicked(self) -> None:
+        self.config.allowed_upgrades = None
+        self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
+        self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+        self._sync_upgrade_vars_from_config()
+        self._save_config(save_credentials=False)
+        self.monitor.update_config(self.config)
+        self._render_deals()
+
+    def _on_upgrade_preset_clicked(self, lvl: int) -> None:
+        if self.config.allowed_upgrades is None:
+            selected = {lvl}
+        else:
+            selected = set(self.config.allowed_upgrades) & set(UPGRADE_PRESET_LEVELS)
+            if lvl in selected:
+                selected.discard(lvl)
             else:
-                lo = hi
-                self.min_upgrade_var.set(f"+{lo}")
-        self.config.min_upgrade_level = lo
-        self.config.max_upgrade_level = hi
+                selected.add(lvl)
+        if not selected:
+            self.config.allowed_upgrades = None
+            self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
+            self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+        else:
+            sorted_sel = sorted(selected)
+            self.config.allowed_upgrades = sorted_sel
+            self.config.min_upgrade_level = sorted_sel[0]
+            self.config.max_upgrade_level = sorted_sel[-1]
+        self._sync_upgrade_vars_from_config()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
         self._render_deals()
@@ -1523,15 +1558,13 @@ class MonitorApp:
         for q in ALL_QUALITIES:
             if q in self._quality_vars:
                 self._quality_vars[q].set(True)
-        if hasattr(self, "min_upgrade_var"):
-            self.min_upgrade_var.set(f"+{MIN_UPGRADE_LEVEL}")
-        if hasattr(self, "max_upgrade_var"):
-            self.max_upgrade_var.set(f"+{MAX_UPGRADE_LEVEL}")
         self._deals_cat_key = "all"
         self.config.allowed_qualities = list(ALL_QUALITIES)
         self.config.show_common_artefacts = True
+        self.config.allowed_upgrades = None
         self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
         self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+        self._sync_upgrade_vars_from_config()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
         self._render_deals()
@@ -1544,13 +1577,9 @@ class MonitorApp:
         raw_speed = self.speed_var.get()
         self.config.speed = SPEED_LABEL_TO_KEY.get(raw_speed, raw_speed if raw_speed in SPEED_PRESETS else "auto_max")
         self.config.sound_enabled = self.sound_var.get()
-        allowed, lo, hi = self._current_tier_filters()
-        if lo > hi:
-            hi = lo
+        allowed, _ = self._current_tier_filters()
         self.config.allowed_qualities = allowed
         self.config.show_common_artefacts = 0 in allowed
-        self.config.min_upgrade_level = lo
-        self.config.max_upgrade_level = hi
         self.config.selected_categories = [k for k, v in self._cat_vars.items() if v.get()]
         selected_set = set(self.config.selected_categories)
         self.config.category_selected_items = {
@@ -1692,23 +1721,23 @@ class MonitorApp:
 
         self._refresh_deals_category_options()
         self.deals = sort_deals(self.deals, self._sort_col, self._sort_desc)
-        allowed, min_upg, max_upg = self._current_tier_filters()
+        allowed, allowed_upg = self._current_tier_filters()
         q = self.deals_filter_var.get().strip() if hasattr(self, "deals_filter_var") else ""
         self._visible_deals = filter_deals(
             self.deals,
             query=q,
             category=self._deals_cat_key,
             allowed_qualities=allowed,
-            min_upgrade=min_upg,
-            max_upgrade=max_upg,
+            min_upgrade=self.config.min_upgrade_level,
+            max_upgrade=self.config.max_upgrade_level,
+            allowed_upgrades=allowed_upg,
             catalog_by_id=self.catalog.by_id,
         )
         filters_active = (
             bool(q)
             or self._deals_cat_key != "all"
             or len(allowed) < len(ALL_QUALITIES)
-            or min_upg > MIN_UPGRADE_LEVEL
-            or max_upg < MAX_UPGRADE_LEVEL
+            or allowed_upg is not None
         )
         if filters_active:
             self.deals_count_lbl.configure(text=f"Показано {len(self._visible_deals)} из {len(self.deals)}")

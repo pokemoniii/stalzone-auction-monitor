@@ -75,6 +75,7 @@ from analyzer import (
     MAX_UPGRADE_LEVEL,
     MIN_UPGRADE_LEVEL,
     QUALITY_NAMES,
+    UPGRADE_PRESET_LEVELS,
     DealResult,
     DiskCache,
     _parse_iso_dt,
@@ -96,6 +97,7 @@ from catalog import (
     ItemCatalog,
     ItemInfo,
     get_rarity_hex,
+    item_matches_query,
     resolve_quality_level,
     resolve_rarity_tier,
 )
@@ -104,7 +106,6 @@ from gui import (
     filter_deals,
     fmt_rub,
     parse_target_price,
-    parse_upgrade_level,
     resolve_app_icon_path,
     sort_deals,
 )
@@ -1958,18 +1959,29 @@ class QtMonitorWindow(QMainWindow):
         self._min_rel_inp.editingFinished.connect(self._on_profit_rel_changed)
         fl.addWidget(make_inline_group(flbl("НАДЁЖНОСТЬ ≥"), self._min_rel_inp))
 
-        self._min_upg_inp = QLineEdit("" if self.config.min_upgrade_level == 0 else f"+{self.config.min_upgrade_level}")
-        self._min_upg_inp.setPlaceholderText("от")
-        self._min_upg_inp.setFixedWidth(40)
-        self._min_upg_inp.setAlignment(Qt.AlignCenter)
-        self._min_upg_inp.editingFinished.connect(self._on_upgrade_inputs_changed)
-
-        self._max_upg_inp = QLineEdit("" if self.config.max_upgrade_level == 15 else f"+{self.config.max_upgrade_level}")
-        self._max_upg_inp.setPlaceholderText("до")
-        self._max_upg_inp.setFixedWidth(40)
-        self._max_upg_inp.setAlignment(Qt.AlignCenter)
-        self._max_upg_inp.editingFinished.connect(self._on_upgrade_inputs_changed)
-        fl.addWidget(make_inline_group(flbl("ЗАТОЧКА"), self._min_upg_inp, QLabel("–"), self._max_upg_inp, spacing=5))
+        upg_seg_wrap = QFrame()
+        upg_seg_wrap.setObjectName("segWrap")
+        upg_seg_wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        upg_seg_wrap.setToolTip("Выбор уровней заточки (можно выбрать несколько, например +0 и +15)")
+        usl = QHBoxLayout(upg_seg_wrap)
+        usl.setContentsMargins(2, 2, 2, 2)
+        usl.setSpacing(2)
+        self._upg_all_btn = QPushButton("все")
+        self._upg_all_btn.setObjectName("segBtn")
+        self._upg_all_btn.setCheckable(True)
+        self._upg_all_btn.setMinimumWidth(36)
+        self._upg_all_btn.clicked.connect(self._on_upgrade_all_clicked)
+        usl.addWidget(self._upg_all_btn)
+        self._upg_preset_btns: dict[int, QPushButton] = {}
+        for lvl in UPGRADE_PRESET_LEVELS:
+            b = QPushButton(f"+{lvl}")
+            b.setObjectName("segBtn")
+            b.setCheckable(True)
+            b.setMinimumWidth(34)
+            b.clicked.connect(lambda _c=False, lv=lvl: self._on_upgrade_preset_clicked(lv))
+            usl.addWidget(b)
+            self._upg_preset_btns[lvl] = b
+        fl.addWidget(make_inline_group(flbl("ЗАТОЧКА"), upg_seg_wrap))
 
         self._deals_search_inp = QLineEdit()
         self._deals_search_inp.setPlaceholderText("Поиск по лотам...")
@@ -2078,6 +2090,7 @@ class QtMonitorWindow(QMainWindow):
             on_ensure_credentials=self._ensure_prod_credentials,
             on_toggle_watchlist=self.toggle_watchlist_item,
             on_sync_config=self._sync_config_from_ui,
+            on_region_change=self._set_region,
         )
         self._pages.addWidget(self.market_page)
 
@@ -2440,13 +2453,41 @@ class QtMonitorWindow(QMainWindow):
         self.monitor.update_config(self.config)
         self._render_deals()
 
-    def _on_upgrade_inputs_changed(self) -> None:
-        lo = parse_upgrade_level(self._min_upg_inp.text() or "0", MIN_UPGRADE_LEVEL)
-        hi = parse_upgrade_level(self._max_upg_inp.text() or "15", MAX_UPGRADE_LEVEL)
-        if lo > hi:
-            hi = lo
-        self.config.min_upgrade_level = lo
-        self.config.max_upgrade_level = hi
+    def _sync_upgrade_buttons_from_config(self) -> None:
+        is_all = self.config.allowed_upgrades is None
+        self._upg_all_btn.setChecked(is_all)
+        selected = set(self.config.allowed_upgrades) if self.config.allowed_upgrades is not None else set()
+        for lvl, btn in self._upg_preset_btns.items():
+            btn.setChecked((not is_all) and (lvl in selected))
+
+    def _on_upgrade_all_clicked(self) -> None:
+        self.config.allowed_upgrades = None
+        self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
+        self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+        self._sync_upgrade_buttons_from_config()
+        self._save_config(save_credentials=False)
+        self.monitor.update_config(self.config)
+        self._render_deals()
+
+    def _on_upgrade_preset_clicked(self, lvl: int) -> None:
+        if self.config.allowed_upgrades is None:
+            selected = {lvl}
+        else:
+            selected = set(self.config.allowed_upgrades) & set(UPGRADE_PRESET_LEVELS)
+            if lvl in selected:
+                selected.discard(lvl)
+            else:
+                selected.add(lvl)
+        if not selected:
+            self.config.allowed_upgrades = None
+            self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
+            self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+        else:
+            sorted_sel = sorted(selected)
+            self.config.allowed_upgrades = sorted_sel
+            self.config.min_upgrade_level = sorted_sel[0]
+            self.config.max_upgrade_level = sorted_sel[-1]
+        self._sync_upgrade_buttons_from_config()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
         self._render_deals()
@@ -2467,6 +2508,7 @@ class QtMonitorWindow(QMainWindow):
         self._deals_cat_key = "all"
         self.config.allowed_qualities = list(ALL_QUALITIES)
         self.config.show_common_artefacts = True
+        self.config.allowed_upgrades = None
         self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
         self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
         self.config.min_profit_total = 0.0
@@ -2485,13 +2527,11 @@ class QtMonitorWindow(QMainWindow):
         self._update_rarity_btn_text()
         self._min_profit_inp.setText(_fmt_shorthand_profit(self.config.min_profit_total))
         self._min_rel_inp.setText(str(self.config.min_reliability))
-        self._min_upg_inp.setText("" if self.config.min_upgrade_level == 0 else f"+{self.config.min_upgrade_level}")
-        self._max_upg_inp.setText("" if self.config.max_upgrade_level == 15 else f"+{self.config.max_upgrade_level}")
+        self._sync_upgrade_buttons_from_config()
         self._snow_btn.setChecked(self.config.snow_enabled)
 
     def _sync_config_from_ui(self) -> None:
         self._on_profit_rel_changed()
-        self._on_upgrade_inputs_changed()
 
     def _save_config(self, *, save_credentials: bool = False) -> None:
         self.config.save(
@@ -2803,8 +2843,7 @@ class QtMonitorWindow(QMainWindow):
                             item_id = i_meta[2] if isinstance(i_meta, tuple) and len(i_meta) >= 3 else ""
                             it = self.catalog.by_id.get(item_id)
                             item_match = sub_match or (
-                                it is not None
-                                and (q in it.name_ru.lower() or q in it.name_en.lower() or q in item_id.lower())
+                                it is not None and item_matches_query(it, q)
                             )
                             item_node.setHidden(not item_match)
                             if item_match:
@@ -2823,8 +2862,7 @@ class QtMonitorWindow(QMainWindow):
                         item_id = ch_meta[2] if len(ch_meta) >= 3 else ""
                         it = self.catalog.by_id.get(item_id)
                         item_match = cat_match or (
-                            it is not None
-                            and (q in it.name_ru.lower() or q in it.name_en.lower() or q in item_id.lower())
+                            it is not None and item_matches_query(it, q)
                         )
                         ch.setHidden(not item_match)
                         if item_match:
@@ -3067,6 +3105,7 @@ class QtMonitorWindow(QMainWindow):
         allowed_q = list(self.config.allowed_qualities)
         min_upg = self.config.min_upgrade_level
         max_upg = self.config.max_upgrade_level
+        allowed_u = list(self.config.allowed_upgrades) if self.config.allowed_upgrades is not None else None
 
         filtered = filter_deals(
             sorted_all,
@@ -3075,6 +3114,7 @@ class QtMonitorWindow(QMainWindow):
             allowed_qualities=allowed_q,
             min_upgrade=min_upg,
             max_upgrade=max_upg,
+            allowed_upgrades=allowed_u,
             catalog_by_id=self.catalog.by_id,
         )
         bought_keys = set(self._bought_lots.keys())
@@ -3090,6 +3130,7 @@ class QtMonitorWindow(QMainWindow):
             bool(q)
             or self._deals_cat_key != "all"
             or len(allowed_q) < len(ALL_QUALITIES)
+            or allowed_u is not None
             or min_upg > MIN_UPGRADE_LEVEL
             or max_upg < MAX_UPGRADE_LEVEL
             or self.config.min_profit_total > 0

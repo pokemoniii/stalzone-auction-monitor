@@ -24,6 +24,8 @@ QUALITY_NAMES = {
 ALL_QUALITIES: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
 MIN_UPGRADE_LEVEL = 0
 MAX_UPGRADE_LEVEL = 15
+ALL_UPGRADE_LEVELS: tuple[int, ...] = tuple(range(MIN_UPGRADE_LEVEL, MAX_UPGRADE_LEVEL + 1))
+UPGRADE_PRESET_LEVELS: tuple[int, ...] = (0, 5, 10, 15)
 
 _HISTORY_ADDITIONAL_KEYS = ("qlt", "ptn", "upgrade_level", "stats_random", "buyer")
 _LOT_ADDITIONAL_KEYS = ("qlt", "ptn", "upgrade_level", "stats_random")
@@ -146,6 +148,7 @@ def deal_matches_filters(
     allowed_qualities: set[int] | list[int] | tuple[int, ...] | None = None,
     min_upgrade: int = MIN_UPGRADE_LEVEL,
     max_upgrade: int = MAX_UPGRADE_LEVEL,
+    allowed_upgrades: set[int] | list[int] | tuple[int, ...] | None = None,
     item: ItemInfo | None = None,
 ) -> bool:
     """Return True if deal passes quality (0..5) and enhancement (+0..+15) filters."""
@@ -161,7 +164,10 @@ def deal_matches_filters(
             return False
 
     lvl = int(deal.tier[1])
-    if lvl < min_upgrade or lvl > max_upgrade:
+    if allowed_upgrades is not None:
+        if lvl not in allowed_upgrades:
+            return False
+    elif lvl < min_upgrade or lvl > max_upgrade:
         return False
 
     return True
@@ -987,6 +993,8 @@ TIMEFRAME_HOURS: dict[str, int | None] = {
     "24h": 24,
     "7d": 168,
     "30d": 720,
+    "90d": 2160,
+    "365d": 8760,
     "all": None,
 }
 
@@ -1056,6 +1064,15 @@ class TierSummaryRow:
     sales_7d: int
     sales_total: int
     volatility_pct: float | None
+
+
+@dataclass(slots=True)
+class MarketCardSummary:
+    median_unit: float | None
+    sales_24h: int
+    sales_total: int
+    sparkline: tuple[float, ...]
+    cached_ts: float
 
 
 @dataclass(slots=True)
@@ -1387,6 +1404,7 @@ class DiskCache:
         self._na_dirty = False
         self._history_version: int = 0
         self._summary_cache: dict[str, tuple[int, tuple[float | None, int, float]]] = {}
+        self._card_summary_cache: dict[str, tuple[int, int, MarketCardSummary]] = {}
 
         self._history: dict[str, dict] = self._load_v2_entries(self.history_path)
         if self._history:
@@ -1589,6 +1607,136 @@ class DiskCache:
                         self._summary_cache[full_key] = (rec_id, summary)
         return out
 
+    @staticmethod
+    def _build_market_card_summary(rec: dict, now_ts: float) -> MarketCardSummary:
+        prices = rec.get("prices") or []
+        cutoff_24h = now_ts - 86400.0
+        cutoff_7d = now_ts - 7.0 * 86400.0
+
+        all_units: list[float] = []
+        timed_all: list[tuple[float, float]] = []
+        timed_7d: list[tuple[float, float]] = []
+        sales_24h = 0
+
+        for e in prices:
+            if not isinstance(e, dict):
+                continue
+            pr = e.get("price")
+            if pr is None or int(pr) <= 0:
+                continue
+            amt = max(1, int(e.get("amount") or 1))
+            unit = float(pr) / amt
+            all_units.append(unit)
+            dt = _parse_iso_dt(e.get("time"))
+            if dt is not None:
+                ts = dt.timestamp()
+                timed_all.append((ts, unit))
+                if ts >= cutoff_7d:
+                    timed_7d.append((ts, unit))
+                    if ts >= cutoff_24h:
+                        sales_24h += 1
+
+        sales_total = len(all_units)
+        med_source = [u for _, u in timed_7d] if timed_7d else all_units
+        med: float | None = None
+        if med_source:
+            if len(med_source) >= 4:
+                cleaned = _clean_anomalies(med_source)
+                med = float(statistics.median(cleaned)) if cleaned else float(statistics.median(med_source))
+            else:
+                med = float(statistics.median(med_source))
+
+        spark_src = timed_7d if len(timed_7d) >= 2 else timed_all
+        sparkline: tuple[float, ...] = ()
+        if len(spark_src) >= 2:
+            spark_src.sort(key=lambda pair: pair[0])
+            if len(spark_src) >= 5:
+                clean_vals = _clean_anomalies([u for _, u in spark_src])
+                if clean_vals:
+                    lo_bound, hi_bound = clean_vals[0], clean_vals[-1]
+                    clipped = [(ts, u) for ts, u in spark_src if lo_bound <= u <= hi_bound]
+                    if len(clipped) >= 2:
+                        spark_src = clipped
+
+            t_min = spark_src[0][0]
+            t_max = spark_src[-1][0]
+            n_bins = min(24, len(spark_src))
+            binned: list[float] = []
+            if t_max > t_min and n_bins >= 2:
+                span = t_max - t_min
+                buckets: list[list[float]] = [[] for _ in range(n_bins)]
+                for ts, u in spark_src:
+                    idx = min(n_bins - 1, max(0, int(((ts - t_min) / span) * n_bins)))
+                    buckets[idx].append(u)
+                for b in buckets:
+                    if b:
+                        binned.append(float(statistics.median(b)))
+            else:
+                binned = [u for _, u in spark_src[-24:]]
+
+            if len(binned) >= 2:
+                b_min = min(binned)
+                b_max = max(binned)
+                if b_max > b_min:
+                    rng = b_max - b_min
+                    sparkline = tuple(round((v - b_min) / rng, 4) for v in binned)
+                else:
+                    sparkline = (0.5,) * len(binned)
+
+        try:
+            ts_val = float(rec.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            ts_val = 0.0
+        return MarketCardSummary(
+            median_unit=med,
+            sales_24h=sales_24h,
+            sales_total=sales_total,
+            sparkline=sparkline,
+            cached_ts=ts_val,
+        )
+
+    def get_market_card_summaries(
+        self,
+        mode: str = "prod",
+        region: str = "ru",
+        now_utc: datetime | None = None,
+    ) -> dict[str, MarketCardSummary]:
+        """Return {item_id: MarketCardSummary} with 7d median, 24h sales, and 7d sparkline."""
+        use_cache = now_utc is None
+        now_ts = (now_utc or datetime.now(timezone.utc)).timestamp()
+        time_bucket = int(now_ts // 300)
+        prefix = f"{mode}:{region.lower()}:"
+        plen = len(prefix)
+        out: dict[str, MarketCardSummary] = {}
+        to_compute: list[tuple[str, str, dict]] = []
+
+        with self._lock:
+            for k, rec in self._history.items():
+                if not k.startswith(prefix) or not isinstance(rec, dict):
+                    continue
+                item_id = k[plen:]
+                if use_cache:
+                    cached = self._card_summary_cache.get(k)
+                    if cached is not None and cached[0] == id(rec) and cached[1] == time_bucket:
+                        out[item_id] = cached[2]
+                        continue
+                to_compute.append((k, item_id, rec))
+
+        computed: list[tuple[str, int, MarketCardSummary]] = []
+        for full_key, item_id, rec in to_compute:
+            summary = self._build_market_card_summary(rec, now_ts)
+            out[item_id] = summary
+            if use_cache:
+                computed.append((full_key, id(rec), summary))
+
+        if use_cache and computed:
+            with self._lock:
+                for full_key, rec_id, summary in computed:
+                    cur = self._history.get(full_key)
+                    if id(cur) == rec_id:
+                        self._card_summary_cache[full_key] = (rec_id, time_bucket, summary)
+        return out
+
     def set_history(
         self,
         item_id: str,
@@ -1625,6 +1773,7 @@ class DiskCache:
             self._history_dirty = True
             self._history_version += 1
             self._summary_cache.pop(key, None)
+            self._card_summary_cache.pop(key, None)
             if mode == "prod" and final_prices:
                 stale, _ = is_history_stale_or_empty(final_prices, max_age_days=90)
                 if not stale:

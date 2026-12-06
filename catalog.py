@@ -81,6 +81,7 @@ SUBCATEGORY_RU: dict[str, dict[str, str]] = {
         "drink": "Напитки",
     },
     "other": {
+        "season_pass": "Сезонный пропуск",
         "skins": "Облики",
         "armor_motif": "Мотивы",
         "": "Прочее",
@@ -173,6 +174,17 @@ class ItemInfo:
     icon_path: str = ""
     subcategory: str = ""
     subcategory_ru: str = ""
+    search_aliases: tuple[str, ...] = ()
+
+
+def item_matches_query(item: ItemInfo, query_lower: str) -> bool:
+    """Return True if lowercased query matches item name, ID, or search aliases."""
+    return (
+        query_lower in item.name_ru.lower()
+        or query_lower in item.name_en.lower()
+        or query_lower in item.item_id.lower()
+        or any(query_lower in alias.lower() for alias in item.search_aliases)
+    )
 
 
 BUILTIN_EXTRA_ITEMS: tuple[ItemInfo, ...] = (
@@ -197,6 +209,82 @@ BUILTIN_EXTRA_ITEMS: tuple[ItemInfo, ...] = (
         color="DEFAULT",
         status="NONE",
         icon_path="https://cdn3.stalzone.wiki/exbo_item_parser/other/trash/HgdnRiQ6.png",
+    ),
+    ItemInfo(
+        item_id="g49mp",
+        name_ru="Сезонный Пропуск",
+        name_en="Season Pass",
+        category="other",
+        category_ru=CATEGORY_RU["other"],
+        color="RANK_LEGEND",
+        status="NON_DROP",
+        icon_path="https://cdn3.stalzone.wiki/exbo_item_parser/other/useful/8AjTFOVB.png",
+        subcategory="season_pass",
+        subcategory_ru=SUBCATEGORY_RU["other"]["season_pass"],
+        search_aliases=("боевой пропуск", "бп", "battle pass", "bp"),
+    ),
+    ItemInfo(
+        item_id="zz02n",
+        name_ru="Сезонный Пропуск + 20 уровней",
+        name_en="Season Pass + 20 levels",
+        category="other",
+        category_ru=CATEGORY_RU["other"],
+        color="RANK_LEGEND",
+        status="NON_DROP",
+        icon_path="https://cdn3.stalzone.wiki/exbo_item_parser/other/useful/kJD59qaP.png",
+        subcategory="season_pass",
+        subcategory_ru=SUBCATEGORY_RU["other"]["season_pass"],
+        search_aliases=(
+            "боевой пропуск + 20 уровней",
+            "боевой пропуск 20",
+            "бп + 20",
+            "бп 20",
+            "battle pass + 20 levels",
+            "bp 20",
+        ),
+    ),
+    ItemInfo(
+        item_id="5l6n0",
+        name_ru="Сезонный Пропуск + 50 уровней",
+        name_en="Season Pass + 50 levels",
+        category="other",
+        category_ru=CATEGORY_RU["other"],
+        color="RANK_LEGEND",
+        status="NON_DROP",
+        icon_path="https://cdn3.stalzone.wiki/exbo_item_parser/other/useful/cpe1d8xz.png",
+        subcategory="season_pass",
+        subcategory_ru=SUBCATEGORY_RU["other"]["season_pass"],
+        search_aliases=(
+            "боевой пропуск + 50 уровней",
+            "боевой пропуск 50",
+            "бп + 50",
+            "бп 50",
+            "battle pass + 50 levels",
+            "bp 50",
+        ),
+    ),
+    ItemInfo(
+        item_id="4q5nn",
+        name_ru="Передаваемый уровень Сезона",
+        name_en="Transferable Season Level",
+        category="other",
+        category_ru=CATEGORY_RU["other"],
+        color="RANK_LEGEND",
+        status="NON_DROP",
+        icon_path="https://cdn3.stalzone.wiki/exbo_item_parser/other/useful/0HTPXbZ6.png",
+        subcategory="season_pass",
+        subcategory_ru=SUBCATEGORY_RU["other"]["season_pass"],
+        search_aliases=(
+            "уровень сезонного пропуска",
+            "уровни сезонного пропуска",
+            "уровень боевого пропуска",
+            "уровни боевого пропуска",
+            "уровень бп",
+            "бп уровень",
+            "season pass level",
+            "battle pass level",
+            "bp level",
+        ),
     ),
 )
 
@@ -356,9 +444,14 @@ class ItemCatalog:
             ru_l = it.name_ru.lower()
             en_l = it.name_en.lower()
             id_l = it.item_id.lower()
-            if ru_l.startswith(q) or en_l.startswith(q) or id_l == q:
+            if (
+                ru_l.startswith(q)
+                or en_l.startswith(q)
+                or id_l == q
+                or any(a.lower().startswith(q) for a in it.search_aliases)
+            ):
                 prefix_hits.append(it)
-            elif q in ru_l or q in en_l or q in id_l:
+            elif item_matches_query(it, q):
                 sub_hits.append(it)
         return (prefix_hits + sub_hits)[:limit]
 

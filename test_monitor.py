@@ -1087,6 +1087,15 @@ def test_quality_and_upgrade_filters() -> None:
     # Enhancement range +5..+10 -> only +5 weapon and +10 artefact
     upg_5_10 = filter_deals(all_deals, allowed_qualities=ALL_QUALITIES, min_upgrade=5, max_upgrade=10)
     assert [d.lot_key for d in upg_5_10] == ["k2", "k3"]
+    # Discrete multi-select allowed_upgrades (+0 and +15 simultaneously, +0/+5/+10/+15 excluding +7, None = all)
+    d_art_15 = DealResult("k6", "a1", "Осколок", "Осколок [Искл., +15]", "Артефакты", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 90.0, "1ч", False, tier=(4, 15), category="artefact")
+    d_art_7 = DealResult("k7", "a1", "Осколок", "Осколок [Редк., +7]", "Артефакты", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 90.0, "1ч", False, tier=(3, 7), category="artefact")
+    ext_deals = [d_art_common, d_art_rare_10, d_wpn_master_5, d_art_15, d_art_7]
+    upg_0_15 = filter_deals(ext_deals, allowed_qualities=ALL_QUALITIES, allowed_upgrades=[0, 15])
+    assert [d.lot_key for d in upg_0_15] == ["k1", "k6"]
+    upg_presets = filter_deals(ext_deals, allowed_qualities=ALL_QUALITIES, allowed_upgrades=[0, 5, 10, 15])
+    assert [d.lot_key for d in upg_presets] == ["k1", "k2", "k3", "k6"]
+    assert len(filter_deals(ext_deals, allowed_qualities=ALL_QUALITIES, allowed_upgrades=None)) == 5
     # Combined quality + enhancement + query
     combo = filter_deals(all_deals, query="оскол", allowed_qualities=[3, 4], min_upgrade=8, max_upgrade=15)
     assert [d.lot_key for d in combo] == ["k2"]
@@ -1127,11 +1136,27 @@ def test_quality_and_upgrade_filters() -> None:
         assert c_norm.show_common_artefacts is False
         assert c_norm.min_upgrade_level == 12
         assert c_norm.max_upgrade_level == 12
+        assert c_norm.allowed_upgrades == [12]
         c_norm.save(cfg_p, credentials_path=cred_p)
         c_rt = MonitorConfig.load(cfg_p, credentials_path=cred_p)
         assert c_rt.allowed_qualities == [3, 5]
         assert c_rt.min_upgrade_level == 12
         assert c_rt.max_upgrade_level == 12
+        assert c_rt.allowed_upgrades == [12]
+
+        # Explicit allowed_upgrades normalization & round-trip
+        cfg_p.write_text(
+            json.dumps({"allowed_upgrades": [15, 0, 0, 99, True, -1]}),
+            encoding="utf-8",
+        )
+        c_up = MonitorConfig.load(cfg_p, credentials_path=cred_p)
+        assert c_up.allowed_upgrades == [0, 15]
+        c_up.save(cfg_p, credentials_path=cred_p)
+        assert MonitorConfig.load(cfg_p, credentials_path=cred_p).allowed_upgrades == [0, 15]
+
+        for empty_or_all in ([], None, list(range(16))):
+            cfg_p.write_text(json.dumps({"allowed_upgrades": empty_or_all}), encoding="utf-8")
+            assert MonitorConfig.load(cfg_p, credentials_path=cred_p).allowed_upgrades is None
 
     # 5. AuctionMonitor notification gating: filtered-out deal is still delivered in deals_update, but new_count == 0
     class _ArtMockApi:
@@ -1178,6 +1203,65 @@ def test_quality_and_upgrade_filters() -> None:
         delivered_deals, new_cnt = updates[0]
         assert len(delivered_deals) == 1 and delivered_deals[0].tier == (0, 0)
         assert new_cnt == 0, f"Filtered-out deal must not trigger alert count, got {new_cnt}"
+
+    # 6. AuctionMonitor notification gating with discrete allowed_upgrades=[0, 15]
+    class _MultiUpgMockApi:
+        def __init__(self) -> None:
+            self.limiter = _MockLimiter()
+
+        def configure(self, **_kwargs) -> None:
+            pass
+
+        def get_lots(self, region: str, item_id: str, limit: int = 100, stop_event=None) -> dict:
+            end_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+            return {
+                "total": 3,
+                "lots": [
+                    {"amount": 1, "buyoutPrice": 50000, "startTime": "s0", "endTime": end_iso, "additional": {"qlt": 4, "ptn": 0}},
+                    {"amount": 1, "buyoutPrice": 50000, "startTime": "s10", "endTime": end_iso, "additional": {"qlt": 4, "ptn": 10}},
+                    {"amount": 1, "buyoutPrice": 50000, "startTime": "s15", "endTime": end_iso, "additional": {"qlt": 4, "ptn": 15}},
+                ],
+            }
+
+        def get_history(self, region: str, item_id: str, limit: int = 200, stop_event=None) -> dict:
+            return {
+                "total": 15,
+                "prices": (
+                    [{"amount": 1, "price": 100000, "additional": {"qlt": 4, "ptn": 0}}] * 5
+                    + [{"amount": 1, "price": 100000, "additional": {"qlt": 4, "ptn": 10}}] * 5
+                    + [{"amount": 1, "price": 100000, "additional": {"qlt": 4, "ptn": 15}}] * 5
+                ),
+            }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog([ItemInfo("a_multi", "Осколок", "Shard", "artefact", "Артефакты", "DEFAULT", "NONE")])
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        ev_q: queue.Queue = queue.Queue()
+        mon = AuctionMonitor(cat, _MultiUpgMockApi(), cache, ev_q)  # type: ignore[arg-type]
+        cfg = MonitorConfig(
+            mode="prod",
+            region="ru",
+            selected_categories=["artefact"],
+            allowed_qualities=[4],
+            allowed_upgrades=[0, 15],
+            cycle_delay_sec=1,
+        )
+        mon.start(cfg)
+        updates = []
+        deadline = time.time() + 4.0
+        while time.time() < deadline and not updates:
+            try:
+                ev = ev_q.get(timeout=0.5)
+                if ev[0] == "deals_update":
+                    updates.append((ev[1], ev[2]))
+            except queue.Empty:
+                pass
+        mon.stop()
+        time.sleep(0.2)
+        assert updates, "Expected deals_update event for multi-upgrade test"
+        delivered_deals, new_cnt = updates[0]
+        assert len(delivered_deals) == 3
+        assert new_cnt == 2, f"Expected only +0 and +15 deals counted, got {new_cnt}"
 
     print("[quality & upgrade filters] OK")
 
@@ -2428,6 +2512,35 @@ def test_qt_app_and_icon_loader_smoke() -> None:
         win.open_item_in_market("4l1r", tier=(4, 15))
         app.processEvents()
         assert win.market_page._selected_item_id == "4l1r"
+
+        # Verify segmented multi-select upgrade buttons (все / +0 / +5 / +10 / +15)
+        win.switch_page("monitor")
+        upg_deals = [
+            DealResult("u0", "4l1r", "Протоцибуля", "Протоцибуля [Искл.]", "Артефакты", 1, 100000, 100000.0, 200000.0, "рынок", 90000.0, 90000.0, 90.0, "1ч", False, category="artefact", tier=(4, 0), reliability_score=80, reliability_label="Смело"),
+            DealResult("u10", "4l1r", "Протоцибуля", "Протоцибуля [Искл., +10]", "Артефакты", 1, 100000, 100000.0, 200000.0, "рынок", 90000.0, 90000.0, 90.0, "1ч", False, category="artefact", tier=(4, 10), reliability_score=80, reliability_label="Смело"),
+            DealResult("u15", "4l1r", "Протоцибуля", "Протоцибуля [Искл., +15]", "Артефакты", 1, 100000, 100000.0, 200000.0, "рынок", 90000.0, 90000.0, 90.0, "1ч", False, category="artefact", tier=(4, 15), reliability_score=80, reliability_label="Смело"),
+        ]
+        win.populate_deals(upg_deals)
+        assert win._upg_all_btn.isChecked() and win.config.allowed_upgrades is None
+        win._upg_preset_btns[0].click()
+        assert win.config.allowed_upgrades == [0]
+        assert not win._upg_all_btn.isChecked() and win._upg_preset_btns[0].isChecked()
+        win._upg_preset_btns[15].click()
+        assert win.config.allowed_upgrades == [0, 15]
+        assert [d.lot_key for d in win._visible_deals] == ["u0", "u15"]
+        assert not win._reset_btn.isHidden()
+        win._upg_preset_btns[0].click()
+        assert win.config.allowed_upgrades == [15]
+        win._upg_preset_btns[15].click()
+        assert win.config.allowed_upgrades is None and win._upg_all_btn.isChecked()
+        win._upg_preset_btns[0].click()
+        win._upg_preset_btns[15].click()
+        win._upg_all_btn.click()
+        assert win.config.allowed_upgrades is None and len(win._visible_deals) == 3
+        win._upg_preset_btns[0].click()
+        win._upg_preset_btns[15].click()
+        win._reset_btn.click()
+        assert win.config.allowed_upgrades is None and win._upg_all_btn.isChecked()
         win.close()
     print("[qt app & icon loader smoke] OK")
 
@@ -2512,6 +2625,9 @@ def test_qt_responsive_layout_no_overlap() -> None:
 
             for reg_btn in win._region_btns.values():
                 assert reg_btn.width() >= 30, f"Region button crushed: {reg_btn.width()}"
+            assert win._upg_all_btn.width() >= 30, f"Upgrade all button crushed: {win._upg_all_btn.width()}"
+            for upg_btn in win._upg_preset_btns.values():
+                assert upg_btn.width() >= 30, f"Upgrade button crushed: {upg_btn.width()}"
 
             cards = [w for w in win._deal_widgets if isinstance(w, DealCardWidget)]
             rows = [w for w in win._deal_widgets if isinstance(w, EarlierDealRowWidget)]
@@ -2867,6 +2983,270 @@ def test_subcategory_tree_and_per_item_selection() -> None:
     print("[subcategory tree & per-item selection] OK")
 
 
+def test_qt_market_redesign_catalog_lots_history_and_analytics() -> None:
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from analyzer import OrderBookEntry, analyze_item_market
+    from qt_gui import QtMonitorWindow
+    from qt_market import (
+        LotFilterCriteria,
+        filter_and_sort_lots,
+        filter_and_sort_market_cards,
+    )
+
+    now = datetime(2026, 12, 7, 1, 0, 0, tzinfo=timezone.utc)
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        # 1. DiskCache.get_market_card_summaries + cache invalidation
+        prices_a = [
+            {"amount": 1, "price": 10000, "time": (now - timedelta(days=5)).isoformat()},
+            {"amount": 1, "price": 12000, "time": (now - timedelta(days=3)).isoformat()},
+            {"amount": 1, "price": 11000, "time": (now - timedelta(hours=12)).isoformat()},
+            {"amount": 1, "price": 14000, "time": (now - timedelta(hours=2)).isoformat()},
+        ]
+        prices_b = [
+            {"amount": 1, "price": 50000, "time": (now - timedelta(days=45)).isoformat()},
+            {"amount": 1, "price": 52000, "time": (now - timedelta(days=200)).isoformat()},
+        ]
+        cache.set_history("a1", prices_a, mode="demo", region="ru")
+        cache.set_history("b1", prices_b, mode="demo", region="ru")
+        sums = cache.get_market_card_summaries(mode="demo", region="ru", now_utc=now)
+        assert sums["a1"].sales_24h == 2
+        assert sums["a1"].sales_total == 4
+        assert sums["a1"].median_unit == 11500.0
+        assert len(sums["a1"].sparkline) >= 2
+        assert all(0.0 <= v <= 1.0 for v in sums["a1"].sparkline)
+        assert sums["b1"].sales_24h == 0
+        assert sums["b1"].sales_total == 2
+
+        # Live cache invalidation on set_history
+        s_live0 = cache.get_market_card_summaries(mode="demo", region="ru")
+        assert s_live0["a1"].sales_total == 4
+        cache.set_history("a1", prices_a + [{"amount": 1, "price": 15000, "time": now.isoformat()}], mode="demo", region="ru")
+        s_live1 = cache.get_market_card_summaries(mode="demo", region="ru")
+        assert s_live1["a1"].sales_total == 5
+
+        # 2. TIMEFRAME_HOURS 90d and 365d
+        art = ItemInfo("b1", "Б1", "B1", "artefact", "Артефакты", "DEFAULT", "NONE")
+        a90 = analyze_item_market([], prices_b, timeframe="90d", item=art, now_utc=now)
+        a365 = analyze_item_market([], prices_b, timeframe="365d", item=art, now_utc=now)
+        assert len(a90.filtered_sales) == 1
+        assert len(a365.filtered_sales) == 2
+
+        # 3. filter_and_sort_market_cards
+        items = [
+            ItemInfo("a1", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+            ItemInfo("b1", "Кисель", "Kisel", "artefact", "Артефакты", "RANK_MASTER", "NONE"),
+            ItemInfo("c1", "Контейнер", "Container", "containers", "Контейнеры", "RANK_VETERAN", "NONE"),
+            ItemInfo("d1", "Бинт", "Bandage", "supply", "Медикаменты и еда", "DEFAULT", "NONE"),
+            ItemInfo("e1", "Глушитель", "Silencer", "attachment", "Оружейные модули", "RANK_STALKER", "NONE"),
+            ItemInfo("f1", "Брелок", "Charm", "other", "Прочее", "DEFAULT", "NONE"),
+        ]
+        res_pop = filter_and_sort_market_cards(items, category_tab_key="popular", card_summaries=sums, sort_key="sales_24h")
+        assert res_pop[0].item_id == "a1"
+        assert [it.item_id for it in filter_and_sort_market_cards(items, category_tab_key="artefact")] == ["b1"]
+        assert [it.item_id for it in filter_and_sort_market_cards(items, category_tab_key="containers_backpacks")] == ["c1"]
+        assert [it.item_id for it in filter_and_sort_market_cards(items, category_tab_key="consumables")] == ["d1"]
+        assert [it.item_id for it in filter_and_sort_market_cards(items, category_tab_key="attachments")] == ["e1"]
+        assert [it.item_id for it in filter_and_sort_market_cards(items, category_tab_key="resources")] == ["a1"]
+        assert [it.item_id for it in filter_and_sort_market_cards(items, category_tab_key="other")] == ["f1"]
+        assert [it.item_id for it in filter_and_sort_market_cards(items, query="кис")] == ["b1"]
+        assert [it.item_id for it in filter_and_sort_market_cards(items, watchlist_ids={"c1"}, only_watchlist=True)] == ["c1"]
+        res_pasc = filter_and_sort_market_cards(items, card_summaries=sums, sort_key="price_asc")
+        assert res_pasc[0].item_id == "a1" and res_pasc[1].item_id == "b1"
+        res_pdesc = filter_and_sort_market_cards(items, card_summaries=sums, sort_key="price_desc")
+        assert res_pdesc[0].item_id == "b1" and res_pdesc[1].item_id == "a1"
+
+        # 4. filter_and_sort_lots
+        ob = [
+            OrderBookEntry(1, "k1", 10, 10, 30000, 3000.0, 0, 0, (1, 0), "Необычн.", (now + timedelta(hours=5)).isoformat(), "5ч", None, False, False, 0.2, False),
+            OrderBookEntry(2, "k2", 2, 12, 10000, 5000.0, 0, 0, (4, 10), "Искл., +10", (now + timedelta(hours=20)).isoformat(), "20ч", None, False, False, 0.5, False),
+            OrderBookEntry(3, "k3", 1, 13, 0, 0.0, 2000, 2500, (2, 5), "Особый, +5", "", "—", None, False, False, 0.0, True),
+        ]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(buyout_only=True), "unit_asc", now_utc=now)] == ["k1", "k2"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(), "unit_desc", now_utc=now)] == ["k2", "k1", "k3"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(), "total_desc", now_utc=now)] == ["k1", "k2", "k3"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(), "amount_desc", now_utc=now)] == ["k1", "k2", "k3"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(), "ending_soon", now_utc=now)] == ["k1", "k2", "k3"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(), "quality_desc", now_utc=now)] == ["k2", "k3", "k1"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(), "upgrade_desc", now_utc=now)] == ["k2", "k3", "k1"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(price_mode="total", price_min=15000), "unit_asc", now_utc=now)] == ["k1"]
+        assert [e.lot_key for e in filter_and_sort_lots(ob, LotFilterCriteria(hours_min=1, hours_max=10), "unit_asc", now_utc=now)] == ["k1"]
+
+        # 5. Offscreen Qt UI smoke across catalog grid, 4 sub-tabs, and drawer
+        app = QApplication.instance() or QApplication([])
+        qt_cat = ItemCatalog(items)
+        qt_cfg = MonitorConfig(mode="demo", region="ru")
+        win = QtMonitorWindow(
+            qt_cfg,
+            Path(tmp) / "qt_cfg.json",
+            qt_cat,
+            _MockApi(),  # type: ignore[arg-type]
+            cache,
+            credentials_path=Path(tmp) / "cred.json",
+        )
+        win.show()
+        win.resize(1360, 860)
+        win.switch_page("market")
+        app.processEvents()
+        mp = win.market_page
+        assert mp._page_stack.currentIndex() == 0
+        assert mp._cat_model.rowCount() == len(items)
+
+        mp._set_category_tab("artefact")
+        assert mp._cat_model.rowCount() == 1
+        mp._set_category_tab("popular")
+        assert mp._cat_model.rowCount() == len(items)
+
+        win.open_item_in_market("a1")
+        app.processEvents()
+        assert mp._page_stack.currentIndex() == 1
+        assert mp._selected_item_id == "a1"
+
+        for sub_idx in (0, 1, 2, 3):
+            mp._set_sub_tab(sub_idx)
+            app.processEvents()
+            assert mp._sub_stack.currentIndex() == sub_idx
+            assert not win.grab().isNull()
+
+        # Drawer open & apply on Лоты
+        mp._set_sub_tab(1)
+        mp._open_lots_drawer()
+        assert mp._lots_drawer.isVisible()
+        mp._lots_drawer._buyout_only_chk.setChecked(True)
+        mp._lots_drawer._on_apply()
+        assert not mp._lots_drawer.isVisible()
+        assert mp._lot_filter_criteria.buyout_only
+
+        # History period buttons & item-level quality selector visibility/filtering
+        assert mp._item_qlt_card.isHidden()  # a1 is misc (non-artefact)
+        for pk in ("24h", "7d", "30d", "90d", "365d"):
+            mp._set_history_period(pk)
+            assert mp._history_period == pk
+
+        # Artefact item-level quality selector filters История, Лоты, and syncs with Аналитика
+        now_live = datetime.now(timezone.utc)
+        cache.set_history(
+            "b1",
+            [
+                {"amount": 1, "price": 100000, "time": (now_live - timedelta(hours=2)).isoformat(), "additional": {"qlt": 1, "ptn": 0}},
+                {"amount": 1, "price": 500000, "time": (now_live - timedelta(hours=1)).isoformat(), "additional": {"qlt": 4, "ptn": 0}},
+                {"amount": 1, "price": 200000, "time": (now_live - timedelta(days=35)).isoformat(), "additional": {"qlt": 2, "ptn": 0}},
+            ],
+            mode="demo",
+            region="ru",
+        )
+        win.monitor.set_cached_lots(
+            "demo",
+            "ru",
+            "b1",
+            2,
+            [
+                {"amount": 1, "buyoutPrice": 110000, "endTime": (now_live + timedelta(hours=5)).isoformat(), "additional": {"qlt": 1, "ptn": 0}},
+                {"amount": 1, "buyoutPrice": 520000, "endTime": (now_live + timedelta(hours=6)).isoformat(), "additional": {"qlt": 4, "ptn": 0}},
+            ],
+        )
+        win.open_item_in_market("b1")
+        mp._set_sub_tab(2)
+        mp._set_history_period("7d")
+        app.processEvents()
+        assert not mp._item_qlt_card.isHidden()
+        assert mp._sales_table.rowCount() == 2
+        assert mp._lots_table.rowCount() == 2
+        mp._item_qlt_cb.setCurrentIndex(mp._item_qlt_cb.findData("4"))
+        app.processEvents()
+        assert mp._qlt_cb.currentData() == "4"
+        assert mp._sales_table.rowCount() == 1
+        assert "Исключительный" in mp._sales_table.item(0, 1).text()
+        assert mp._lots_table.rowCount() == 1
+        mp._item_qlt_cb.setCurrentIndex(mp._item_qlt_cb.findData("1"))
+        app.processEvents()
+        assert mp._sales_table.rowCount() == 1
+        assert "Необычный" in mp._sales_table.item(0, 1).text()
+        assert mp._lots_table.rowCount() == 1
+        mp._item_qlt_cb.setCurrentIndex(0)
+        app.processEvents()
+        assert mp._sales_table.rowCount() == 2
+        assert mp._lots_table.rowCount() == 2
+
+        # Narrow resize & back to catalog
+        win.resize(960, 760)
+        app.processEvents()
+        assert not win.grab().isNull()
+        mp._back_to_catalog()
+        assert mp._page_stack.currentIndex() == 0
+        win.close()
+    print("[qt market redesign catalog, lots, history, analytics] OK")
+
+
+def test_season_pass_builtin_items_and_aliases() -> None:
+    from loot_catalog import LootCatalog
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        listing_p = tmp_path / "listing.json"
+        raw_listing = [
+            {
+                "data": "/items/misc/40vn.json",
+                "name": {"lines": {"ru": "Аммиак", "en": "Ammonia"}},
+                "color": "DEFAULT",
+                "status": {"state": "NON_DROP"},
+            }
+        ]
+        listing_p.write_text(json.dumps(raw_listing, ensure_ascii=False), encoding="utf-8")
+
+        cat = ItemCatalog.load(listing_p)
+        expected_ids = ("g49mp", "zz02n", "5l6n0", "4q5nn")
+        for iid in expected_ids:
+            it = cat.by_id.get(iid)
+            assert it is not None
+            assert it.category == "other"
+            assert it.subcategory == "season_pass"
+            assert it.subcategory_ru == "Сезонный пропуск"
+            assert it.color == "RANK_LEGEND"
+            assert it.icon_path
+
+        # Category tree places all 4 under Прочее -> Сезонный пропуск
+        tree_by_cat = {ck: subs for ck, _cru, subs in cat.category_tree()}
+        other_subs = {sk: (sru, items) for sk, sru, items in tree_by_cat["other"]}
+        assert "season_pass" in other_subs
+        assert other_subs["season_pass"][0] == "Сезонный пропуск"
+        assert {it.item_id for it in other_subs["season_pass"][1]} == set(expected_ids)
+
+        # Search by aliases in ItemCatalog.search and Market Explorer filter
+        assert {it.item_id for it in cat.search("боевой пропуск")} >= {"g49mp", "zz02n", "5l6n0"}
+        assert {it.item_id for it in cat.search("бп")} >= set(expected_ids)
+        assert any(it.item_id == "4q5nn" for it in cat.search("уровни сезонного пропуска"))
+
+        mkt_bp = filter_and_sort_catalog(cat.items, query="боевой пропуск")
+        assert {it.item_id for it in mkt_bp} >= {"g49mp", "zz02n", "5l6n0"}
+        mkt_lvl = filter_and_sort_catalog(cat.items, query="уровни сезонного пропуска")
+        assert [it.item_id for it in mkt_lvl] == ["4q5nn"]
+
+        # Deduplication if upstream listing.json includes one of the IDs
+        raw_dup = raw_listing + [
+            {
+                "data": "/items/other/4q5nn.json",
+                "name": {"lines": {"ru": "Передаваемый уровень Сезона", "en": "Transferable Season Level"}},
+                "color": "RANK_LEGEND",
+                "status": {"state": "NON_DROP"},
+            }
+        ]
+        dup_p = tmp_path / "listing_dup.json"
+        dup_p.write_text(json.dumps(raw_dup, ensure_ascii=False), encoding="utf-8")
+        cat_dup = ItemCatalog.load(dup_p)
+        assert sum(1 for it in cat_dup.items if it.item_id == "4q5nn") == 1
+
+        # LootCatalog exposes all 4 as auctionable
+        loot_cat = LootCatalog.load(listing_p)
+        for iid in expected_ids:
+            assert iid in loot_cat.by_id
+            assert loot_cat.by_id[iid].is_auctionable is True
+
+    print("[season pass builtin items and aliases] OK")
+
+
 def main() -> None:
     test_catalog_parsing_and_search()
     test_analyzer_math_tiers_and_ceiling()
@@ -2909,6 +3289,8 @@ def main() -> None:
     test_monitor_active_deals_priority_and_stale_history_fastpath()
     test_protoartefact_catalog_and_deep_qlt_scan()
     test_subcategory_tree_and_per_item_selection()
+    test_qt_market_redesign_catalog_lots_history_and_analytics()
+    test_season_pass_builtin_items_and_aliases()
     print("ALL TESTS PASSED")
 
 
