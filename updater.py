@@ -15,7 +15,7 @@ from typing import Callable
 
 import requests
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.2.1"
 GITHUB_REPO = "pokemoniii/stalzone-auction-monitor"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
@@ -24,6 +24,11 @@ EXPECTED_ASSET_NAME = "STALZONE-Auction-Monitor.exe"
 EMBEDDED_CHANGELOG = r"""# Changelog
 
 Все заметные изменения в **STALZONE Auction Monitor** документируются в этом файле.
+
+## [2.0.2.1] - 2026-12-06
+
+### Прочее
+- Тестовый релиз для проверки нового механизма тихого автообновления на Windows (`v2.0.2 → v2.0.2.1`).
 
 ## [2.0.2] - 2026-12-06
 
