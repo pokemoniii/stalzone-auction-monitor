@@ -9,7 +9,7 @@ import threading
 import time
 
 from PySide6.QtCore import QObject, QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap, QPolygonF
 import requests
 
 from catalog import ItemCatalog
@@ -35,6 +35,8 @@ class ItemIconLoader(QObject):
         self._lock = threading.Lock()
         self._originals: dict[str, QPixmap] = {}
         self._scaled: dict[tuple[str, int], QPixmap] = {}
+        self._icons: dict[tuple[str, int], QIcon] = {}
+        self._missing_on_disk: set[str] = set()
         self._in_flight: set[str] = set()
         self._negative: dict[str, float] = {}
         self._stopped = False
@@ -57,24 +59,45 @@ class ItemIconLoader(QObject):
                 scaled = orig.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 self._scaled[key] = scaled
                 return scaled
+            known_missing = item_id in self._missing_on_disk
 
-        local_path = self.icons_dir / f"{item_id}.png"
-        if local_path.is_file():
-            try:
-                img = QImage(str(local_path))
-                if not img.isNull():
-                    pix = QPixmap.fromImage(img)
-                    scaled = pix.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    with self._lock:
-                        self._originals[item_id] = pix
-                        self._scaled[key] = scaled
-                    return scaled
-            except Exception:
-                pass
+        if not known_missing:
+            local_path = self.icons_dir / f"{item_id}.png"
+            if local_path.is_file():
+                try:
+                    img = QImage(str(local_path))
+                    if not img.isNull():
+                        pix = QPixmap.fromImage(img)
+                        scaled = pix.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                        with self._lock:
+                            self._originals[item_id] = pix
+                            self._scaled[key] = scaled
+                        return scaled
+                except Exception:
+                    pass
+            with self._lock:
+                self._missing_on_disk.add(item_id)
 
         if fetch_if_missing:
             self._schedule_download(item_id)
         return None
+
+    def get_icon(self, item_id: str, size: int = 20, *, fetch_if_missing: bool = True) -> QIcon | None:
+        """Return cached QIcon for item_id, or None while fetching asynchronously."""
+        if not item_id:
+            return None
+        key = (item_id, int(size))
+        with self._lock:
+            cached = self._icons.get(key)
+            if cached is not None:
+                return cached
+        pix = self.get_pixmap(item_id, size, fetch_if_missing=fetch_if_missing)
+        if pix is None:
+            return None
+        icon = QIcon(pix)
+        with self._lock:
+            self._icons[key] = icon
+        return icon
 
     def _schedule_download(self, item_id: str) -> None:
         if self._stopped:
@@ -114,6 +137,13 @@ class ItemIconLoader(QObject):
                             tmp = local_path.with_suffix(".tmp")
                             tmp.write_bytes(resp.content)
                             os.replace(tmp, local_path)
+                            with self._lock:
+                                self._missing_on_disk.discard(item_id)
+                                self._originals.pop(item_id, None)
+                                for k in [k for k in self._scaled if k[0] == item_id]:
+                                    del self._scaled[k]
+                                for k in [k for k in self._icons if k[0] == item_id]:
+                                    del self._icons[k]
                             loaded_img = img
                             break
                 except Exception:
@@ -140,8 +170,15 @@ class ItemIconLoader(QObject):
             pass
 
 
+_FALLBACK_CACHE: dict[tuple[int, str], QPixmap] = {}
+
+
 def make_fallback_pixmap(size: int, rarity_hex: str = "#64748b") -> QPixmap:
     """Render a minimal vector diamond/crystal placeholder while an icon loads."""
+    key = (int(size), str(rarity_hex or "#64748b"))
+    cached = _FALLBACK_CACHE.get(key)
+    if cached is not None:
+        return cached
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     painter = QPainter(pix)
@@ -169,4 +206,5 @@ def make_fallback_pixmap(size: int, rarity_hex: str = "#64748b") -> QPixmap:
     painter.setBrush(fill)
     painter.drawPolygon(poly)
     painter.end()
+    _FALLBACK_CACHE[key] = pix
     return pix

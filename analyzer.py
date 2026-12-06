@@ -1385,8 +1385,12 @@ class DiskCache:
         self._history_dirty = False
         self._dead_dirty = False
         self._na_dirty = False
+        self._history_version: int = 0
+        self._summary_cache: dict[str, tuple[int, tuple[float | None, int, float]]] = {}
 
         self._history: dict[str, dict] = self._load_v2_entries(self.history_path)
+        if self._history:
+            self._history_version = 1
         for rec in self._history.values():
             if isinstance(rec, dict) and isinstance(rec.get("prices"), list):
                 slim, shrunk = _compact_history_prices(rec["prices"])
@@ -1530,6 +1534,11 @@ class DiskCache:
             rec = self._history.get(key)
             return bool(rec.get("sampled", False)) if isinstance(rec, dict) else False
 
+    @property
+    def history_version(self) -> int:
+        with self._lock:
+            return self._history_version
+
     def get_history_summary_map(
         self,
         mode: str = "prod",
@@ -1539,11 +1548,20 @@ class DiskCache:
         prefix = f"{mode}:{region.lower()}:"
         plen = len(prefix)
         out: dict[str, tuple[float | None, int, float]] = {}
+        to_compute: list[tuple[str, str, dict]] = []
         with self._lock:
-            items = [(k[plen:], rec) for k, rec in self._history.items() if k.startswith(prefix)]
-        for item_id, rec in items:
-            if not isinstance(rec, dict):
-                continue
+            for k, rec in self._history.items():
+                if not k.startswith(prefix) or not isinstance(rec, dict):
+                    continue
+                item_id = k[plen:]
+                cached = self._summary_cache.get(k)
+                if cached is not None and cached[0] == id(rec):
+                    out[item_id] = cached[1]
+                else:
+                    to_compute.append((k, item_id, rec))
+
+        computed: list[tuple[str, int, tuple[float | None, int, float]]] = []
+        for full_key, item_id, rec in to_compute:
             prices = rec.get("prices") or []
             units: list[float] = []
             for e in prices:
@@ -1554,14 +1572,21 @@ class DiskCache:
                     continue
                 amt = max(1, int(e.get("amount") or 1))
                 units.append(float(pr) / amt)
-            med: float | None = None
-            if units:
-                med = float(statistics.median(units))
+            med: float | None = float(statistics.median(units)) if units else None
             try:
                 ts_val = float(rec.get("ts") or 0.0)
             except (TypeError, ValueError):
                 ts_val = 0.0
-            out[item_id] = (med, len(units), ts_val)
+            summary = (med, len(units), ts_val)
+            out[item_id] = summary
+            computed.append((full_key, id(rec), summary))
+
+        if computed:
+            with self._lock:
+                for full_key, rec_id, summary in computed:
+                    cur = self._history.get(full_key)
+                    if id(cur) == rec_id:
+                        self._summary_cache[full_key] = (rec_id, summary)
         return out
 
     def set_history(
@@ -1598,6 +1623,8 @@ class DiskCache:
                 rec["sampled"] = True
             self._history[key] = rec
             self._history_dirty = True
+            self._history_version += 1
+            self._summary_cache.pop(key, None)
             if mode == "prod" and final_prices:
                 stale, _ = is_history_stale_or_empty(final_prices, max_age_days=90)
                 if not stale:

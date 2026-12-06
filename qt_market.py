@@ -8,7 +8,7 @@ import statistics
 import threading
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -109,6 +110,91 @@ class _NumericTableItem(QTableWidgetItem):
         return super().__lt__(other)
 
 
+class _CatalogTableModel(QAbstractTableModel):
+    """Virtual table model for the catalog sidebar — renders only visible rows."""
+
+    _HEADERS = ("Предмет", "Мед. ₽", "Прод.")
+
+    def __init__(self, icon_loader: ItemIconLoader, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._icon_loader = icon_loader
+        self._rows: list[ItemInfo] = []
+        self._row_by_id: dict[str, int] = {}
+        self._history_summary: dict[str, tuple[float | None, int, float]] = {}
+        self._watchlist_ids: set[str] = set()
+        self._rarity_colors: dict[str, QColor] = {}
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        return 0 if parent.isValid() else 3
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.DisplayRole):  # noqa: N802
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole and 0 <= section < 3:
+            return self._HEADERS[section]
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole):  # noqa: N802
+        if not index.isValid():
+            return None
+        row = index.row()
+        col = index.column()
+        if row < 0 or row >= len(self._rows):
+            return None
+        it = self._rows[row]
+
+        if role == Qt.DisplayRole:
+            if col == 0:
+                return f"★ {it.name_ru}" if it.item_id in self._watchlist_ids else it.name_ru
+            rec = self._history_summary.get(it.item_id)
+            if col == 1:
+                return format_compact_price(rec[0]) if (rec is not None and rec[0] is not None) else "—"
+            if col == 2:
+                return str(rec[1]) if (rec is not None and rec[1] > 0) else "—"
+        elif role == Qt.ForegroundRole and col == 0:
+            hex_col = get_rarity_hex(it.category, it.color) or "#eef2f9"
+            qcol = self._rarity_colors.get(hex_col)
+            if qcol is None:
+                qcol = QColor(hex_col)
+                self._rarity_colors[hex_col] = qcol
+            return qcol
+        elif role == Qt.DecorationRole and col == 0:
+            return self._icon_loader.get_icon(it.item_id, 20, fetch_if_missing=False)
+        elif role == Qt.TextAlignmentRole:
+            if col == 1:
+                return int(Qt.AlignRight | Qt.AlignVCenter)
+            if col == 2:
+                return int(Qt.AlignCenter)
+        elif role == Qt.UserRole:
+            return it.item_id
+        return None
+
+    def set_rows(
+        self,
+        rows: list[ItemInfo],
+        history_summary: dict[str, tuple[float | None, int, float]],
+        watchlist_ids: set[str],
+    ) -> None:
+        self.beginResetModel()
+        self._rows = list(rows)
+        self._row_by_id = {it.item_id: idx for idx, it in enumerate(self._rows)}
+        self._history_summary = history_summary
+        self._watchlist_ids = watchlist_ids
+        self.endResetModel()
+
+    def row_for_item(self, item_id: str | None) -> int:
+        if not item_id:
+            return -1
+        return self._row_by_id.get(item_id, -1)
+
+    def notify_icon_ready(self, item_id: str) -> None:
+        row = self._row_by_id.get(item_id)
+        if row is not None:
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, [Qt.DecorationRole])
+
+
 class QtPriceHistoryChart(QWidget):
     """Interactive QPainter chart for item unit-price history with zoom, pan, and clustering."""
 
@@ -133,6 +219,13 @@ class QtPriceHistoryChart(QWidget):
         self._plotted: list[tuple[float, float, ChartCluster, str]] = []
         self._plot_rect = QRectF(56, 16, 300, 160)
         self._hover_item: tuple[float, float, ChartCluster, str] | None = None
+        self._data_rev = 0
+        self._pts_cache_key: tuple | None = None
+        self._pts_cache: tuple[list, int] = ([], 0)
+        self._cls_cache_key: tuple | None = None
+        self._cls_cache: list[ChartCluster] = []
+        self._last_outlier_txt: str | None = None
+        self._last_zoom_state: tuple[str, bool] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
@@ -222,7 +315,41 @@ class QtPriceHistoryChart(QWidget):
         self._min_buyout_unit = min_buyout_unit
         self._timeframe = timeframe
         self._hover_item = None
+        self._data_rev += 1
+        self._pts_cache_key = None
+        self._cls_cache_key = None
         self._canvas.update()
+
+    def _get_points(self) -> tuple[list, int]:
+        hide_out = self._hide_outliers_chk.isChecked()
+        key = (self._data_rev, hide_out)
+        if self._pts_cache_key != key:
+            self._pts_cache = compute_chart_points(self._sales, hide_outliers=hide_out)
+            self._pts_cache_key = key
+            self._cls_cache_key = None
+        return self._pts_cache
+
+    def _get_clusters(
+        self,
+        points: list,
+        t_min: float,
+        t_max: float,
+        pw: float,
+        is_art: bool,
+    ) -> list[ChartCluster]:
+        grouped = self._group_chk.isChecked()
+        key = (self._pts_cache_key, round(t_min, 3), round(t_max, 3), round(pw, 1), grouped, is_art)
+        if self._cls_cache_key != key:
+            self._cls_cache = cluster_chart_points(
+                points,
+                t_min=t_min,
+                t_max=t_max,
+                plot_width=pw,
+                enabled=grouped,
+                is_artefact=is_art,
+            )
+            self._cls_cache_key = key
+        return self._cls_cache
 
     def reset_zoom(self) -> None:
         if self._view_t_min is None and self._view_t_max is None:
@@ -330,14 +457,19 @@ class _ChartCanvas(QWidget):
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 7, 7)
 
         o._plotted = []
-        points, hidden_cnt = compute_chart_points(o._sales, hide_outliers=o._hide_outliers_chk.isChecked())
-        o._outlier_lbl.setText(f"скрыто выбросов: {hidden_cnt}" if hidden_cnt > 0 else "")
+        points, hidden_cnt = o._get_points()
+        out_txt = f"скрыто выбросов: {hidden_cnt}" if hidden_cnt > 0 else ""
+        if out_txt != o._last_outlier_txt:
+            o._last_outlier_txt = out_txt
+            o._outlier_lbl.setText(out_txt)
 
         if not points:
             o._data_t_min = 0.0
             o._data_t_max = 0.0
-            o._zoom_reset_btn.setText("100%")
-            o._zoom_reset_btn.setEnabled(False)
+            if o._last_zoom_state != ("100%", False):
+                o._last_zoom_state = ("100%", False)
+                o._zoom_reset_btn.setText("100%")
+                o._zoom_reset_btn.setEnabled(False)
             p.setPen(QColor("#7c879e"))
             p.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, "Нет данных продаж за выбранный период")
             p.end()
@@ -365,11 +497,13 @@ class _ChartCanvas(QWidget):
         )
         if is_zoomed:
             mult = (o._data_t_max - o._data_t_min) / max(1.0, t_max - t_min)
-            o._zoom_reset_btn.setText(f"{mult:.1f}×")
-            o._zoom_reset_btn.setEnabled(True)
+            z_state = (f"{mult:.1f}×", True)
         else:
-            o._zoom_reset_btn.setText("100%")
-            o._zoom_reset_btn.setEnabled(False)
+            z_state = ("100%", False)
+        if z_state != o._last_zoom_state:
+            o._last_zoom_state = z_state
+            o._zoom_reset_btn.setText(z_state[0])
+            o._zoom_reset_btn.setEnabled(z_state[1])
 
         x0, y0 = 58.0, 16.0
         x1, y1 = max(x0 + 20.0, w - 18.0), max(y0 + 20.0, h - 26.0)
@@ -378,14 +512,7 @@ class _ChartCanvas(QWidget):
         o._plot_rect = QRectF(x0, y0, pw, ph)
 
         is_art = o._item is not None and o._item.category == "artefact"
-        clusters = cluster_chart_points(
-            points,
-            t_min=t_min,
-            t_max=t_max,
-            plot_width=pw,
-            enabled=o._group_chk.isChecked(),
-            is_artefact=is_art,
-        )
+        clusters = o._get_clusters(points, t_min, t_max, pw, is_art)
         if not clusters:
             p.setPen(QColor("#7c879e"))
             p.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, "Нет сделок в выбранном окне (двойной клик — сброс)")
@@ -568,7 +695,12 @@ class QtMarketExplorerPage(QWidget):
         self._on_sync_config = on_sync_config
 
         self._active = False
-        self._catalog_dirty = False
+        self._loaded_once = False
+        self._catalog_dirty = True
+        self._last_hist_ver = -1
+        self._last_ctx: tuple[str, str] = ("", "")
+        self._last_detail_sig: tuple | None = None
+        self._last_cat_filter_sig: tuple | None = None
         self._selected_item_id: str | None = None
         self._timeframe = "all"
         self._only_tier: tuple[int, int] | None = None
@@ -599,7 +731,6 @@ class QtMarketExplorerPage(QWidget):
         self.icon_loader.icon_ready.connect(self._on_icon_ready)
 
         self._build_ui()
-        self.refresh_catalog(force=True)
 
     def _build_ui(self) -> None:
         outer = QHBoxLayout(self)
@@ -662,18 +793,23 @@ class QtMarketExplorerPage(QWidget):
         chk_row.addStretch(1)
         l_lay.addLayout(chk_row)
 
-        self._cat_table = QTableWidget(0, 3)
-        self._cat_table.setHorizontalHeaderLabels(["Предмет", "Мед. ₽", "Прод."])
+        self._cat_model = _CatalogTableModel(self.icon_loader, self)
+        self._cat_table = QTableView()
+        self._cat_table.setModel(self._cat_model)
         self._cat_table.verticalHeader().setVisible(False)
+        self._cat_table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        self._cat_table.verticalHeader().setDefaultSectionSize(24)
         self._cat_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._cat_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._cat_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._cat_table.setShowGrid(False)
         self._cat_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self._cat_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self._cat_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self._cat_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
+        self._cat_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)
+        self._cat_table.setColumnWidth(1, 76)
+        self._cat_table.setColumnWidth(2, 48)
         self._cat_table.horizontalHeader().sectionClicked.connect(self._on_catalog_header_click)
-        self._cat_table.itemSelectionChanged.connect(self._on_catalog_select)
+        self._cat_table.selectionModel().selectionChanged.connect(self._on_catalog_select)
         l_lay.addWidget(self._cat_table, 1)
 
         self._cat_trunc_lbl = QLabel("")
@@ -912,12 +1048,43 @@ class QtMarketExplorerPage(QWidget):
 
     # --- Public Lifecycle ---
 
+    def _detail_signature(self) -> tuple | None:
+        item_id = self._selected_item_id
+        if not item_id:
+            return None
+        cached_lots = self.monitor.get_cached_lots(self.config.mode, self.config.region, item_id)
+        lots_ts = cached_lots[0] if cached_lots is not None else None
+        hist_ts = self.cache.get_history_ts(item_id, mode=self.config.mode, region=self.config.region)
+        return (
+            item_id,
+            self.config.mode,
+            self.config.region,
+            self.config.commission_pct,
+            self._timeframe,
+            self._only_tier,
+            self._qlt_cb.currentData(),
+            self._min_upg_cb.currentText(),
+            self._max_upg_cb.currentText(),
+            self._show_bids_chk.isChecked(),
+            item_id in self.config.watchlist,
+            lots_ts,
+            hist_ts,
+        )
+
     def set_active(self, active: bool) -> None:
         self._active = active
         if active:
-            self._catalog_dirty = False
-            self.refresh_catalog(force=True)
-            if self._selected_item_id:
+            ctx = (self.config.mode, self.config.region)
+            hist_ver = self.cache.history_version
+            if (
+                not self._loaded_once
+                or self._catalog_dirty
+                or hist_ver != self._last_hist_ver
+                or ctx != self._last_ctx
+            ):
+                self._catalog_dirty = False
+                self.refresh_catalog(force=True)
+            if self._selected_item_id and self._detail_signature() != self._last_detail_sig:
                 self._render_item_detail()
             if self._auto_chk.isChecked():
                 self._start_auto_timer()
@@ -928,20 +1095,29 @@ class QtMarketExplorerPage(QWidget):
         item = self.catalog.by_id.get(item_id)
         if item is None:
             return
+        self._last_detail_sig = self._detail_signature()
         self._selected_item_id = item_id
         self._only_tier = tier
-        if tier is not None:
-            if item.category == "artefact":
-                idx = self._qlt_cb.findData(str(tier[0]))
-                self._qlt_cb.setCurrentIndex(max(0, idx))
+        self._qlt_cb.blockSignals(True)
+        self._min_upg_cb.blockSignals(True)
+        self._max_upg_cb.blockSignals(True)
+        try:
+            if tier is not None:
+                if item.category == "artefact":
+                    idx = self._qlt_cb.findData(str(tier[0]))
+                    self._qlt_cb.setCurrentIndex(max(0, idx))
+                else:
+                    self._qlt_cb.setCurrentIndex(0)
+                self._min_upg_cb.setCurrentText(f"+{tier[1]}")
+                self._max_upg_cb.setCurrentText(f"+{tier[1]}")
             else:
                 self._qlt_cb.setCurrentIndex(0)
-            self._min_upg_cb.setCurrentText(f"+{tier[1]}")
-            self._max_upg_cb.setCurrentText(f"+{tier[1]}")
-        else:
-            self._qlt_cb.setCurrentIndex(0)
-            self._min_upg_cb.setCurrentText("+0")
-            self._max_upg_cb.setCurrentText("+15")
+                self._min_upg_cb.setCurrentText("+0")
+                self._max_upg_cb.setCurrentText("+15")
+        finally:
+            self._qlt_cb.blockSignals(False)
+            self._min_upg_cb.blockSignals(False)
+            self._max_upg_cb.blockSignals(False)
 
         self._right_stack.setCurrentIndex(1)
         self._render_item_detail()
@@ -1048,8 +1224,10 @@ class QtMarketExplorerPage(QWidget):
         if req_seq != self._req_seq:
             return
         self._history_summary = self.cache.get_history_summary_map(mode=self.config.mode, region=self.config.region)
+        self._last_hist_ver = self.cache.history_version
         self._render_catalog_list()
         if self._selected_item_id == item_id:
+            self._last_detail_sig = None
             self._render_item_detail()
 
     def _on_deep_progress(self, req_seq: int, done: int, tot: int, msg: str, days: int) -> None:
@@ -1066,8 +1244,10 @@ class QtMarketExplorerPage(QWidget):
             self._on_status(f"Ошибка обновления: {err_msg}")
         else:
             self._history_summary = self.cache.get_history_summary_map(mode=self.config.mode, region=self.config.region)
+            self._last_hist_ver = self.cache.history_version
             self._render_catalog_list()
             if self._selected_item_id == item_id:
+                self._last_detail_sig = None
                 self._render_item_detail()
 
     def on_context_changed(self) -> None:
@@ -1093,19 +1273,24 @@ class QtMarketExplorerPage(QWidget):
             self._catalog_dirty = True
             return
         self._catalog_dirty = False
+        self._loaded_once = True
+        self._last_hist_ver = self.cache.history_version
+        self._last_ctx = (self.config.mode, self.config.region)
         self._history_summary = self.cache.get_history_summary_map(mode=self.config.mode, region=self.config.region)
         counts = {k: c for k, _, c in self.catalog.category_counts()}
         total_cnt = len(self.catalog.items)
-
-        cur_key = self._cat_filter_cb.currentData() or "all"
-        self._cat_filter_cb.blockSignals(True)
-        self._cat_filter_cb.clear()
-        self._cat_filter_cb.addItem(f"Все категории ({total_cnt})", "all")
-        for cat_key in CATEGORY_ORDER:
-            self._cat_filter_cb.addItem(f"{CATEGORY_RU[cat_key]} ({counts.get(cat_key, 0)})", cat_key)
-        idx = self._cat_filter_cb.findData(cur_key)
-        self._cat_filter_cb.setCurrentIndex(max(0, idx))
-        self._cat_filter_cb.blockSignals(False)
+        filter_sig = (total_cnt, tuple(counts.get(k, 0) for k in CATEGORY_ORDER))
+        if filter_sig != self._last_cat_filter_sig:
+            self._last_cat_filter_sig = filter_sig
+            cur_key = self._cat_filter_cb.currentData() or "all"
+            self._cat_filter_cb.blockSignals(True)
+            self._cat_filter_cb.clear()
+            self._cat_filter_cb.addItem(f"Все категории ({total_cnt})", "all")
+            for cat_key in CATEGORY_ORDER:
+                self._cat_filter_cb.addItem(f"{CATEGORY_RU[cat_key]} ({counts.get(cat_key, 0)})", cat_key)
+            idx = self._cat_filter_cb.findData(cur_key)
+            self._cat_filter_cb.setCurrentIndex(max(0, idx))
+            self._cat_filter_cb.blockSignals(False)
         self._render_catalog_list()
 
     def shutdown(self) -> None:
@@ -1150,36 +1335,18 @@ class QtMarketExplorerPage(QWidget):
             else ""
         )
 
-        self._cat_table.blockSignals(True)
-        self._cat_table.setRowCount(len(self._catalog_rows))
-        for row_idx, it in enumerate(self._catalog_rows):
-            rec = self._history_summary.get(it.item_id)
-            med_txt = format_compact_price(rec[0]) if (rec is not None and rec[0] is not None) else "—"
-            cnt_txt = str(rec[1]) if (rec is not None and rec[1] > 0) else "—"
-            star = "★ " if it.item_id in wl_ids else ""
-            name_item = QTableWidgetItem(f"{star}{it.name_ru}")
-            name_item.setData(Qt.UserRole, it.item_id)
-            rarity_hex = get_rarity_hex(it.category, it.color) or "#eef2f9"
-            name_item.setForeground(QColor(rarity_hex))
-
-            pix = self.icon_loader.get_pixmap(it.item_id, 20, fetch_if_missing=False)
-            if pix is not None:
-                name_item.setIcon(QIcon(pix))
-
-            med_item = QTableWidgetItem(med_txt)
-            med_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            cnt_item = QTableWidgetItem(cnt_txt)
-            cnt_item.setTextAlignment(Qt.AlignCenter)
-
-            self._cat_table.setItem(row_idx, 0, name_item)
-            self._cat_table.setItem(row_idx, 1, med_item)
-            self._cat_table.setItem(row_idx, 2, cnt_item)
-            if it.item_id == self._selected_item_id:
-                self._cat_table.selectRow(row_idx)
-        self._cat_table.blockSignals(False)
+        sel_model = self._cat_table.selectionModel()
+        sel_model.blockSignals(True)
+        try:
+            self._cat_model.set_rows(self._catalog_rows, self._history_summary, wl_ids)
+            sel_row = self._cat_model.row_for_item(self._selected_item_id)
+            if sel_row >= 0:
+                self._cat_table.selectRow(sel_row)
+        finally:
+            sel_model.blockSignals(False)
 
     def _on_catalog_select(self) -> None:
-        row = self._cat_table.currentRow()
+        row = self._cat_table.currentIndex().row()
         if row < 0 or row >= len(self._catalog_rows):
             return
         self.open_item(self._catalog_rows[row].item_id, tier=None, force_fetch=False)
@@ -1189,13 +1356,7 @@ class QtMarketExplorerPage(QWidget):
             pix = self.icon_loader.get_pixmap(item_id, 34)
             if pix is not None:
                 self._item_icon_lbl.setPixmap(pix)
-        for row_idx, it in enumerate(self._catalog_rows):
-            if it.item_id == item_id:
-                pix = self.icon_loader.get_pixmap(item_id, 20)
-                cell = self._cat_table.item(row_idx, 0)
-                if pix is not None and cell is not None:
-                    cell.setIcon(QIcon(pix))
-                break
+        self._cat_model.notify_icon_ready(item_id)
 
     def _set_timeframe(self, tf_key: str) -> None:
         self._timeframe = tf_key
@@ -1218,9 +1379,17 @@ class QtMarketExplorerPage(QWidget):
         self._timeframe = "all"
         for k, btn in self._tf_buttons.items():
             btn.setChecked(k == "all")
-        self._qlt_cb.setCurrentIndex(0)
-        self._min_upg_cb.setCurrentText("+0")
-        self._max_upg_cb.setCurrentText("+15")
+        self._qlt_cb.blockSignals(True)
+        self._min_upg_cb.blockSignals(True)
+        self._max_upg_cb.blockSignals(True)
+        try:
+            self._qlt_cb.setCurrentIndex(0)
+            self._min_upg_cb.setCurrentText("+0")
+            self._max_upg_cb.setCurrentText("+15")
+        finally:
+            self._qlt_cb.blockSignals(False)
+            self._min_upg_cb.blockSignals(False)
+            self._max_upg_cb.blockSignals(False)
         self._only_tier = None
         self._render_item_detail()
 
@@ -1281,6 +1450,7 @@ class QtMarketExplorerPage(QWidget):
         item = self.catalog.by_id.get(item_id)
         if item is None:
             return
+        self._last_detail_sig = self._detail_signature()
 
         r_hex = get_rarity_hex(item.category, item.color) or "#eef2f9"
         self._item_title_lbl.setText(item.name_ru)
@@ -1381,82 +1551,94 @@ class QtMarketExplorerPage(QWidget):
         # Sales table
         shown_sales = analytics.filtered_sales[:500]
         self._detail_tabs.setTabText(0, f"История продаж ({len(shown_sales)})")
+        self._sales_table.setUpdatesEnabled(False)
         self._sales_table.setSortingEnabled(False)
-        self._sales_table.setRowCount(len(shown_sales))
-        for r_idx, s in enumerate(shown_sales):
-            ts_v = s.dt_utc.timestamp() if s.dt_utc is not None else 0.0
-            diff_txt = f"{s.diff_median_pct:+.1f}%" if s.diff_median_pct is not None else "—"
-            vals = [
-                _NumericTableItem(s.local_time_str, ts_v),
-                _NumericTableItem(s.time_ago, ts_v),
-                _NumericTableItem(_fmt_rub(s.unit_price), s.unit_price),
-                _NumericTableItem(f"{_fmt_rub(s.price)} ₽", s.price),
-                _NumericTableItem(str(s.amount), s.amount),
-                QTableWidgetItem(s.variant_str or "—"),
-                _NumericTableItem(diff_txt, s.diff_median_pct or 0.0),
-            ]
-            vals[1].setTextAlignment(Qt.AlignCenter)
-            vals[2].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            vals[3].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            vals[4].setTextAlignment(Qt.AlignCenter)
-            vals[6].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            for c_idx, cell in enumerate(vals):
-                self._sales_table.setItem(r_idx, c_idx, cell)
-        self._sales_table.setSortingEnabled(True)
+        try:
+            self._sales_table.setRowCount(len(shown_sales))
+            for r_idx, s in enumerate(shown_sales):
+                ts_v = s.dt_utc.timestamp() if s.dt_utc is not None else 0.0
+                diff_txt = f"{s.diff_median_pct:+.1f}%" if s.diff_median_pct is not None else "—"
+                vals = [
+                    _NumericTableItem(s.local_time_str, ts_v),
+                    _NumericTableItem(s.time_ago, ts_v),
+                    _NumericTableItem(_fmt_rub(s.unit_price), s.unit_price),
+                    _NumericTableItem(f"{_fmt_rub(s.price)} ₽", s.price),
+                    _NumericTableItem(str(s.amount), s.amount),
+                    QTableWidgetItem(s.variant_str or "—"),
+                    _NumericTableItem(diff_txt, s.diff_median_pct or 0.0),
+                ]
+                vals[1].setTextAlignment(Qt.AlignCenter)
+                vals[2].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                vals[3].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                vals[4].setTextAlignment(Qt.AlignCenter)
+                vals[6].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                for c_idx, cell in enumerate(vals):
+                    self._sales_table.setItem(r_idx, c_idx, cell)
+        finally:
+            self._sales_table.setSortingEnabled(True)
+            self._sales_table.setUpdatesEnabled(True)
 
         # Order book table
         self._detail_tabs.setTabText(1, f"Стакан аукциона ({len(ob_entries)})")
         self._ob_summary_lbl.setText(f"Лотов: {ob_summary.shown_lots} ({ob_summary.shown_units} шт)")
-        self._ob_table.setRowCount(len(ob_entries))
-        for r_idx, e in enumerate(ob_entries):
-            bid_val = max(e.current_price, e.start_price)
-            diff_txt = f"{e.diff_market_pct:+.1f}%" if e.diff_market_pct is not None else "—"
-            row_items = [
-                QTableWidgetItem(str(e.rank)),
-                QTableWidgetItem("Ставка" if e.is_bid_only else "Выкуп"),
-                QTableWidgetItem("—" if e.is_bid_only else _fmt_rub(e.unit_buyout)),
-                QTableWidgetItem("—" if e.is_bid_only else f"{_fmt_rub(e.buyout_price)} ₽"),
-                QTableWidgetItem(f"{_fmt_rub(bid_val)} ₽" if bid_val > 0 else "—"),
-                QTableWidgetItem(str(e.amount)),
-                QTableWidgetItem(str(e.cum_amount)),
-                QTableWidgetItem(format_depth_bar(e.depth_ratio)),
-                QTableWidgetItem(diff_txt),
-                QTableWidgetItem(e.variant_str or "—"),
-                QTableWidgetItem(e.end_time_str),
-            ]
-            for c_idx, cell in enumerate(row_items):
-                if c_idx in (0, 1, 5, 6, 7, 10):
-                    cell.setTextAlignment(Qt.AlignCenter)
-                elif c_idx in (2, 3, 4, 8):
-                    cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self._ob_table.setItem(r_idx, c_idx, cell)
+        self._ob_table.setUpdatesEnabled(False)
+        try:
+            self._ob_table.setRowCount(len(ob_entries))
+            for r_idx, e in enumerate(ob_entries):
+                bid_val = max(e.current_price, e.start_price)
+                diff_txt = f"{e.diff_market_pct:+.1f}%" if e.diff_market_pct is not None else "—"
+                row_items = [
+                    QTableWidgetItem(str(e.rank)),
+                    QTableWidgetItem("Ставка" if e.is_bid_only else "Выкуп"),
+                    QTableWidgetItem("—" if e.is_bid_only else _fmt_rub(e.unit_buyout)),
+                    QTableWidgetItem("—" if e.is_bid_only else f"{_fmt_rub(e.buyout_price)} ₽"),
+                    QTableWidgetItem(f"{_fmt_rub(bid_val)} ₽" if bid_val > 0 else "—"),
+                    QTableWidgetItem(str(e.amount)),
+                    QTableWidgetItem(str(e.cum_amount)),
+                    QTableWidgetItem(format_depth_bar(e.depth_ratio)),
+                    QTableWidgetItem(diff_txt),
+                    QTableWidgetItem(e.variant_str or "—"),
+                    QTableWidgetItem(e.end_time_str),
+                ]
+                for c_idx, cell in enumerate(row_items):
+                    if c_idx in (0, 1, 5, 6, 7, 10):
+                        cell.setTextAlignment(Qt.AlignCenter)
+                    elif c_idx in (2, 3, 4, 8):
+                        cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    self._ob_table.setItem(r_idx, c_idx, cell)
+        finally:
+            self._ob_table.setUpdatesEnabled(True)
 
         # Tiers table
         self._detail_tabs.setTabText(2, f"Сводка по тирам ({len(analytics.tier_rows)})")
-        self._tiers_table.setRowCount(len(analytics.tier_rows))
-        for r_idx, t in enumerate(analytics.tier_rows):
-            rng = (
-                f"{format_compact_price(t.min_sale_unit)}–{format_compact_price(t.max_sale_unit)}"
-                if t.min_sale_unit is not None and t.max_sale_unit is not None
-                else "—"
-            )
-            row_items = [
-                QTableWidgetItem(t.tier_label),
-                QTableWidgetItem(str(t.active_lots)),
-                QTableWidgetItem(str(t.active_units)),
-                QTableWidgetItem(_fmt_rub(t.min_buyout_unit) if t.min_buyout_unit is not None else "—"),
-                QTableWidgetItem(_fmt_rub(t.median_unit) if t.median_unit is not None else "—"),
-                QTableWidgetItem(rng),
-                QTableWidgetItem(str(t.sales_24h)),
-                QTableWidgetItem(str(t.sales_7d)),
-                QTableWidgetItem(str(t.sales_total)),
-                QTableWidgetItem(f"{t.volatility_pct:.1f}%" if t.volatility_pct is not None else "—"),
-            ]
-            for c_idx, cell in enumerate(row_items):
-                if c_idx in (1, 2, 6, 7, 8):
-                    cell.setTextAlignment(Qt.AlignCenter)
-                elif c_idx in (3, 4, 5, 9):
-                    cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if self._only_tier == t.tier:
-                    cell.setBackground(QColor("#1e3a5f"))
-                self._tiers_table.setItem(r_idx, c_idx, cell)
+        self._tiers_table.setUpdatesEnabled(False)
+        try:
+            self._tiers_table.setRowCount(len(analytics.tier_rows))
+            for r_idx, t in enumerate(analytics.tier_rows):
+                rng = (
+                    f"{format_compact_price(t.min_sale_unit)}–{format_compact_price(t.max_sale_unit)}"
+                    if t.min_sale_unit is not None and t.max_sale_unit is not None
+                    else "—"
+                )
+                row_items = [
+                    QTableWidgetItem(t.tier_label),
+                    QTableWidgetItem(str(t.active_lots)),
+                    QTableWidgetItem(str(t.active_units)),
+                    QTableWidgetItem(_fmt_rub(t.min_buyout_unit) if t.min_buyout_unit is not None else "—"),
+                    QTableWidgetItem(_fmt_rub(t.median_unit) if t.median_unit is not None else "—"),
+                    QTableWidgetItem(rng),
+                    QTableWidgetItem(str(t.sales_24h)),
+                    QTableWidgetItem(str(t.sales_7d)),
+                    QTableWidgetItem(str(t.sales_total)),
+                    QTableWidgetItem(f"{t.volatility_pct:.1f}%" if t.volatility_pct is not None else "—"),
+                ]
+                for c_idx, cell in enumerate(row_items):
+                    if c_idx in (1, 2, 6, 7, 8):
+                        cell.setTextAlignment(Qt.AlignCenter)
+                    elif c_idx in (3, 4, 5, 9):
+                        cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if self._only_tier == t.tier:
+                        cell.setBackground(QColor("#1e3a5f"))
+                    self._tiers_table.setItem(r_idx, c_idx, cell)
+        finally:
+            self._tiers_table.setUpdatesEnabled(True)

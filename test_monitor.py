@@ -2246,6 +2246,7 @@ def test_deal_reliability_and_discount_metrics() -> None:
 def test_qt_app_and_icon_loader_smoke() -> None:
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QPalette
     from PySide6.QtWidgets import QApplication
     from qt_gui import DealCardWidget, EarlierDealRowWidget, QtMonitorWindow
 
@@ -2290,13 +2291,38 @@ def test_qt_app_and_icon_loader_smoke() -> None:
         win._on_deal_buy_clicked(deals[0])
         assert len(win._visible_deals) == 6
 
+        # Clicking a deal card must update selection without rebuilding widget objects
+        old_widgets = list(win._deal_widgets)
         win._on_deal_clicked(deals[1])
         assert not win._ob_panel.isHidden()
+        assert win._deal_widgets == old_widgets
+        assert any(w.selected and w.deal.lot_key == deals[1].lot_key for w in win._deal_widgets)
+
+        # Verify DiskCache history_version and summary cache invalidation
+        v0 = cache.history_version
+        s0 = cache.get_history_summary_map(mode="demo", region="ru")
+        assert s0["4l1r"][0] == 1600000.0
+        cache.set_history("4l1r", [{"amount": 1, "price": 2000000, "time": now_iso, "additional": {"qlt": 4, "ptn": 15}}] * 5, mode="demo", region="ru")
+        assert cache.history_version == v0 + 1
+        s1 = cache.get_history_summary_map(mode="demo", region="ru")
+        assert s1["4l1r"][0] == 2000000.0
+
+        # Verify dark palette and readable dark background on Categories drawer
+        assert app.palette().color(QPalette.Base).lightness() < 40
+        win._drawer_btn.click()
+        app.processEvents()
+        assert not win._side_panel.isHidden()
+        assert len(win._cat_cbs) == len(cat.category_counts()) and len(win._cat_cbs) >= 2
+        assert win._cat_scroll.objectName() == "catScroll"
+        assert "#0a0d15" in win._cat_scroll.viewport().styleSheet()
+        assert "#0a0d15" in win._cat_inner.styleSheet()
 
         win.switch_page("market")
         assert win._active_page == "market"
+        assert win.market_page._cat_model.rowCount() == 2
         win.open_item_in_market("4l1r", tier=(4, 15))
         app.processEvents()
+        assert win.market_page._selected_item_id == "4l1r"
         win.close()
     print("[qt app & icon loader smoke] OK")
 

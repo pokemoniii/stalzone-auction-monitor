@@ -21,7 +21,7 @@ try:
 except ImportError:  # pragma: no cover
     winsound = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -31,6 +31,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
     QShortcut,
@@ -153,6 +154,16 @@ RARITY_PALETTE: dict[str, dict[str, str]] = {
 }
 
 _ROLL_RE = re.compile(r"ролл\s+(\d+)%")
+_FONT_CACHE: dict[tuple[str, int, int], QFont] = {}
+
+
+def _get_font(family: str, size: int, weight: int = QFont.Normal) -> QFont:
+    key = (family, size, int(weight))
+    f = _FONT_CACHE.get(key)
+    if f is None:
+        f = QFont(family, size, weight)
+        _FONT_CACHE[key] = f
+    return f
 
 
 APP_QSS = """
@@ -312,6 +323,49 @@ QScrollArea {
     background-color: transparent;
     border: none;
 }
+QScrollArea > QWidget > QWidget {
+    background-color: transparent;
+}
+QScrollArea#catScroll {
+    background-color: #0a0d15;
+    border: 1px solid #181f30;
+    border-radius: 7px;
+}
+QCheckBox {
+    color: #eef2f9;
+    spacing: 8px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background-color: transparent;
+}
+QCheckBox:hover {
+    background-color: #121826;
+}
+QCheckBox:disabled {
+    color: #545f76;
+}
+QSplitter::handle {
+    background-color: #181f30;
+}
+QSplitter::handle:horizontal {
+    width: 3px;
+}
+QSplitter::handle:vertical {
+    height: 3px;
+}
+QSplitter::handle:hover {
+    background-color: #2c3852;
+}
+QToolTip {
+    background-color: #0e1320;
+    color: #eef2f9;
+    border: 1px solid #26314a;
+    padding: 4px 6px;
+}
+QMessageBox {
+    background-color: #080a10;
+    color: #eef2f9;
+}
 QScrollBar:vertical {
     background: #080a10;
     width: 8px;
@@ -328,7 +382,7 @@ QScrollBar::handle:vertical:hover {
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
-QTableWidget, QListWidget {
+QTableView, QTableWidget, QListWidget {
     background-color: #0a0d15;
     border: 1px solid #181f30;
     border-radius: 7px;
@@ -431,6 +485,32 @@ def _fmt_age_min(first_seen_ts: float, start_time_iso: str = "") -> str:
     return f"{mins // 60} ч"
 
 
+def _apply_dark_palette(app: QApplication) -> None:
+    """Ensure Fusion style + dark QPalette so Windows light theme never bleeds into viewports/checkmarks."""
+    if app.property("_sz_dark_applied"):
+        return
+    app.setProperty("_sz_dark_applied", True)
+    app.setStyle("Fusion")
+    pal = QPalette()
+    pal.setColor(QPalette.Window, QColor("#080a10"))
+    pal.setColor(QPalette.WindowText, QColor("#eef2f9"))
+    pal.setColor(QPalette.Base, QColor("#0a0d15"))
+    pal.setColor(QPalette.AlternateBase, QColor("#0e1320"))
+    pal.setColor(QPalette.ToolTipBase, QColor("#0e1320"))
+    pal.setColor(QPalette.ToolTipText, QColor("#eef2f9"))
+    pal.setColor(QPalette.Text, QColor("#eef2f9"))
+    pal.setColor(QPalette.Button, QColor("#101522"))
+    pal.setColor(QPalette.ButtonText, QColor("#eef2f9"))
+    pal.setColor(QPalette.BrightText, QColor("#ffffff"))
+    pal.setColor(QPalette.Link, QColor("#60a5fa"))
+    pal.setColor(QPalette.Highlight, QColor("#22c55e"))
+    pal.setColor(QPalette.HighlightedText, QColor("#080a10"))
+    pal.setColor(QPalette.PlaceholderText, QColor("#7c879e"))
+    pal.setColor(QPalette.Disabled, QPalette.Text, QColor("#545f76"))
+    pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#545f76"))
+    app.setPalette(pal)
+
+
 def _apply_dark_titlebar(win: QWidget) -> None:
     if not sys.platform.startswith("win"):
         return
@@ -451,32 +531,40 @@ class SnowOverlayWidget(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._enabled = True
+        self._paused = False
         self._flakes = [
             [
                 random.uniform(0, 1440),
                 random.uniform(0, 900),
                 random.uniform(1.0, 2.5),
-                random.uniform(0.3, 0.8),
-                random.uniform(-0.25, 0.25),
-                random.uniform(45, 135),
+                random.uniform(0.45, 1.15),
+                random.uniform(-0.3, 0.3),
+                QColor(226, 232, 240, int(random.uniform(45, 135))),
             ]
-            for _ in range(55)
+            for _ in range(40)
         ]
         self._timer = QTimer(self)
-        self._timer.setInterval(36)
+        self._timer.setInterval(50)
         self._timer.timeout.connect(self._step)
         self._timer.start()
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
         self.setVisible(self._enabled)
-        if self._enabled and not self._timer.isActive():
+        if self._enabled and not self._paused and not self._timer.isActive():
             self._timer.start()
         elif not self._enabled:
             self._timer.stop()
 
+    def set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        if self._paused:
+            self._timer.stop()
+        elif self._enabled and not self._timer.isActive():
+            self._timer.start()
+
     def _step(self) -> None:
-        if not self._enabled or not self.isVisible():
+        if not self._enabled or self._paused or not self.isVisible():
             return
         w = max(400, self.width())
         h = max(300, self.height())
@@ -499,7 +587,7 @@ class SnowOverlayWidget(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         for f in self._flakes:
-            p.setBrush(QColor(226, 232, 240, int(f[5])))
+            p.setBrush(f[5])
             p.drawEllipse(QPointF(f[0], f[1]), f[2], f[2])
         p.end()
 
@@ -541,6 +629,10 @@ class _BaseDealItemWidget(QWidget):
         self.palette_cfg = RARITY_PALETTE.get(self.rarity_key, RARITY_PALETTE["DEFAULT"])
         self.cat_short = CAT_SHORT_MAP.get(cat, "ПРОЧ")
         self.rarity_name = RARITY_FULL_RU.get(self.rarity_key, "Обычный")
+        m_roll = _ROLL_RE.search(deal.display_name)
+        self._roll_txt = f"ролл {m_roll.group(1)}%" if m_roll else ""
+        dt_start = _parse_iso_dt(deal.start_time_iso) if deal.start_time_iso else None
+        self._recency_ts = dt_start.timestamp() if dt_start is not None else first_seen_ts
         self.setCursor(Qt.PointingHandCursor)
 
     def _pixmap(self, size: int) -> QPixmap:
@@ -666,7 +758,7 @@ class DealCardWidget(_BaseDealItemWidget):
         # Identity Row 1
         x_cur = id_left
         y_top = 18.0
-        name_font = QFont("Segoe UI", 12, QFont.Bold)
+        name_font = _get_font("Segoe UI", 12, QFont.Bold)
         p.setFont(name_font)
         fm_name = p.fontMetrics()
         name_txt = fm_name.elidedText(self.deal.item_name, Qt.ElideRight, int(max(90.0, id_w - 230.0)))
@@ -678,7 +770,7 @@ class DealCardWidget(_BaseDealItemWidget):
         # Upgrade +N
         if self.deal.tier[1] > 0:
             upg_txt = f"+{self.deal.tier[1]}"
-            p.setFont(QFont("Consolas", 10, QFont.Bold))
+            p.setFont(_get_font("Consolas", 10, QFont.Bold))
             uw = p.fontMetrics().horizontalAdvance(upg_txt)
             p.setPen(QColor("#4ade80"))
             p.drawText(QRectF(x_cur, y_top + 1, uw + 4, 20), Qt.AlignLeft | Qt.AlignVCenter, upg_txt)
@@ -687,7 +779,7 @@ class DealCardWidget(_BaseDealItemWidget):
         # Amount xN
         if self.deal.amount > 1:
             amt_txt = f"×{self.deal.amount}"
-            p.setFont(QFont("Consolas", 9, QFont.Bold))
+            p.setFont(_get_font("Consolas", 9, QFont.Bold))
             aw = p.fontMetrics().horizontalAdvance(amt_txt) + 10
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255, 22))
@@ -697,10 +789,9 @@ class DealCardWidget(_BaseDealItemWidget):
             x_cur += aw + 6
 
         # Roll XX%
-        m_roll = _ROLL_RE.search(self.deal.display_name)
-        if m_roll:
-            r_txt = f"ролл {m_roll.group(1)}%"
-            p.setFont(QFont("Consolas", 9, QFont.Bold))
+        if self._roll_txt:
+            r_txt = self._roll_txt
+            p.setFont(_get_font("Consolas", 9, QFont.Bold))
             rw = p.fontMetrics().horizontalAdvance(r_txt) + 10
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255, 20))
@@ -710,7 +801,7 @@ class DealCardWidget(_BaseDealItemWidget):
             x_cur += rw + 6
 
         # НОВОЕ pill
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
         nw = 48.0
         p.setPen(QPen(QColor(250, 204, 21, 95), 1))
         p.setBrush(QColor(250, 204, 21, 35))
@@ -724,8 +815,10 @@ class DealCardWidget(_BaseDealItemWidget):
             p.drawText(QRectF(x_cur, y_top + 1, 16, 20), Qt.AlignCenter, "★")
 
         # Time meta right-aligned inside identity column
-        time_txt = f"{_fmt_age_min(self.first_seen_ts, self.deal.start_time_iso)} · ещё {self.deal.end_time_str}"
-        p.setFont(QFont("Segoe UI", 9))
+        age_secs = max(0, int(time.time() - self._recency_ts))
+        age_str = "только что" if age_secs < 60 else (f"{age_secs // 60} мин" if age_secs < 3600 else f"{age_secs // 3600} ч")
+        time_txt = f"{age_str} · ещё {self.deal.end_time_str}"
+        p.setFont(_get_font("Segoe UI", 9))
         p.setPen(QColor("#7c879e"))
         if id_right - x_cur > 110:
             p.drawText(QRectF(x_cur, y_top + 1, id_right - x_cur, 20), Qt.AlignRight | Qt.AlignVCenter, time_txt)
@@ -733,7 +826,7 @@ class DealCardWidget(_BaseDealItemWidget):
         # Identity Row 2: • CAT | Rarity | Reliability Ring | Sales + OB count
         x2 = id_left
         y_bot = 48.0
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
         cat_txt = f"• {self.cat_short}"
         cw = p.fontMetrics().horizontalAdvance(cat_txt) + 12
         p.setPen(QPen(QColor(139, 92, 246, 85), 1))
@@ -790,16 +883,16 @@ class DealCardWidget(_BaseDealItemWidget):
             s_str = f"в стакане {ob_c}"
         else:
             s_str = "нет истории"
-        p.setFont(QFont("Segoe UI", 9))
+        p.setFont(_get_font("Segoe UI", 9))
         p.setPen(QColor("#f59e0b" if (s72 is not None and s72 <= 2) else "#7c879e"))
         if id_right - x2 > 40:
             s_elided = p.fontMetrics().elidedText(s_str, Qt.ElideRight, int(id_right - x2))
             p.drawText(QRectF(x2, y_bot, id_right - x2, 20), Qt.AlignLeft | Qt.AlignVCenter, s_elided)
 
         # Metric Columns
-        lbl_font = QFont("Segoe UI", 8, QFont.Bold)
-        val_font = QFont("Consolas", 12, QFont.Bold)
-        sub_font = QFont("Consolas", 8)
+        lbl_font = _get_font("Segoe UI", 8, QFont.Bold)
+        val_font = _get_font("Consolas", 12, QFont.Bold)
+        sub_font = _get_font("Consolas", 8)
 
         def draw_metric(rect_m: QRectF, lbl: str, val: str, val_col: str, sub: str = "") -> None:
             p.setFont(lbl_font)
@@ -895,7 +988,7 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
         r_price = QRectF(r_sell.left() - 78.0, 0, 74.0, h)
 
         x = 46.0
-        p.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
         p.setPen(QColor("#eef2f9"))
         nw = p.fontMetrics().horizontalAdvance(self.deal.item_name)
         nw = min(nw, 190)
@@ -903,7 +996,7 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
         x += nw + 8
 
         if self.deal.tier[1] > 0:
-            p.setFont(QFont("Consolas", 9, QFont.Bold))
+            p.setFont(_get_font("Consolas", 9, QFont.Bold))
             p.setPen(QColor("#4ade80"))
             ut = f"+{self.deal.tier[1]}"
             uw = p.fontMetrics().horizontalAdvance(ut)
@@ -911,7 +1004,7 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
             x += uw + 8
 
         # Rarity pill
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
         rw = p.fontMetrics().horizontalAdvance(self.rarity_name) + 12
         r_col = QColor(self.palette_cfg["text"])
         r_bg = QColor(r_col)
@@ -937,21 +1030,21 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
 
         s72 = self.deal.sales_72h if self.deal.sales_72h is not None else self.deal.sales_24h
         if s72 is not None and r_price.left() - x > 65:
-            p.setFont(QFont("Segoe UI", 9))
+            p.setFont(_get_font("Segoe UI", 9))
             p.setPen(QColor("#7c879e"))
             p.drawText(QRectF(x, 0, r_price.left() - x, h), Qt.AlignLeft | Qt.AlignVCenter, f"{s72} продаж")
 
-        p.setFont(QFont("Consolas", 9))
+        p.setFont(_get_font("Consolas", 9))
         p.setPen(QColor("#cbd5e1"))
         p.drawText(r_price, Qt.AlignRight | Qt.AlignVCenter, format_compact_price(self.deal.unit_buyout))
         p.setPen(QColor("#94a3b8"))
         p.drawText(r_sell, Qt.AlignRight | Qt.AlignVCenter, f"→ {format_compact_price(self.deal.market_unit)}")
-        p.setFont(QFont("Consolas", 9, QFont.Bold))
+        p.setFont(_get_font("Consolas", 9, QFont.Bold))
         p.setPen(QColor("#fbbf24"))
         p.drawText(r_disc, Qt.AlignRight | Qt.AlignVCenter, f"-{max(0.0, self.deal.discount_pct):.1f}%")
         p.setPen(QColor("#4ade80"))
         p.drawText(r_prof, Qt.AlignRight | Qt.AlignVCenter, f"+{format_compact_price(self.deal.profit_total)}")
-        p.setFont(QFont("Segoe UI", 9))
+        p.setFont(_get_font("Segoe UI", 9))
         p.setPen(QColor("#7c879e"))
         p.drawText(r_time, Qt.AlignRight | Qt.AlignVCenter, f"ещё {self.deal.end_time_str}")
         p.end()
@@ -1368,6 +1461,9 @@ class QtMonitorWindow(QMainWindow):
         check_updates_on_start: bool = False,
     ) -> None:
         super().__init__()
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            _apply_dark_palette(app)
         self.config = config
         self.config_path = Path(config_path)
         self.credentials_path = Path(credentials_path) if credentials_path is not None else None
@@ -1407,6 +1503,18 @@ class QtMonitorWindow(QMainWindow):
         self._watchlist_ids: list[str] = []
         self._last_cat_refresh_mono = 0.0
         self._cat_refresh_pending = False
+        self._deals_render_dirty = False
+        self._last_deals_cat_sig: tuple | None = None
+
+        self._deals_search_timer = QTimer(self)
+        self._deals_search_timer.setSingleShot(True)
+        self._deals_search_timer.setInterval(100)
+        self._deals_search_timer.timeout.connect(self._render_deals)
+
+        self._wl_search_timer = QTimer(self)
+        self._wl_search_timer.setSingleShot(True)
+        self._wl_search_timer.setInterval(100)
+        self._wl_search_timer.timeout.connect(self._refresh_search_results)
 
         self.setWindowTitle(f"STALZONE Auction Monitor v{APP_VERSION}")
         icon_path = resolve_app_icon_path()
@@ -1425,7 +1533,6 @@ class QtMonitorWindow(QMainWindow):
 
         self._sync_ui_from_config()
         self._refresh_watchlist_box()
-        self._refresh_search_results()
         self._bind_shortcuts()
 
         self.icon_loader.icon_ready.connect(self._on_icon_ready)
@@ -1449,6 +1556,11 @@ class QtMonitorWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_snow") and hasattr(self, "_central"):
             self._snow.setGeometry(self._central.rect())
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "_snow"):
+            self._snow.set_paused(self.isMinimized() or self._active_page != "monitor")
 
     def _build_ui(self) -> None:
         self._central = QWidget()
@@ -1606,7 +1718,7 @@ class QtMonitorWindow(QMainWindow):
         self._deals_search_inp = QLineEdit()
         self._deals_search_inp.setPlaceholderText("Поиск по лотам...")
         self._deals_search_inp.setFixedWidth(155)
-        self._deals_search_inp.textChanged.connect(self._render_deals)
+        self._deals_search_inp.textChanged.connect(lambda: self._deals_search_timer.start())
         fl.addWidget(self._deals_search_inp)
 
         self._deals_cat_cb = QComboBox()
@@ -1647,6 +1759,7 @@ class QtMonitorWindow(QMainWindow):
         # Feed scroll area
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
+        self._scroll.viewport().setStyleSheet("background: transparent;")
         feed_host = QWidget()
         feed_host.setStyleSheet("background: transparent;")
         self._feed_lay = QVBoxLayout(feed_host)
@@ -1801,6 +1914,7 @@ class QtMonitorWindow(QMainWindow):
 
         # Categories tab
         cat_w = QWidget()
+        cat_w.setStyleSheet("background: transparent;")
         cl = QVBoxLayout(cat_w)
         btns = QHBoxLayout()
         b_all = QPushButton("Все")
@@ -1816,10 +1930,14 @@ class QtMonitorWindow(QMainWindow):
         cl.addLayout(btns)
 
         cat_scroll = QScrollArea()
+        cat_scroll.setObjectName("catScroll")
         cat_scroll.setWidgetResizable(True)
+        cat_scroll.viewport().setStyleSheet("background-color: #0a0d15;")
         cat_inner = QWidget()
+        cat_inner.setStyleSheet("background-color: #0a0d15;")
         cil = QVBoxLayout(cat_inner)
-        cil.setSpacing(4)
+        cil.setContentsMargins(8, 8, 8, 8)
+        cil.setSpacing(3)
         selected = set(self.config.selected_categories)
         for cat_key, cat_ru, count in self.catalog.category_counts():
             cb = QCheckBox(f"{cat_ru} ({count})")
@@ -1829,16 +1947,19 @@ class QtMonitorWindow(QMainWindow):
             self._cat_cbs[cat_key] = cb
         cil.addStretch(1)
         cat_scroll.setWidget(cat_inner)
+        self._cat_scroll = cat_scroll
+        self._cat_inner = cat_inner
         cl.addWidget(cat_scroll, 1)
         tabs.addTab(cat_w, "Категории")
 
         # Watchlist tab
         wl_w = QWidget()
+        wl_w.setStyleSheet("background: transparent;")
         wl_lay = QVBoxLayout(wl_w)
         wl_lay.addWidget(QLabel("Поиск предмета:"))
         self._wl_search = QLineEdit()
         self._wl_search.setPlaceholderText("Название или ID...")
-        self._wl_search.textChanged.connect(self._refresh_search_results)
+        self._wl_search.textChanged.connect(lambda: self._wl_search_timer.start())
         wl_lay.addWidget(self._wl_search)
 
         self._search_lb = QListWidget()
@@ -1897,6 +2018,7 @@ class QtMonitorWindow(QMainWindow):
     def _open_params_menu(self) -> None:
         menu = QMenu(self)
         box = QWidget()
+        box.setStyleSheet("background-color: #0e1320;")
         gl = QGridLayout(box)
         gl.setContentsMargins(10, 8, 10, 8)
         gl.setSpacing(6)
@@ -2086,7 +2208,12 @@ class QtMonitorWindow(QMainWindow):
         if page_name == "monitor":
             self.market_page.set_active(False)
             self._pages.setCurrentIndex(0)
+            self._snow.set_paused(self.isMinimized())
+            if self._deals_render_dirty:
+                self._deals_render_dirty = False
+                self._render_deals()
         else:
+            self._snow.set_paused(True)
             self._pages.setCurrentIndex(1)
             self.market_page.set_active(True)
 
@@ -2124,7 +2251,8 @@ class QtMonitorWindow(QMainWindow):
             cb = self._cat_cbs.get(cat_key)
             if cb is not None:
                 cb.setText(f"{cat_ru} ({count})")
-        self._refresh_search_results()
+        if self._side_panel.isVisible():
+            self._refresh_search_results()
         self.market_page.refresh_catalog()
 
     def _refresh_search_results(self) -> None:
@@ -2211,6 +2339,10 @@ class QtMonitorWindow(QMainWindow):
             if d.lot_key not in self._first_seen_ts:
                 self._first_seen_ts[d.lot_key] = now
         self.deals = list(deals)
+        if self._active_page != "monitor":
+            self._deals_render_dirty = True
+            return
+        self._deals_render_dirty = False
         self._render_deals()
 
     def _refresh_deals_category_options(self) -> None:
@@ -2220,6 +2352,11 @@ class QtMonitorWindow(QMainWindow):
             cat_key = d.category or (item.category if item is not None else CATEGORY_RU_TO_KEY.get(d.category_ru, ""))
             if cat_key:
                 counts[cat_key] = counts.get(cat_key, 0) + 1
+
+        sig = (len(self.deals), tuple(counts.get(k, 0) for k in CATEGORY_ORDER), self._deals_cat_key)
+        if sig == self._last_deals_cat_sig:
+            return
+        self._last_deals_cat_sig = sig
 
         self._deals_cat_cb.blockSignals(True)
         self._deals_cat_cb.clear()
@@ -2248,21 +2385,25 @@ class QtMonitorWindow(QMainWindow):
         if not self.deals:
             return
         kept: list[DealResult] = []
-        changed = False
+        removed_any = False
         for d in self.deals:
             if d.end_time_iso:
                 new_str = format_remaining_time(d.end_time_iso)
                 if new_str == "истёк":
-                    changed = True
+                    removed_any = True
                     continue
                 if new_str != d.end_time_str:
                     d.end_time_str = new_str
-                    changed = True
             kept.append(d)
-        if changed:
+        if removed_any:
             self.deals = kept
-        if changed or self._visible_deals:
-            self._render_deals()
+            if self._active_page != "monitor":
+                self._deals_render_dirty = True
+            else:
+                self._render_deals()
+        elif self._active_page == "monitor" and self._deal_widgets:
+            for w in self._deal_widgets:
+                w.update()
 
     def _render_deals(self) -> None:
         self._refresh_deals_category_options()
@@ -2391,6 +2532,13 @@ class QtMonitorWindow(QMainWindow):
         for w in self._deal_widgets:
             w.on_icon_ready(item_id)
 
+    def _update_deal_selection(self) -> None:
+        for w in self._deal_widgets:
+            want = w.deal.lot_key == self._inspected_lot_key
+            if w.selected != want:
+                w.selected = want
+                w.update()
+
     def _on_deal_clicked(self, deal: DealResult) -> None:
         self._inspected_item_id = deal.item_id
         self._inspected_item_name = deal.item_name
@@ -2402,7 +2550,7 @@ class QtMonitorWindow(QMainWindow):
         self._ob_same_tier_chk.setEnabled(True)
         self._ob_panel.setVisible(True)
         self._render_order_book()
-        self._render_deals()
+        self._update_deal_selection()
 
     def _on_deal_double_clicked(self, deal: DealResult) -> None:
         QApplication.clipboard().setText(deal.item_name)
@@ -2431,7 +2579,7 @@ class QtMonitorWindow(QMainWindow):
     def _close_order_book(self) -> None:
         self._ob_panel.setVisible(False)
         self._inspected_lot_key = None
-        self._render_deals()
+        self._update_deal_selection()
 
     def _inspect_selected_left_item(self, from_search: bool | None = None) -> None:
         if from_search is not False:
@@ -2542,26 +2690,30 @@ class QtMonitorWindow(QMainWindow):
         self._ob_title_lbl.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {title_fg};")
 
         shown_hist = [p for p in prices if _tier_key(p.get("additional")) == only_tier][:100] if only_tier is not None else prices[:100]
-        self._ob_hist_table.setRowCount(len(shown_hist))
-        for idx, entry in enumerate(shown_hist):
-            amt = max(1, int(entry.get("amount") or 1))
-            pr = int(entry.get("price") or 0)
-            unit = pr / amt
-            var = format_item_variant("", entry.get("additional")).strip() or "—"
-            ago = format_time_ago(entry.get("time"))
-            row_cells = [
-                QTableWidgetItem(fmt_rub(unit)),
-                QTableWidgetItem(f"{fmt_rub(pr)} ₽"),
-                QTableWidgetItem(str(amt)),
-                QTableWidgetItem(var),
-                QTableWidgetItem(ago),
-            ]
-            row_cells[0].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            row_cells[1].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            row_cells[2].setTextAlignment(Qt.AlignCenter)
-            row_cells[4].setTextAlignment(Qt.AlignCenter)
-            for c_i, cell in enumerate(row_cells):
-                self._ob_hist_table.setItem(idx, c_i, cell)
+        self._ob_hist_table.setUpdatesEnabled(False)
+        try:
+            self._ob_hist_table.setRowCount(len(shown_hist))
+            for idx, entry in enumerate(shown_hist):
+                amt = max(1, int(entry.get("amount") or 1))
+                pr = int(entry.get("price") or 0)
+                unit = pr / amt
+                var = format_item_variant("", entry.get("additional")).strip() or "—"
+                ago = format_time_ago(entry.get("time"))
+                row_cells = [
+                    QTableWidgetItem(fmt_rub(unit)),
+                    QTableWidgetItem(f"{fmt_rub(pr)} ₽"),
+                    QTableWidgetItem(str(amt)),
+                    QTableWidgetItem(var),
+                    QTableWidgetItem(ago),
+                ]
+                row_cells[0].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                row_cells[1].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                row_cells[2].setTextAlignment(Qt.AlignCenter)
+                row_cells[4].setTextAlignment(Qt.AlignCenter)
+                for c_i, cell in enumerate(row_cells):
+                    self._ob_hist_table.setItem(idx, c_i, cell)
+        finally:
+            self._ob_hist_table.setUpdatesEnabled(True)
         self._ob_tabs.setTabText(1, f"История продаж ({len(shown_hist)})")
 
         if cached is None:
@@ -2583,28 +2735,32 @@ class QtMonitorWindow(QMainWindow):
             history_prices=prices,
             commission_pct=self.config.commission_pct,
         )
-        self._ob_table.setRowCount(len(entries))
-        for r_i, e in enumerate(entries):
-            diff_str = f"{e.diff_market_pct:+.1f}%" if e.diff_market_pct is not None else "—"
-            row_cells = [
-                QTableWidgetItem(f"▶ {e.rank}" if e.is_selected else str(e.rank)),
-                QTableWidgetItem(fmt_rub(e.unit_buyout)),
-                QTableWidgetItem(f"{fmt_rub(e.buyout_price)} ₽"),
-                QTableWidgetItem(str(e.amount)),
-                QTableWidgetItem(str(e.cum_amount)),
-                QTableWidgetItem(format_depth_bar(e.depth_ratio)),
-                QTableWidgetItem(diff_str),
-                QTableWidgetItem(e.variant_str or "—"),
-                QTableWidgetItem(e.end_time_str),
-            ]
-            for c_i, cell in enumerate(row_cells):
-                if c_i in (0, 3, 4, 5, 8):
-                    cell.setTextAlignment(Qt.AlignCenter)
-                elif c_i in (1, 2, 6):
-                    cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if e.is_selected:
-                    cell.setBackground(QColor("#14532d"))
-                self._ob_table.setItem(r_i, c_i, cell)
+        self._ob_table.setUpdatesEnabled(False)
+        try:
+            self._ob_table.setRowCount(len(entries))
+            for r_i, e in enumerate(entries):
+                diff_str = f"{e.diff_market_pct:+.1f}%" if e.diff_market_pct is not None else "—"
+                row_cells = [
+                    QTableWidgetItem(f"▶ {e.rank}" if e.is_selected else str(e.rank)),
+                    QTableWidgetItem(fmt_rub(e.unit_buyout)),
+                    QTableWidgetItem(f"{fmt_rub(e.buyout_price)} ₽"),
+                    QTableWidgetItem(str(e.amount)),
+                    QTableWidgetItem(str(e.cum_amount)),
+                    QTableWidgetItem(format_depth_bar(e.depth_ratio)),
+                    QTableWidgetItem(diff_str),
+                    QTableWidgetItem(e.variant_str or "—"),
+                    QTableWidgetItem(e.end_time_str),
+                ]
+                for c_i, cell in enumerate(row_cells):
+                    if c_i in (0, 3, 4, 5, 8):
+                        cell.setTextAlignment(Qt.AlignCenter)
+                    elif c_i in (1, 2, 6):
+                        cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if e.is_selected:
+                        cell.setBackground(QColor("#14532d"))
+                    self._ob_table.setItem(r_i, c_i, cell)
+        finally:
+            self._ob_table.setUpdatesEnabled(True)
 
         self._ob_tabs.setTabText(0, f"Стакан ({summary.shown_lots})")
         parts = [f"Лотов: {summary.shown_lots} ({summary.shown_units} шт)"]
@@ -2783,6 +2939,7 @@ def launch_qt_app(
 ) -> None:
     """Launch the native PySide6 desktop UI."""
     app = QApplication.instance() or QApplication(sys.argv)
+    _apply_dark_palette(app)
     win = QtMonitorWindow(
         config,
         config_path,
