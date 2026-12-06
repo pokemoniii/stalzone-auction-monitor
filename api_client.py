@@ -1,0 +1,361 @@
+"""Thread-safe HTTP Keep-Alive client and token-bucket rate limiter for STALZONE API."""
+
+from collections import deque
+import threading
+import time
+import requests
+from requests.adapters import HTTPAdapter
+
+
+DEMO_BASE_URL = "https://dapi.stalzone.com"
+PROD_BASE_URL = "https://eapi.stalzone.net"
+OAUTH_TOKEN_URL = "https://exbo.net/oauth/token"
+
+# Official public Demo App Access Token from https://eapi.stalzone.net/overview.html
+DEMO_APP_TOKEN = (
+    "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9."
+    "eyJhdWQiOiIxIiwibmJmIjoxNjczNzk3ODM4LCJleHAiOjQ4MjczOTc4MzgsImlhdCI6MTY3Mzc5NzgzOCwianRpIjoi"
+    "YXhwbzAzenJwZWxkMHY5dDgzdzc1N2x6ajl1MmdyeHVodXVlb2xsZ3M2dml1YjVva3NwZTJ3eGFrdjJ1eWZxaDU5ZDE2"
+    "ZTNlN2FqdW16Z3gifQ."
+    "ZNSsvwAX72xT5BzLqqYABuH2FGbOlfiXMK5aYO1H5llG51ZjcPvOYBDRR4HUoPZVLFY8jyFUsEXNM7SYz8qL9ePmLj"
+    "Jl6pib8FEtqVPmf9ldXvKkbaaaSp4KkJzsIEMY_Z5PejB2Vr-q-cL13KPgnLGUaSW-2X_sHPN7VZJNMjRgjw4mPiRZ"
+    "Te4CEpQq0BEcPrG6OLtU5qlZ6mLDJBjN2xtK0DI6xgmYriw_5qW1mj1nqF_ewtUiQ1KTVhDgXnaNUdkGsggAGqyicTe"
+    "i0td6DTKtnl3noD5VkipWn_CwSqb2Mhm16I9BPfX_d5ARzWrnrwPRUf6PA_7LipNU6KkkW0mhZfmwEPTm_sXPus0mHP"
+    "ENoVZArdFT3L5sOYBcpqwvVIEtxRUTdcsKp-y-gSzao5muoyPVoCc2LEeHEWx0cIi9spsZ46SPRQpN4baVFp7y5rp5"
+    "pjRsBKHQYUJ0lTmh1_vyfzOzbtNN2v6W_5w9JTLrN1U6fhmifvKHppFSEqD6DameL1TC59kpIdufRkEU9HE4O-ErEf1"
+    "GuJFRx-Dew6XDvb_ExhvEqcw31yNvKzpVqLYJfLazqn6tUbVuAiPwpy6rP9tYO2taT1vj5TGn_vxwDu9zoLWe796tFM"
+    "PS-kmbCglxB5C9L4EbpfWNbWxYjUkTvjT2Ml9OnrB0UbYo1jI"
+)
+
+SPEED_PRESETS = {
+    "careful": {"label": "Осторожно", "workers": 16, "burst": 12, "initial_rps": 3.0, "max_rps": 4.0},
+    "fast": {"label": "Быстро", "workers": 36, "burst": 24, "initial_rps": 5.5, "max_rps": 6.2},
+    "auto_max": {"label": "Авто-макс", "workers": 56, "burst": 40, "initial_rps": 6.4, "max_rps": 6.65},
+}
+
+
+class ApiError(Exception):
+    """Generic STALZONE API error."""
+
+
+class ApiAuthError(ApiError):
+    """Authentication / missing credentials error."""
+
+
+class AdaptiveRateLimiter:
+    """Thread-safe token-bucket pacer with header-aware cooldown and 429 backoff."""
+
+    def __init__(
+        self,
+        initial_rps: float = 6.3,
+        max_rps: float = 6.6,
+        min_rps: float = 1.0,
+        burst: int = 40,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.min_rps = min_rps
+        self.max_rps = max(min_rps, max_rps)
+        self.target_rps = min(self.max_rps, max(min_rps, initial_rps))
+        self.burst = max(1.0, float(burst))
+        self.tokens = self.burst
+        self._last_refill = time.monotonic()
+        self._cooldown_until = 0.0
+        self._success_streak = 0
+        self._req_timestamps: deque[float] = deque()
+        self.last_remaining: int | None = None
+        self.last_limit: int | None = None
+
+    def set_limits(self, initial_rps: float, max_rps: float, burst: int = 40) -> None:
+        with self._lock:
+            self.max_rps = max(self.min_rps, max_rps)
+            self.target_rps = min(self.max_rps, max(self.min_rps, initial_rps))
+            self.burst = max(1.0, float(burst))
+            self.tokens = min(self.tokens, self.burst)
+
+    def acquire(self, stop_event: threading.Event | None = None) -> None:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return
+            with self._lock:
+                now = time.monotonic()
+                if now < self._cooldown_until:
+                    self._last_refill = now
+                    wait_sec = self._cooldown_until - now
+                else:
+                    elapsed = max(0.0, now - self._last_refill)
+                    self._last_refill = now
+                    self.tokens = min(self.burst, self.tokens + elapsed * self.target_rps)
+                    if self.tokens >= 1.0:
+                        self.tokens -= 1.0
+                        self._req_timestamps.append(now)
+                        cutoff = now - 3.0
+                        while self._req_timestamps and self._req_timestamps[0] < cutoff:
+                            self._req_timestamps.popleft()
+                        return
+                    wait_sec = (1.0 - self.tokens) / self.target_rps
+
+            wait_sec = max(0.005, min(wait_sec, 1.0))
+            if stop_event is not None:
+                if stop_event.wait(wait_sec):
+                    return
+            else:
+                time.sleep(wait_sec)
+
+    def on_success(self) -> None:
+        with self._lock:
+            self._success_streak += 1
+            if self._success_streak >= 10:
+                self._success_streak = 0
+                self.target_rps = min(self.max_rps, self.target_rps * 1.08)
+
+    def on_rate_limit(self, retry_after: float | None = None) -> None:
+        with self._lock:
+            self._success_streak = 0
+            self.target_rps = max(self.min_rps, self.target_rps * 0.5)
+            self.tokens = 0.0
+            delay = max(1.0, float(retry_after)) if retry_after else 1.5
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+
+    def on_headers(self, remaining: int | None, reset_ms: int | None, limit: int | None = None) -> None:
+        with self._lock:
+            if remaining is not None:
+                self.last_remaining = remaining
+            if limit is not None:
+                self.last_limit = limit
+            if remaining is not None and remaining <= 15:
+                if reset_ms is not None:
+                    delay = max(0.5, min(65.0, (reset_ms / 1000.0) - time.time()))
+                else:
+                    delay = 2.0
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+
+    @property
+    def current_rps(self) -> float:
+        with self._lock:
+            now = time.monotonic()
+            cutoff = now - 3.0
+            while self._req_timestamps and self._req_timestamps[0] < cutoff:
+                self._req_timestamps.popleft()
+            return len(self._req_timestamps) / 3.0
+
+
+class StalzoneApiClient:
+    """Thread-safe STALZONE API client with Keep-Alive connection pooling."""
+
+    def __init__(
+        self,
+        mode: str = "demo",
+        client_id: str = "",
+        client_secret: str = "",
+        bearer_token: str = "",
+        speed: str = "auto_max",
+    ) -> None:
+        self._auth_lock = threading.Lock()
+        self.mode = mode
+        self.client_id = client_id.strip()
+        self.client_secret = client_secret.strip()
+        self.manual_bearer = bearer_token.strip()
+        self._cached_token = ""
+        self._token_expires_at = 0.0
+
+        preset = SPEED_PRESETS.get(speed, SPEED_PRESETS["auto_max"])
+        self.limiter = AdaptiveRateLimiter(
+            initial_rps=preset["initial_rps"],
+            max_rps=preset["max_rps"],
+            burst=preset["burst"],
+        )
+
+        self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=80, pool_maxsize=80)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
+
+    @property
+    def base_url(self) -> str:
+        return DEMO_BASE_URL if self.mode == "demo" else PROD_BASE_URL
+
+    def configure(
+        self,
+        mode: str,
+        client_id: str = "",
+        client_secret: str = "",
+        bearer_token: str = "",
+        speed: str = "auto_max",
+    ) -> None:
+        with self._auth_lock:
+            changed = (
+                mode != self.mode
+                or client_id.strip() != self.client_id
+                or client_secret.strip() != self.client_secret
+                or bearer_token.strip() != self.manual_bearer
+            )
+            self.mode = mode
+            self.client_id = client_id.strip()
+            self.client_secret = client_secret.strip()
+            self.manual_bearer = bearer_token.strip()
+            if changed:
+                self._cached_token = ""
+                self._token_expires_at = 0.0
+
+        preset = SPEED_PRESETS.get(speed, SPEED_PRESETS["auto_max"])
+        self.limiter.set_limits(preset["initial_rps"], preset["max_rps"], preset["burst"])
+
+    def _get_token(self) -> str:
+        with self._auth_lock:
+            if self.mode == "demo":
+                return DEMO_APP_TOKEN
+            if self.manual_bearer:
+                return self.manual_bearer
+            now = time.time()
+            if self._cached_token and now < self._token_expires_at:
+                return self._cached_token
+            if not self.client_id or not self.client_secret:
+                raise ApiAuthError(
+                    "Не заданы Client ID / Client Secret (или Bearer Token) для Prod API."
+                )
+
+            resp = self.session.post(
+                OAUTH_TOKEN_URL,
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "scope": "",
+                },
+                timeout=12,
+            )
+            if resp.status_code in (400, 401, 403):
+                raise ApiAuthError(f"Ошибка авторизации OAuth ({resp.status_code}): {resp.text[:200]}")
+            resp.raise_for_status()
+            payload = resp.json()
+            token = payload.get("access_token", "")
+            if not token:
+                raise ApiAuthError("Сервер OAuth не вернул access_token.")
+            expires_in = int(payload.get("expires_in", 3600))
+            self._cached_token = token
+            self._token_expires_at = now + max(60, expires_in - 60)
+            return token
+
+    def _request_json(
+        self,
+        path: str,
+        params: dict | None = None,
+        stop_event: threading.Event | None = None,
+        timeout: int = 15,
+    ) -> dict:
+        for attempt in range(3):
+            if stop_event is not None and stop_event.is_set():
+                return {}
+            self.limiter.acquire(stop_event=stop_event)
+            if stop_event is not None and stop_event.is_set():
+                return {}
+
+            token = self._get_token()
+            url = f"{self.base_url}{path}"
+            resp = self.session.get(
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                params=params,
+                timeout=timeout,
+            )
+
+            rem_hdr = resp.headers.get("X-RateLimit-Remaining")
+            lim_hdr = resp.headers.get("X-RateLimit-Limit")
+            rst_hdr = resp.headers.get("X-RateLimit-Reset")
+            try:
+                rem_val = int(rem_hdr) if rem_hdr is not None else None
+            except ValueError:
+                rem_val = None
+            try:
+                lim_val = int(lim_hdr) if lim_hdr is not None else None
+            except ValueError:
+                lim_val = None
+            try:
+                rst_val = int(rst_hdr) if rst_hdr is not None else None
+            except ValueError:
+                rst_val = None
+            self.limiter.on_headers(rem_val, rst_val, lim_val)
+
+            if resp.status_code == 200:
+                self.limiter.on_success()
+                return resp.json()
+
+            if resp.status_code == 429:
+                ra = resp.headers.get("Retry-After")
+                try:
+                    ra_val = float(ra) if ra else None
+                except ValueError:
+                    ra_val = None
+                self.limiter.on_rate_limit(ra_val)
+                if attempt < 2:
+                    continue
+                raise ApiError("Превышен лимит запросов API (429 Too Many Requests).")
+
+            if resp.status_code in (401, 403):
+                with self._auth_lock:
+                    if self._cached_token == token:
+                        self._cached_token = ""
+                        self._token_expires_at = 0.0
+                    can_retry = attempt == 0 and self.mode == "prod" and not self.manual_bearer
+                if can_retry:
+                    continue
+                raise ApiAuthError(f"Ошибка доступа API ({resp.status_code}). Проверьте ключи.")
+
+            if resp.status_code == 404:
+                self.limiter.on_success()
+                return {}
+
+            if resp.status_code >= 500 and attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+
+            raise ApiError(f"HTTP {resp.status_code}: {resp.text[:180]}")
+
+        return {}
+
+    def get_lots(
+        self,
+        region: str,
+        item_id: str,
+        limit: int = 200,
+        offset: int = 0,
+        stop_event: threading.Event | None = None,
+    ) -> dict:
+        reg = region.strip().lower()
+        params = {"limit": limit, "sort": "buyout_price", "order": "asc", "additional": "true"}
+        if offset > 0:
+            params["offset"] = offset
+        return self._request_json(
+            f"/{reg}/auction/{item_id}/lots",
+            params=params,
+            stop_event=stop_event,
+        )
+
+    def get_history(
+        self,
+        region: str,
+        item_id: str,
+        limit: int = 200,
+        offset: int = 0,
+        stop_event: threading.Event | None = None,
+    ) -> dict:
+        reg = region.strip().lower()
+        params: dict = {"limit": limit, "additional": "true"}
+        if offset > 0:
+            params["offset"] = offset
+        timeout = 25 if offset >= 20000 else 15
+        return self._request_json(
+            f"/{reg}/auction/{item_id}/history",
+            params=params,
+            stop_event=stop_event,
+            timeout=timeout,
+        )
+
+    def test_connection(self, region: str = "ru") -> tuple[bool, str]:
+        try:
+            data = self.get_lots(region, "40vn", limit=2)
+            total = data.get("total", len(data.get("lots", [])))
+            mode_label = "Demo API" if self.mode == "demo" else "Prod API"
+            return True, f"{mode_label} ({region.upper()}): OK, тестовый запрос вернул {total} лотов."
+        except Exception as exc:
+            return False, str(exc)
