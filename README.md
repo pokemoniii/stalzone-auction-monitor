@@ -46,7 +46,7 @@ python test_builds.py
 
 Сборка автономного `.exe` через PyInstaller:
 ```bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed --icon "assets/app_icon.ico" --add-data "CHANGELOG.md;." --add-data "assets/app_icon.ico;assets" --add-data "assets/app_icon.png;assets" --add-data "assets/custom_icons;assets/custom_icons" --exclude-module tkinter --name STALZONE-Auction-Monitor main.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --icon "assets/app_icon.ico" --add-data "CHANGELOG.md;." --add-data "assets/app_icon.ico;assets" --add-data "assets/app_icon.png;assets" --add-data "assets/custom_icons;assets/custom_icons" --add-data "assets/loot_bundle;assets/loot_bundle" --exclude-module tkinter --name STALZONE-Auction-Monitor main.py
 ```
 
 ## Лицензия

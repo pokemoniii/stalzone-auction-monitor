@@ -20,7 +20,7 @@ from analyzer import (
     compute_sales_24h,
 )
 from api_client import StalzoneApiClient
-from loot_catalog import LootCatalog, LootItemInfo, VendorPriceCache
+from loot_catalog import LootCatalog, LootItemInfo, VendorPriceCache, get_buyout_table_price
 from ui_helpers import fmt_rub
 
 
@@ -464,7 +464,17 @@ def fetch_entries_prices(
         if wt is not None:
             e.weight_unit = wt
 
-        if e.is_auctionable and e.item_id in market_data:
+        user_override = vendor_cache.get_user_price(e.item_id)
+        buyout_p = get_buyout_table_price(e.item_id, e.qlt)
+        if user_override is None and buyout_p is not None and (e.vendor_unit is None or buyout_p > e.vendor_unit):
+            e.vendor_unit = buyout_p
+
+        if mode == "demo" and buyout_p is not None:
+            e.auction_gross_unit = None
+            e.auction_source = ""
+            e.sales_24h = 0
+            e.sales_72h = 0
+        elif e.is_auctionable and e.item_id in market_data:
             try:
                 hist, lots_list = market_data[e.item_id]
                 gross, src, s24, s72 = compute_auction_unit_price(

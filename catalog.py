@@ -472,7 +472,11 @@ class ItemCatalog:
                 if path.exists():
                     raw_entries = json.loads(path.read_text(encoding="utf-8"))
                 else:
-                    raise RuntimeError(f"Не удалось скачать каталог предметов: {last_err}")
+                    bundled = resolve_local_asset_path("assets/loot_bundle/listing_ru.json")
+                    if bundled is not None:
+                        raw_entries = json.loads(bundled.read_text(encoding="utf-8"))
+                    else:
+                        raise RuntimeError(f"Не удалось скачать каталог предметов: {last_err}")
 
         parsed = parse_listing_entries(raw_entries)
         existing_ids = {it.item_id for it in parsed}

@@ -1800,6 +1800,16 @@ class QtBuildCalculatorPage(QWidget):
         max_ext = slot.upgrade // 5
         if len(slot.extra_stats) > max_ext:
             slot.extra_stats = slot.extra_stats[:max_ext]
+        if slot.upgrade == 15:
+            art = self.catalog.get_artifact(slot.item_id)
+            if art is not None:
+                existing = {e.stat_key for e in slot.extra_stats if e.stat_key}
+                for opt in get_artifact_extra_stat_options(art, slot.percent, 15):
+                    if len(slot.extra_stats) >= 3:
+                        break
+                    if opt.stat_key not in existing:
+                        slot.extra_stats.append(ExtraStatBonus(stat_key=opt.stat_key, value=0.0))
+                        existing.add(opt.stat_key)
         self._prices_by_build.pop(self.current_build.id, None)
         self._save_builds()
         self._refresh_all()

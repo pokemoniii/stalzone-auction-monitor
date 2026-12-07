@@ -412,6 +412,13 @@ def test_qt_builds_page_smoke() -> None:
         page._refresh_artifact_editor()
         assert page._extra_add_cb.findData("health_bonus") == -1
 
+        # Verify +10 does NOT auto-fill extra stats, while +15 auto-fills all 3
+        page.current_build.slots[0].extra_stats = []
+        page._upg_spin.setValue(10)
+        assert len(page.current_build.slots[0].extra_stats) == 0
+        page._upg_spin.setValue(15)
+        assert len(page.current_build.slots[0].extra_stats) == 3
+
         page.shutdown()
         icon_loader.shutdown()
     print("[test_qt_builds_page_smoke] OK")

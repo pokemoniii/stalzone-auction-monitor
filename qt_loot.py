@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
 
 from analyzer import ALL_QUALITIES, QUALITY_NAMES, DiskCache
 from api_client import StalzoneApiClient
-from catalog import get_rarity_hex
+from catalog import get_rarity_hex, resolve_local_asset_path
 from ui_helpers import fmt_rub
 from icon_loader import ItemIconLoader, make_fallback_pixmap
 from loot_catalog import (
@@ -617,6 +617,7 @@ class QtLootCalculatorPage(QWidget):
         self._channel_filter: str = "all"
         self._downloading_icons = False
         self._core_icons_checked = False
+        self._bundled_icon_count: int | None = None
 
         self.icon_loader.icon_ready.connect(self._on_icon_ready)
 
@@ -828,12 +829,30 @@ class QtLootCalculatorPage(QWidget):
             return 0
         return sum(1 for _ in self.icons_dir.glob("*.png"))
 
+    def _get_bundled_icon_count(self) -> int:
+        if self._bundled_icon_count is None:
+            cnt = 0
+            bp = resolve_local_asset_path("assets/loot_bundle/loot_icon_index.npz")
+            if bp is not None and bp.is_file() and np is not None:
+                try:
+                    with open(bp, "rb") as f:
+                        with np.load(f, allow_pickle=False) as d:
+                            cnt = int(len(d["item_ids"])) if "item_ids" in d else 0
+                except Exception:
+                    cnt = 0
+            self._bundled_icon_count = cnt
+        return self._bundled_icon_count
+
+    def _indexed_icons_count(self) -> int:
+        idx_sz = self._icon_index.size if self._icon_index is not None else 0
+        return max(self._count_local_icons(), idx_sz, self._get_bundled_icon_count())
+
     def _update_icon_pack_button(self) -> None:
-        cnt = self._count_local_icons()
+        cnt = self._indexed_icons_count()
         if cnt < 400:
             self._icon_pack_btn.setText(f"📥 Скачать базу иконок ({cnt})")
         else:
-            self._icon_pack_btn.setText(f"✓ Иконки: {cnt}")
+            self._icon_pack_btn.setText(f"✓ База: {cnt}")
 
     def set_active(self, active: bool) -> None:
         if active:
@@ -967,33 +986,30 @@ class QtLootCalculatorPage(QWidget):
                 else:
                     if not HAS_CV2:
                         raise RuntimeError("Не установлены opencv-python / numpy для локального распознавания.")
-                    if not self._core_icons_checked:
-                        self._core_icons_checked = True
-                        if not self.loot_catalog.has_category("trash"):
-                            wiki_items = fetch_or_load_wiki_loot(self.icons_dir.parent / "stalzone_wiki_loot.json")
-                            if wiki_items:
-                                self.loot_catalog.merge_items(wiki_items)
-                                self.icon_loader.register_icon_paths(self.loot_catalog.icon_paths_map())
-                        have, total = self._core_icon_coverage()
-                        if total > 0 and have < int(total * 0.85):
-                            dl, tot = LootIconIndex.download_missing_icons(
-                                self.loot_catalog,
-                                self.icons_dir,
-                                categories=CORE_LOOT_CATEGORIES,
-                                progress_cb=lambda d, t, ok: self._signals.icons_progress.emit(d, t, ok),
-                                stop_event=self._stop_event,
-                            )
-                            if dl > 0 and not self._stop_event.is_set():
-                                rebuilt = LootIconIndex.build_or_load(
-                                    self.icons_dir,
-                                    self.index_path,
-                                    self.loot_catalog,
-                                    force_rebuild=True,
-                                )
-                                with self._index_lock:
-                                    self._icon_index = rebuilt
-                                self._signals.icons_done.emit(dl, tot)
+                    if not self.loot_catalog.has_category("trash"):
+                        wiki_items = fetch_or_load_wiki_loot(self.icons_dir.parent / "stalzone_wiki_loot.json")
+                        if wiki_items:
+                            self.loot_catalog.merge_items(wiki_items)
+                            self.icon_loader.register_icon_paths(self.loot_catalog.icon_paths_map())
                     idx = self._ensure_icon_index()
+                    if idx.size == 0 and not self._core_icons_checked:
+                        self._core_icons_checked = True
+                        dl, _tot = LootIconIndex.download_missing_icons(
+                            self.loot_catalog,
+                            self.icons_dir,
+                            categories=CORE_LOOT_CATEGORIES,
+                            progress_cb=lambda d, t, ok: self._signals.icons_progress.emit(d, t, ok),
+                            stop_event=self._stop_event,
+                        )
+                        if dl > 0 and not self._stop_event.is_set():
+                            idx = LootIconIndex.build_or_load(
+                                self.icons_dir,
+                                self.index_path,
+                                self.loot_catalog,
+                                force_rebuild=True,
+                            )
+                            with self._index_lock:
+                                self._icon_index = idx
                     bgr = _qimage_to_bgr(img_copy)
                     slots, meta = recognize_screenshot_local(
                         bgr,
@@ -1562,7 +1578,7 @@ class QtLootCalculatorPage(QWidget):
     def _open_settings(self) -> None:
         dlg = LootSettingsDialog(
             config=self.config,
-            icons_loaded_count=self._count_local_icons(),
+            icons_loaded_count=self._indexed_icons_count(),
             total_catalog_count=len(self.loot_catalog.items),
             on_download_icons=self._start_icon_download,
             on_rebuild_index=self._start_rebuild_index,

@@ -30,7 +30,7 @@ from loot_catalog import CORE_LOOT_CATEGORIES, DB_BASE_URLS, LootCatalog, LootIt
 
 
 _PATCH_SIZE = 48
-_INDEX_VERSION = 2
+_INDEX_VERSION = 3
 _SLOT_BG_BGR = (29, 27, 25)
 _STACKABLE_CATS = frozenset({"misc", "supply", "bullet", "grenade", "other", "trash", "barter"})
 _RARITY_NAME_TO_QLT = {
@@ -98,6 +98,18 @@ def _make_ui_mask(span: tuple[int, int] = (1, 1)) -> "np.ndarray":
     return m
 
 
+def _imread_unicode(path: Path, flags: int | None = None) -> "np.ndarray | None":
+    """Read an image from a path that may contain non-ASCII (e.g. Cyrillic) characters."""
+    try:
+        buf = np.fromfile(str(path), dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        fl = cv2.IMREAD_UNCHANGED if flags is None else flags
+        return cv2.imdecode(buf, fl)
+    except Exception:
+        return None
+
+
 def _compute_bgr_grad_vecs(img_48: "np.ndarray", mask_48: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
     m3 = np.repeat(mask_48[:, :, None], 3, axis=2)
     f = img_48.astype(np.float32)
@@ -120,6 +132,35 @@ def _compute_bgr_grad_vecs(img_48: "np.ndarray", mask_48: "np.ndarray") -> tuple
         gv /= ng
 
     return v.astype(np.float32), gv.astype(np.float32)
+
+
+def _build_vecs_from_raw(raw_comps: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
+    """Vectorized computation of (comp_vecs, grad_vecs) from (N, 48, 48, 3) uint8 patches."""
+    n = int(raw_comps.shape[0])
+    if n == 0:
+        return (
+            np.zeros((0, _PATCH_SIZE * _PATCH_SIZE * 3), dtype=np.float32),
+            np.zeros((0, _PATCH_SIZE * _PATCH_SIZE), dtype=np.float32),
+        )
+    ui_base = _make_ui_mask((1, 1))
+    m3 = np.repeat(ui_base[:, :, None], 3, axis=2)
+    f = raw_comps.astype(np.float32)
+    means = f[:, m3].mean(axis=1, keepdims=True)
+    comp = np.where(m3[None, ...], f - means[:, None, None, :], 0.0).reshape(n, -1)
+    norms = np.linalg.norm(comp, axis=1, keepdims=True)
+    comp /= np.maximum(norms, 1e-5)
+
+    grays = (0.114 * f[..., 0] + 0.587 * f[..., 1] + 0.299 * f[..., 2]).astype(np.float32)
+    grads = np.empty((n, _PATCH_SIZE * _PATCH_SIZE), dtype=np.float32)
+    for i in range(n):
+        gx = cv2.Sobel(grays[i], cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(grays[i], cv2.CV_32F, 0, 1, ksize=3)
+        gm = np.sqrt(gx * gx + gy * gy)
+        mg = float(gm[ui_base].mean())
+        gv = np.where(ui_base, gm - mg, 0.0).reshape(-1)
+        ng = float(np.linalg.norm(gv))
+        grads[i] = gv / ng if ng > 1e-5 else gv
+    return comp.astype(np.float32), grads.astype(np.float32)
 
 
 class LootIconIndex:
@@ -156,6 +197,68 @@ class LootIconIndex:
         )
 
     @classmethod
+    def _load_npz(
+        cls,
+        path: Path,
+        catalog: LootCatalog,
+        *,
+        expected_stems: list[str] | None = None,
+    ) -> "LootIconIndex | None":
+        try:
+            with open(path, "rb") as f:
+                with np.load(f, allow_pickle=False) as data:
+                    ver = int(data["version"][0]) if "version" in data else 1
+                    if ver not in (2, _INDEX_VERSION):
+                        return None
+                    cached_ids = [str(x) for x in data["item_ids"].tolist()]
+                    if not cached_ids:
+                        return None
+                    if expected_stems is not None:
+                        cached_source = (
+                            [str(x) for x in data["source_stems"].tolist()]
+                            if "source_stems" in data
+                            else cached_ids
+                        )
+                        if cached_source != expected_stems:
+                            return None
+                    raw_comps = np.array(data["raw_comps"], dtype=np.uint8)
+                    if "masks_packed" in data:
+                        packed = np.array(data["masks_packed"], dtype=np.uint8)
+                        total_bits = len(cached_ids) * _PATCH_SIZE * _PATCH_SIZE
+                        masks = np.unpackbits(packed)[:total_bits].reshape(
+                            (len(cached_ids), _PATCH_SIZE, _PATCH_SIZE)
+                        )
+                    else:
+                        masks = np.array(data["masks"], dtype=np.uint8)
+                    if "comp_vecs" in data and "grad_vecs" in data:
+                        comp_vecs = np.array(data["comp_vecs"], dtype=np.float32)
+                        grad_vecs = np.array(data["grad_vecs"], dtype=np.float32)
+                    else:
+                        comp_vecs, grad_vecs = _build_vecs_from_raw(raw_comps)
+        except Exception:
+            return None
+
+        if catalog.by_id:
+            keep = [i for i, iid in enumerate(cached_ids) if iid in catalog.by_id]
+            if not keep:
+                return None
+            if len(keep) < len(cached_ids):
+                keep_arr = np.array(keep, dtype=np.intp)
+                cached_ids = [cached_ids[i] for i in keep]
+                comp_vecs = comp_vecs[keep_arr]
+                grad_vecs = grad_vecs[keep_arr]
+                raw_comps = raw_comps[keep_arr]
+                masks = masks[keep_arr]
+
+        return cls(
+            item_ids=cached_ids,
+            comp_vecs=comp_vecs,
+            grad_vecs=grad_vecs,
+            raw_comps=raw_comps,
+            masks=masks,
+        )
+
+    @classmethod
     def build_or_load(
         cls,
         icons_dir: str | Path,
@@ -163,49 +266,55 @@ class LootIconIndex:
         catalog: LootCatalog,
         *,
         force_rebuild: bool = False,
+        bundled_index_path: str | Path | None = None,
     ) -> "LootIconIndex":
         _require_cv2()
         i_dir = Path(icons_dir)
         idx_path = Path(index_path)
+        bundled_p = (
+            Path(bundled_index_path)
+            if bundled_index_path is not None
+            else resolve_local_asset_path("assets/loot_bundle/loot_icon_index.npz")
+        )
 
         png_files = sorted(i_dir.glob("*.png")) if i_dir.is_dir() else []
-        valid_files = [p for p in png_files if p.stem in catalog.by_id]
+        valid_files = [p for p in png_files if (not catalog.by_id or p.stem in catalog.by_id)]
         valid_stems = [p.stem for p in valid_files]
 
-        if not force_rebuild and idx_path.is_file():
-            try:
-                with np.load(str(idx_path), allow_pickle=False) as data:
-                    ver = int(data["version"][0]) if "version" in data else 1
-                    cached_ids = [str(x) for x in data["item_ids"].tolist()]
-                    cached_source = (
-                        [str(x) for x in data["source_stems"].tolist()]
-                        if "source_stems" in data
-                        else cached_ids
-                    )
-                    if ver == _INDEX_VERSION and cached_source == valid_stems and len(cached_ids) > 0:
-                        return cls(
-                            item_ids=cached_ids,
-                            comp_vecs=np.array(data["comp_vecs"]),
-                            grad_vecs=np.array(data["grad_vecs"]),
-                            raw_comps=np.array(data["raw_comps"]),
-                            masks=np.array(data["masks"]),
-                        )
-            except Exception:
-                pass
+        if not force_rebuild:
+            if valid_stems:
+                disk_idx = (
+                    cls._load_npz(idx_path, catalog, expected_stems=valid_stems)
+                    if idx_path.is_file()
+                    else None
+                )
+                if bundled_p is not None and bundled_p.is_file():
+                    bundled_idx = cls._load_npz(bundled_p, catalog, expected_stems=None)
+                    if bundled_idx is not None and bundled_idx.size > len(valid_stems):
+                        return bundled_idx
+                if disk_idx is not None:
+                    return disk_idx
+            else:
+                if idx_path.is_file():
+                    disk_idx = cls._load_npz(idx_path, catalog, expected_stems=None)
+                    if disk_idx is not None:
+                        return disk_idx
+                if bundled_p is not None and bundled_p.is_file():
+                    bundled_idx = cls._load_npz(bundled_p, catalog, expected_stems=None)
+                    if bundled_idx is not None:
+                        return bundled_idx
+                return cls.empty()
 
         bg = np.array(_SLOT_BG_BGR, dtype=np.float32)
-        ui_base = _make_ui_mask((1, 1))
         sz = _PATCH_SIZE
         pad = 2
 
         item_ids: list[str] = []
-        comp_list: list[np.ndarray] = []
-        grad_list: list[np.ndarray] = []
         raw_list: list[np.ndarray] = []
         mask_list: list[np.ndarray] = []
 
         for p in valid_files:
-            raw = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+            raw = _imread_unicode(p, cv2.IMREAD_UNCHANGED)
             if raw is None or raw.ndim < 3:
                 continue
             ih, iw = raw.shape[:2]
@@ -226,36 +335,40 @@ class LootIconIndex:
             canv_a[oy : oy + nh, ox : ox + nw] = cv2.resize(alpha_u8, (nw, nh), interpolation=cv2.INTER_AREA)
 
             canv_u8 = np.clip(canv_c, 0, 255).astype(np.uint8)
-            cv_vec, gv_vec = _compute_bgr_grad_vecs(canv_u8, ui_base)
             item_ids.append(p.stem)
-            comp_list.append(cv_vec)
-            grad_list.append(gv_vec)
             raw_list.append(canv_u8)
             mask_list.append((canv_a > 90).astype(np.uint8))
 
         if not item_ids:
+            if bundled_p is not None and bundled_p.is_file():
+                bundled_idx = cls._load_npz(bundled_p, catalog, expected_stems=None)
+                if bundled_idx is not None:
+                    return bundled_idx
             return cls.empty()
+
+        raw_comps = np.stack(raw_list).astype(np.uint8)
+        masks = np.stack(mask_list).astype(np.uint8)
+        comp_vecs, grad_vecs = _build_vecs_from_raw(raw_comps)
 
         idx = cls(
             item_ids=item_ids,
-            comp_vecs=np.vstack(comp_list).astype(np.float32),
-            grad_vecs=np.vstack(grad_list).astype(np.float32),
-            raw_comps=np.stack(raw_list).astype(np.uint8),
-            masks=np.stack(mask_list).astype(np.uint8),
+            comp_vecs=comp_vecs,
+            grad_vecs=grad_vecs,
+            raw_comps=raw_comps,
+            masks=masks,
         )
         try:
             idx_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = idx_path.with_name(f"{idx_path.name}.tmp.npz")
-            np.savez_compressed(
-                str(tmp),
-                version=np.array([_INDEX_VERSION], dtype=np.int32),
-                item_ids=np.array(idx.item_ids),
-                source_stems=np.array(valid_stems),
-                comp_vecs=idx.comp_vecs,
-                grad_vecs=idx.grad_vecs,
-                raw_comps=idx.raw_comps,
-                masks=idx.masks,
-            )
+            with open(tmp, "wb") as f:
+                np.savez_compressed(
+                    f,
+                    version=np.array([_INDEX_VERSION], dtype=np.int32),
+                    item_ids=np.array(idx.item_ids),
+                    source_stems=np.array(valid_stems),
+                    raw_comps=idx.raw_comps,
+                    masks_packed=np.packbits(idx.masks.reshape(-1)),
+                )
             os.replace(tmp, idx_path)
         except Exception:
             pass
@@ -375,17 +488,32 @@ class LootIconIndex:
         ph, pw = patch_bgr.shape[:2]
         q_ui = _make_ui_mask(span)
 
-        if span in ((1, 2), (2, 1)):
+        if span[0] != span[1]:
             canv = np.full((sz, sz, 3), _SLOT_BG_BGR, dtype=np.float32)
             sc = min((sz - 2) / max(1, pw), (sz - 2) / max(1, ph))
             nw, nh = max(1, int(round(pw * sc))), max(1, int(round(ph * sc)))
             ox, oy = (sz - nw) // 2, (sz - nh) // 2
             canv[oy : oy + nh, ox : ox + nw] = cv2.resize(patch_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
             q_res = canv.astype(np.uint8)
+            q_crop = q_res
         else:
             q_res = cv2.resize(patch_bgr, (sz, sz), interpolation=cv2.INTER_AREA)
+            if pw >= 16 and ph >= 16:
+                cx0, cy0 = max(1, pw // 16), max(1, ph // 16)
+                inner_patch = patch_bgr[cy0 : ph - cy0, cx0 : pw - cx0]
+                q_crop = (
+                    cv2.resize(inner_patch, (sz, sz), interpolation=cv2.INTER_AREA)
+                    if inner_patch.size > 0
+                    else q_res
+                )
+            else:
+                q_crop = q_res
 
-        # Suppress bright white UI text in top/bottom text zones
+        # Suppress outer cell border, bottom rarity bar, and bright white UI text
+        q_ui[:3, :] = False
+        q_ui[-5:, :] = False
+        q_ui[:, :3] = False
+        q_ui[:, -3:] = False
         qhsv = cv2.cvtColor(q_res, cv2.COLOR_BGR2HSV)
         white_txt = (qhsv[:, :, 2] > 165) & (qhsv[:, :, 1] < 45)
         white_zone = np.zeros((sz, sz), dtype=bool)
@@ -396,11 +524,60 @@ class LootIconIndex:
             eff_m = q_ui
 
         qv, qgm = _compute_bgr_grad_vecs(q_res, eff_m)
-        coarse = 0.62 * (self.comp_vecs @ qv) + 0.38 * (self.grad_vecs @ qgm)
-        top_n = min(25, self.size)
+        coarse = 0.25 * (self.comp_vecs @ qv) + 0.75 * (self.grad_vecs @ qgm)
+        top_n = min(40, self.size)
         top_indices = np.argpartition(coarse, -top_n)[-top_n:]
 
         q_lab = cv2.cvtColor(q_res, cv2.COLOR_BGR2LAB).astype(np.float32)
+        q_crop_lab = cv2.cvtColor(q_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+        dil_kernel = np.ones((3, 3), dtype=np.uint8)
+
+        def _score_pair(
+            q_img: "np.ndarray",
+            ql_img: "np.ndarray",
+            tb_img: "np.ndarray",
+            tl_img: "np.ndarray",
+            shifted_m: "np.ndarray",
+        ) -> float:
+            fg_m = eff_m & (shifted_m > 0)
+            if int(fg_m.sum()) >= 48:
+                q_fg, qg_fg = _compute_bgr_grad_vecs(q_img, fg_m)
+                t_fg, tg_fg = _compute_bgr_grad_vecs(tb_img, fg_m)
+                zncc_fg = float(np.dot(t_fg, q_fg))
+                g_zncc_fg = float(np.dot(tg_fg, qg_fg))
+
+                ql_pts = ql_img[fg_m]
+                tl_pts = tl_img[fg_m]
+                dl_c = np.abs((ql_pts[:, 0] - ql_pts[:, 0].mean()) - (tl_pts[:, 0] - tl_pts[:, 0].mean()))
+                da = np.abs(ql_pts[:, 1] - tl_pts[:, 1])
+                db = np.abs(ql_pts[:, 2] - tl_pts[:, 2])
+                w_diff = float((0.35 * dl_c + 1.45 * da + 1.45 * db).mean())
+                lab_sim = max(0.0, 1.0 - w_diff / 45.0)
+
+                dil_m = (cv2.dilate(shifted_m, dil_kernel, iterations=1) > 0) & eff_m
+                if int(dil_m.sum()) >= 48:
+                    _, qg_dil = _compute_bgr_grad_vecs(q_img, dil_m)
+                    _, tg_dil = _compute_bgr_grad_vecs(tb_img, dil_m)
+                    dil_g_zncc = float(np.dot(tg_dil, qg_dil))
+                else:
+                    dil_g_zncc = g_zncc_fg
+
+                return (
+                    0.36 * max(0.0, zncc_fg)
+                    + 0.30 * max(0.0, g_zncc_fg)
+                    + 0.12 * max(0.0, dil_g_zncc)
+                    + 0.22 * lab_sim
+                )
+
+            diff_l = np.abs(ql_img[eff_m] - tl_img[eff_m])
+            w_diff = float((0.5 * diff_l[:, 0] + 1.4 * diff_l[:, 1] + 1.4 * diff_l[:, 2]).mean())
+            lab_sim = max(0.0, 1.0 - w_diff / 45.0)
+            tv, tgm = _compute_bgr_grad_vecs(tb_img, eff_m)
+            qv_loc, qgm_loc = _compute_bgr_grad_vecs(q_img, eff_m)
+            zncc = float(np.dot(tv, qv_loc))
+            g_zncc = float(np.dot(tgm, qgm_loc))
+            return 0.42 * max(0.0, zncc) + 0.28 * max(0.0, g_zncc) + 0.30 * lab_sim
+
         scored: list[tuple[str, float, np.ndarray]] = []
         for idx in top_indices:
             t_bgr = self.raw_comps[idx]
@@ -410,43 +587,88 @@ class LootIconIndex:
                 for dy in (-2, 0, 2):
                     if dx == 0 and dy == 0:
                         tb = t_bgr
+                        sm = full_m
                     else:
                         mat = np.float32([[1, 0, dx], [0, 1, dy]])
                         tb = cv2.warpAffine(t_bgr, mat, (sz, sz), borderValue=_SLOT_BG_BGR)
+                        sm = cv2.warpAffine(full_m, mat, (sz, sz), borderValue=0)
                     tl = cv2.cvtColor(tb, cv2.COLOR_BGR2LAB).astype(np.float32)
-                    diff_l = np.abs(q_lab[eff_m] - tl[eff_m])
-                    w_diff = float((0.5 * diff_l[:, 0] + 1.4 * diff_l[:, 1] + 1.4 * diff_l[:, 2]).mean())
-                    lab_sim = max(0.0, 1.0 - w_diff / 45.0)
-                    tv, tgm = _compute_bgr_grad_vecs(tb, eff_m)
-                    zncc = float(np.dot(tv, qv))
-                    g_zncc = float(np.dot(tgm, qgm))
-                    s = 0.42 * max(0.0, zncc) + 0.28 * max(0.0, g_zncc) + 0.30 * lab_sim
+                    s = _score_pair(q_res, q_lab, tb, tl, sm)
                     if s > best_s:
                         best_s = s
+                    if dx == 0 and dy == 0 and q_crop is not q_res:
+                        s_crop = _score_pair(q_crop, q_crop_lab, tb, tl, sm)
+                        if s_crop > best_s:
+                            best_s = s_crop
             scored.append((self.item_ids[idx], float(min(1.0, best_s)), full_m))
 
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[:top_k]
 
 
-def _find_axis_grid(sig: "np.ndarray", length: int, p_min: int, p_max: int) -> tuple[float, float, float]:
-    best = (-1.0, float(min(64, max(p_min, length // 2))), 0.0)
-    ac: list[tuple[float, int]] = []
-    upper = min(p_max, length // 2 + 1)
-    for p in range(p_min, max(p_min + 1, upper)):
-        ac.append((float(np.mean(sig[:-p] * sig[p:])), p))
-    ac.sort(reverse=True)
-    for _, p0 in ac[:8]:
-        for dp in np.linspace(-1.5, 1.5, 13):
+def _find_axis_grid(
+    sig: "np.ndarray",
+    length: int,
+    p_min: int,
+    p_max: int,
+    candidate_pitches: list[int] | None = None,
+) -> tuple[float, float, float]:
+    best = (-1e9, float(min(64, max(p_min, length // 2))), 0.0)
+    if candidate_pitches is not None:
+        top_p = [p for p in candidate_pitches if p_min <= p < length]
+    else:
+        ac: list[tuple[float, int]] = []
+        upper = min(p_max, length // 2 + 1)
+        for p in range(p_min, max(p_min + 1, upper)):
+            ac.append((float(np.mean(sig[:-p] * sig[p:])), p))
+        ac.sort(reverse=True)
+        top_p = [p0 for _, p0 in ac[:10]]
+
+    # Always test subharmonics (p0/2, p0/3) so fundamental period beats 2x/3x harmonics
+    expanded: list[int] = []
+    seen_p: set[int] = set()
+    for p0 in top_p:
+        for div in (1, 2, 3):
+            q = int(round(p0 / div))
+            if p_min <= q < length and q not in seen_p:
+                seen_p.add(q)
+                expanded.append(q)
+
+    for p0 in expanded:
+        for dp in np.linspace(-2.0, 2.0, 17):
             pf = float(p0 + dp)
-            if pf < p_min or int(length / pf) < 1:
+            if pf < p_min or int(length / pf) < 2:
                 continue
             for ox in range(0, int(np.ceil(pf))):
-                xs = np.round(ox + np.arange(0, int((length - ox) / pf) + 1) * pf).astype(int)
+                ks = np.arange(0, int((length - ox) / pf) + 1)
+                xs = np.round(ox + ks * pf).astype(int)
                 xs = xs[(xs >= 0) & (xs < length)]
                 if len(xs) < 2:
                     continue
-                sc = float(np.mean([sig[max(0, int(x) - 1) : min(length, int(x) + 2)].max() for x in xs]))
+                on_sc = float(np.mean([sig[max(0, int(x) - 1) : min(length, int(x) + 2)].max() for x in xs]))
+
+                mids2 = np.round(ox + (ks[:-1] + 0.5) * pf).astype(int)
+                mids2 = mids2[(mids2 >= 0) & (mids2 < length)]
+                mid2_sc = (
+                    float(np.mean([sig[max(0, int(x) - 1) : min(length, int(x) + 2)].max() for x in mids2]))
+                    if len(mids2)
+                    else 0.0
+                )
+
+                mids3 = np.concatenate(
+                    [
+                        np.round(ox + (ks[:-1] + (1.0 / 3.0)) * pf).astype(int),
+                        np.round(ox + (ks[:-1] + (2.0 / 3.0)) * pf).astype(int),
+                    ]
+                )
+                mids3 = mids3[(mids3 >= 0) & (mids3 < length)]
+                mid3_sc = (
+                    float(np.mean([sig[max(0, int(x) - 1) : min(length, int(x) + 2)].max() for x in mids3]))
+                    if len(mids3)
+                    else 0.0
+                )
+
+                sc = on_sc - 0.85 * max(mid2_sc, mid3_sc)
                 if sc > best[0]:
                     best = (sc, pf, float(ox))
     return best
@@ -504,8 +726,9 @@ def detect_inventory_grid(
     vx = gx.mean(axis=0)
     hy = gy.mean(axis=1)
 
-    dark_x = (gray < 22).mean(axis=0)
-    dark_y = (gray < 22).mean(axis=1)
+    dark_thr = float(np.clip(np.percentile(gray, 12) + 6.0, 20.0, 42.0))
+    dark_x = (gray < dark_thr).mean(axis=0)
+    dark_y = (gray < dark_thr).mean(axis=1)
     use_dark_gap = float(dark_x.max()) >= 0.25 and float(dark_y.max()) >= 0.25
 
     if manual_cell_size is not None and 24 <= manual_cell_size <= 160:
@@ -516,9 +739,25 @@ def detect_inventory_grid(
     elif use_dark_gap:
         sig_x = dark_x / max(1e-6, float(dark_x.max())) + 0.35 * (vx / max(1e-6, float(vx.max())))
         sig_y = dark_y / max(1e-6, float(dark_y.max())) + 0.35 * (hy / max(1e-6, float(hy.max())))
-        p_min = 36 if min(cw, ch) >= 120 else 24
-        _, px, ox = _find_axis_grid(sig_x, cw, p_min, 160)
-        _, py, oy = _find_axis_grid(sig_y, ch, p_min, 160)
+        p_min = 28 if min(cw, ch) >= 160 else 20
+        upper_j = min(160, min(cw, ch) // 2 + 1)
+        ac_joint: list[tuple[float, int]] = []
+        for p in range(p_min, max(p_min + 1, upper_j)):
+            sx_ac = float(np.mean(sig_x[:-p] * sig_x[p:])) if p < cw else 0.0
+            sy_ac = float(np.mean(sig_y[:-p] * sig_y[p:])) if p < ch else 0.0
+            ac_joint.append((sx_ac + sy_ac, p))
+        ac_joint.sort(reverse=True)
+        joint_pitches = [p for _, p in ac_joint[:8]]
+        _, px, ox = _find_axis_grid(sig_x, cw, p_min, 160, candidate_pitches=joint_pitches)
+        _, py, oy = _find_axis_grid(sig_y, ch, p_min, 160, candidate_pitches=joint_pitches)
+        if abs(px - py) > max(4.0, 0.08 * min(px, py)):
+            # Re-lock both axes around the single best joint pitch to prevent harmonic mismatch
+            best_jp = [joint_pitches[0]] if joint_pitches else None
+            sx_sc, px_j, ox_j = _find_axis_grid(sig_x, cw, p_min, 160, candidate_pitches=best_jp)
+            sy_sc, py_j, oy_j = _find_axis_grid(sig_y, ch, p_min, 160, candidate_pitches=best_jp)
+            if sx_sc + sy_sc > 0:
+                px, ox = px_j, ox_j
+                py, oy = py_j, oy_j
     else:
         p_min = 30 if min(cw, ch) >= 90 else 20
         p_max = min(140, min(cw, ch) // 2)
@@ -556,6 +795,7 @@ def detect_inventory_grid(
             parent[rb] = ra
 
     if use_dark_gap:
+        gap_thr = dark_thr + 2.0
         for r in range(rows):
             y1, y2 = ys[r] + 8, ys[r + 1] - 8
             if y2 <= y1:
@@ -563,7 +803,7 @@ def detect_inventory_grid(
             for c in range(cols - 1):
                 xb = xs[c + 1]
                 strip = gray[y1:y2, max(0, xb - 2) : min(cw, xb + 3)]
-                if strip.size and float((strip.min(axis=1) < 24).mean()) < 0.50:
+                if strip.size and float((strip.min(axis=1) < gap_thr).mean()) < 0.28:
                     _union((c, r), (c + 1, r))
         for r in range(rows - 1):
             yb = ys[r + 1]
@@ -572,7 +812,7 @@ def detect_inventory_grid(
                 if x2 <= x1:
                     continue
                 strip = gray[max(0, yb - 2) : min(ch, yb + 3), x1:x2]
-                if strip.size and float((strip.min(axis=0) < 24).mean()) < 0.50:
+                if strip.size and float((strip.min(axis=0) < gap_thr).mean()) < 0.28:
                     _union((c, r), (c, r + 1))
 
     groups: dict[tuple[int, int], list[tuple[int, int]]] = {}
@@ -615,15 +855,21 @@ def detect_inventory_grid(
             if float(inner.std()) < 11.0 and float(inner_g.mean()) < 6.5:
                 continue
             if full_screen_mode:
-                rim = np.concatenate(
-                    [
-                        cell[:2, :, :].reshape(-1, 3),
-                        cell[-2:, :, :].reshape(-1, 3),
-                        cell[:, :2, :].reshape(-1, 3),
-                        cell[:, -2:, :].reshape(-1, 3),
-                    ]
+                rim_strips = (
+                    gray[cy0 : cy0 + 2, cx0:cx1],
+                    gray[max(cy0, cy1 - 2) : cy1, cx0:cx1],
+                    gray[cy0:cy1, cx0 : cx0 + 2],
+                    gray[cy0:cy1, max(cx0, cx1 - 2) : cx1],
                 )
-                if float(rim.mean()) > 115.0:
+                rim_mean = float(np.mean([float(s.mean()) for s in rim_strips if s.size > 0]))
+                if rim_mean > 115.0:
+                    continue
+                dark_edges = sum(
+                    1
+                    for s in rim_strips
+                    if s.size > 0 and float((s < (dark_thr + 18.0)).mean()) >= 0.45
+                )
+                if dark_edges < 2:
                     continue
             occupied_rects.append((x0 + cx0, y0 + cy0, cell_w, cell_h))
             occupied_spans.append((w_span, h_span))
@@ -657,7 +903,7 @@ def detect_cell_rarity(cell_bgr: "np.ndarray", alpha_mask_48: "np.ndarray | None
     _require_cv2()
     ch, cw = cell_bgr.shape[:2]
     if ch >= 12 and cw >= 12:
-        bar = cell_bgr[max(0, ch - 5) : ch - 1, 4 : max(5, cw - 4)]
+        bar = cell_bgr[max(0, ch - 7) : ch - 1, 4 : max(5, cw - 4)]
         if bar.size > 0:
             bar_hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV).reshape(-1, 3)
             colored_bar = bar_hsv[(bar_hsv[:, 1] >= 65) & (bar_hsv[:, 2] >= 60)]
@@ -822,21 +1068,26 @@ def _read_digits_in_roi(roi_bgr: "np.ndarray", *, expect_trailing_x: bool) -> tu
         g = mask[by : by + bh, bx : bx + bw]
         gn = _fit_glyph(g)
         if expect_trailing_x and idx_b == len(aligned) - 1 and len(aligned) >= 2:
-            pool = "x"
-        elif expect_trailing_x and idx_b < len(aligned) - 1:
-            pool = "0123456789"
-        else:
-            pool = "0123456789"
+            best_x_s = max((float(np.sum(gn * t)) for t in templates["x"]), default=-1.0)
+            best_d_s = max(
+                (float(np.sum(gn * t)) for d in "0123456789" for t in templates[d]),
+                default=-1.0,
+            )
+            if best_x_s < 0.45 or best_d_s > best_x_s + 0.08:
+                return 1, False, False
+            chars.append("x")
+            continue
 
         best_c, best_s = "0", -1.0
-        for ch in pool:
+        for ch in "0123456789":
             for t in templates[ch]:
                 s = float(np.sum(gn * t))
                 if s > best_s:
                     best_s, best_c = s, ch
+        if best_s < 0.38:
+            return 1, False, False
         chars.append(best_c)
-        if best_c != "x":
-            min_score = min(min_score, best_s)
+        min_score = min(min_score, best_s)
 
     raw = "".join(chars)
     dig = raw[:-1] if raw.endswith("x") else raw
@@ -900,7 +1151,20 @@ def recognize_screenshot_local(
         best_id, best_score, best_mask = matches[0]
         cands = [(iid, sc) for iid, sc, _ in matches]
 
-        if best_score < min_confidence:
+        best_item = catalog.by_id.get(best_id)
+        best_name = best_item.name_ru if best_item is not None else best_id
+        second_score = 0.0
+        for cid, csc in cands[1:]:
+            cit = catalog.by_id.get(cid)
+            cname = cit.name_ru if cit is not None else cid
+            if cname != best_name:
+                second_score = csc
+                break
+
+        accepted = best_score >= min_confidence or (
+            best_score >= max(0.48, min_confidence - 0.08) and (best_score - second_score) >= 0.08
+        )
+        if not accepted:
             amount, amt_uncertain = detect_cell_quantity(patch)
             slots.append(
                 DetectedLootSlot(

@@ -654,6 +654,286 @@ def test_audit_regressions_loot_and_vision() -> None:
     print("[audit regressions loot & vision] OK")
 
 
+def test_unicode_bundle_and_recognition_robustness() -> None:
+    import shutil
+
+    base_dir = Path(__file__).resolve().parent
+    icons_dir = base_dir / "data" / "icons"
+    listing_path = base_dir / "data" / "listing_ru.json"
+    wiki_path = base_dir / "data" / "stalzone_wiki_loot.json"
+    bundled_npz = base_dir / "assets" / "loot_bundle" / "loot_icon_index.npz"
+    if not icons_dir.is_dir() or not listing_path.is_file() or not bundled_npz.is_file():
+        print("[unicode bundle & robustness] SKIPPED")
+        return
+
+    loot_cat = LootCatalog.load(listing_path, wiki_cache_path=wiki_path)
+    sample_pngs = [p for p in sorted(icons_dir.glob("*.png")) if p.stem in loot_cat.by_id][:4]
+    assert len(sample_pngs) >= 2
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Cyrillic/Unicode path for build_or_load (PNGs + .npz)
+        cyr_dir = Path(tmp) / "тест_кириллица" / "иконки"
+        cyr_dir.mkdir(parents=True, exist_ok=True)
+        for sp in sample_pngs:
+            shutil.copyfile(sp, cyr_dir / sp.name)
+        cyr_idx_path = Path(tmp) / "тест_кириллица" / "индекс_v3.npz"
+        idx_cyr = LootIconIndex.build_or_load(cyr_dir, cyr_idx_path, loot_cat, force_rebuild=True)
+        assert idx_cyr.size == len(sample_pngs)
+        assert cyr_idx_path.is_file()
+        idx_cyr_reload = LootIconIndex.build_or_load(
+            cyr_dir,
+            cyr_idx_path,
+            loot_cat,
+            bundled_index_path=Path(tmp) / "no_bundle.npz",
+        )
+        assert idx_cyr_reload.size == len(sample_pngs)
+
+        # 2. Fresh empty icons_dir loads bundled v3 .npz index with 0 PNGs on disk
+        empty_icons = Path(tmp) / "fresh_empty_icons"
+        empty_icons.mkdir(parents=True, exist_ok=True)
+        fresh_idx = LootIconIndex.build_or_load(
+            empty_icons,
+            Path(tmp) / "fresh_cache.npz",
+            loot_cat,
+            bundled_index_path=bundled_npz,
+        )
+        assert fresh_idx.size >= 1500
+
+    # 3. Artefact matching over bright colored rarity glow backgrounds + shifted gamma
+    art_items = [
+        it for it in loot_cat.items
+        if it.category == "artefact" and (icons_dir / f"{it.item_id}.png").is_file()
+    ][:5]
+    if art_items:
+        idx_full = LootIconIndex.build_or_load(icons_dir, bundled_npz, loot_cat)
+        glow_colors = [
+            (40, 190, 40),   # green
+            (200, 120, 30),  # blue
+            (180, 50, 170),  # purple
+            (45, 45, 210),   # red
+            (35, 185, 220),  # gold
+        ]
+        for it, glow_bgr in zip(art_items, glow_colors):
+            cell = np.zeros((72, 72, 3), dtype=np.uint8)
+            patch = _paste_icon(cell, icons_dir / f"{it.item_id}.png", bg_bgr=glow_bgr, rarity_bar_bgr=glow_bgr)
+            # Also shift brightness (+18) to simulate Reshade/gamma differences
+            patch_gamma = np.clip(patch.astype(np.int16) + 18, 0, 255).astype(np.uint8)
+            matches = idx_full.match_patch(patch_gamma, top_k=5)
+            assert matches and matches[0][0] == it.item_id, f"Expected {it.item_id}, got {matches[:3]}"
+
+    # 4. Adaptive dark-gap grid detection with elevated gamma (border gray ~32)
+    cell_sz = 64
+    cols, rows = 3, 2
+    grid_img = np.full((rows * cell_sz, cols * cell_sz, 3), (42, 44, 48), dtype=np.uint8)
+    for r in range(rows):
+        for c in range(cols):
+            cv2.rectangle(
+                grid_img,
+                (c * cell_sz, r * cell_sz),
+                ((c + 1) * cell_sz - 1, (r + 1) * cell_sz - 1),
+                (32, 32, 32),
+                2,
+            )
+    grid_img[0:cell_sz, 0:cell_sz] = _paste_icon(
+        np.zeros((cell_sz, cell_sz, 3), dtype=np.uint8), sample_pngs[0], bg_bgr=(44, 44, 46)
+    )
+    grid_img[cell_sz : 2 * cell_sz, 2 * cell_sz : 3 * cell_sz] = _paste_icon(
+        np.zeros((cell_sz, cell_sz, 3), dtype=np.uint8), sample_pngs[1], bg_bgr=(44, 44, 46)
+    )
+    rects, meta = detect_inventory_grid(grid_img)
+    assert abs(meta["pitch"] - cell_sz) <= 3, meta
+    assert len(rects) == 2, f"Expected 2 occupied cells, got {len(rects)}"
+
+    # 5. Quantity OCR does not hallucinate counts on bright top-right icon pixels without 'x'
+    fake_cell = np.full((80, 80, 3), (29, 27, 25), dtype=np.uint8)
+    cv2.rectangle(fake_cell, (54, 6), (62, 22), (245, 245, 245), -1)
+    cv2.rectangle(fake_cell, (66, 6), (74, 22), (245, 245, 245), -1)
+    q_fake, _ = detect_cell_quantity(fake_cell)
+    assert q_fake == 1, f"Expected 1 (no false count), got {q_fake}"
+
+    print("[unicode bundle & robustness] OK")
+
+
+def test_buyout_table_prices() -> None:
+    from loot_catalog import (
+        BUYOUT_TABLE_PRICES,
+        BUYOUT_TABLE_QLT_PRICES,
+        get_buyout_table_price,
+    )
+
+    assert len(BUYOUT_TABLE_PRICES) == 81
+    assert "dm6l2" in BUYOUT_TABLE_QLT_PRICES
+    assert [get_buyout_table_price("dm6l2", q) for q in range(1, 6)] == [
+        1100.0,
+        2000.0,
+        5000.0,
+        10000.0,
+        20000.0,
+    ]
+    assert get_buyout_table_price("40vn") == 10000.0
+    assert get_buyout_table_price("rjvwy") == 700000.0
+    assert get_buyout_table_price("gnpr5") == 140000.0
+    assert get_buyout_table_price("z3ozm") == 3990.0
+    assert get_buyout_table_price("17k6") == 5000.0
+
+    now_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    cat = LootCatalog(
+        parse_full_listing_entries(
+            [
+                {
+                    "data": "/items/misc/40vn.json",
+                    "icon": "/icons/misc/40vn.png",
+                    "name": {"lines": {"ru": "Аммиак", "en": "Ammonia"}},
+                    "color": "DEFAULT",
+                    "status": {"state": "NONE"},
+                },
+                {
+                    "data": "/items/artefact/other/dm6l2.json",
+                    "icon": "/icons/artefact/other/dm6l2.png",
+                    "name": {"lines": {"ru": "Протоартефакт", "en": "Protoartifact"}},
+                    "color": "DEFAULT",
+                    "status": {"state": "NONE"},
+                },
+            ]
+        )
+    )
+
+    class _StubApi:
+        def get_history(self, region: str, item_id: str, limit: int = 200, stop_event=None) -> dict:
+            if item_id == "40vn":
+                return {
+                    "prices": [
+                        {"amount": 1, "price": 15000, "time": now_iso},
+                        {"amount": 1, "price": 15000, "time": now_iso},
+                        {"amount": 1, "price": 15000, "time": now_iso},
+                    ]
+                }
+            return {"prices": []}
+
+        def get_lots(self, region: str, item_id: str, limit: int = 200, stop_event=None) -> dict:
+            return {"total": 0, "lots": []}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        vc = VendorPriceCache(td / "vc.json")
+        cache = DiskCache(td / "h.json", td / "d.json")
+
+        e_amm = LootEntry(
+            entry_id="a1",
+            item_id="40vn",
+            name_ru="Аммиак",
+            category="misc",
+            category_ru="Ресурсы и крафт",
+            color="DEFAULT",
+            amount=2,
+            is_auctionable=True,
+        )
+        e_proto = LootEntry(
+            entry_id="p1",
+            item_id="dm6l2",
+            name_ru="Протоартефакт",
+            category="artefact",
+            category_ru="Артефакты",
+            color="DEFAULT",
+            amount=1,
+            qlt=4,
+            is_auctionable=True,
+        )
+
+        # In demo mode: uses buyout table prices cleanly without fake Demo API auction prices
+        res_demo = fetch_entries_prices(
+            [e_amm, e_proto],
+            cat,
+            vc,
+            _StubApi(),  # type: ignore[arg-type]
+            cache,
+            None,
+            mode="demo",
+            region="ru",
+            commission_pct=5.0,
+        )
+        assert res_demo[0].sell_channel == SELL_FENCE and res_demo[0].best_unit == 10000.0
+        assert res_demo[1].sell_channel == SELL_FENCE and res_demo[1].best_unit == 10000.0
+
+        # In prod mode: compares auction net (15000 * 0.95 = 14250) vs buyout table (10000) -> auction wins
+        e_amm_prod = LootEntry(
+            entry_id="a2",
+            item_id="40vn",
+            name_ru="Аммиак",
+            category="misc",
+            category_ru="Ресурсы и крафт",
+            color="DEFAULT",
+            amount=2,
+            is_auctionable=True,
+        )
+        res_prod = fetch_entries_prices(
+            [e_amm_prod],
+            cat,
+            vc,
+            _StubApi(),  # type: ignore[arg-type]
+            cache,
+            None,
+            mode="prod",
+            region="ru",
+            commission_pct=5.0,
+            force_refresh=True,
+        )
+        assert res_prod[0].sell_channel == SELL_AUCTION
+        assert abs(res_prod[0].best_unit - 14250.0) < 1e-3
+
+        # User price override takes precedence over buyout table
+        vc.set_user_price("40vn", 7777.0)
+        e_amm_user = LootEntry(
+            entry_id="a3",
+            item_id="40vn",
+            name_ru="Аммиак",
+            category="misc",
+            category_ru="Ресурсы и крафт",
+            color="DEFAULT",
+            amount=1,
+            is_auctionable=True,
+        )
+        res_user = fetch_entries_prices(
+            [e_amm_user],
+            cat,
+            vc,
+            _StubApi(),  # type: ignore[arg-type]
+            cache,
+            None,
+            mode="demo",
+            region="ru",
+            commission_pct=5.0,
+        )
+        assert res_user[0].vendor_unit == 7777.0
+        assert res_user[0].best_unit == 7777.0
+
+    print("[buyout table prices] OK")
+
+
+def test_multires_8x7_grid_no_harmonic_merging() -> None:
+    base_dir = Path(__file__).resolve().parent
+    icons_dir = base_dir / "data" / "icons"
+    if not icons_dir.is_dir():
+        print("[multires 8x7 grid] SKIPPED")
+        return
+    icons = sorted(icons_dir.glob("*.png"))[:56]
+    assert len(icons) >= 10
+    for cell in (48, 56, 64, 72, 84, 96):
+        cols, rows = 8, 7
+        canvas = np.full((rows * cell, cols * cell, 3), (18, 21, 28), dtype=np.uint8)
+        for r in range(rows):
+            for c in range(cols):
+                p = icons[(r * cols + c) % len(icons)]
+                patch = _paste_icon(np.zeros((cell, cell, 3), dtype=np.uint8), p, bg_bgr=(29, 27, 25))
+                cv2.rectangle(patch, (0, 0), (cell - 1, cell - 1), (12, 12, 14), 2)
+                canvas[r * cell : (r + 1) * cell, c * cell : (c + 1) * cell] = patch
+        rects, meta = detect_inventory_grid(canvas)
+        assert abs(meta["pitch_x"] - cell) <= 2.5, f"cell={cell}, meta={meta}"
+        assert abs(meta["pitch_y"] - cell) <= 2.5, f"cell={cell}, meta={meta}"
+        assert meta["occupied"] == 56, f"cell={cell}, occupied={meta['occupied']}, spans={meta['spans'][:8]}"
+    print("[multires 8x7 grid] OK")
+
+
 if __name__ == "__main__":
     test_loot_catalog_and_vendor_cache()
     test_loot_valuator_and_report()
@@ -663,4 +943,7 @@ if __name__ == "__main__":
     test_real_screenshot_regression()
     test_qt_loot_tab_smoke()
     test_audit_regressions_loot_and_vision()
+    test_unicode_bundle_and_recognition_robustness()
+    test_buyout_table_prices()
+    test_multires_8x7_grid_no_harmonic_merging()
     print("ALL LOOT TESTS PASSED")

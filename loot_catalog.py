@@ -13,7 +13,7 @@ import time
 import requests
 
 from analyzer import atomic_write_json
-from catalog import BUILTIN_EXTRA_ITEMS, CATEGORY_ALIASES, CATEGORY_RU, UNTRADABLE_STATES, ItemCatalog
+from catalog import BUILTIN_EXTRA_ITEMS, CATEGORY_ALIASES, CATEGORY_RU, UNTRADABLE_STATES, ItemCatalog, resolve_local_asset_path
 from non_auction_seed import KNOWN_NON_AUCTION_IDS
 
 
@@ -68,6 +68,109 @@ KNOWN_FENCE_PRICES: dict[str, tuple[float, float]] = {
     "klwv": (880.0, 0.1),             # Нефть
     "rFggScZT": (1600.0, 0.4),        # Щупальца сильного упыря
 }
+
+# Community buyout price table (from Discord price_sell.png):
+# Per-rarity buyout prices for items whose value depends on quality tier (qlt 0..5).
+BUYOUT_TABLE_QLT_PRICES: dict[str, dict[int, float]] = {
+    "dm6l2": {0: 1100.0, 1: 1100.0, 2: 2000.0, 3: 5000.0, 4: 10000.0, 5: 20000.0},  # Протоартефакт
+}
+
+# Fixed unit buyout prices (RUB) for 81 items from the Discord buyout table.
+BUYOUT_TABLE_PRICES: dict[str, float] = {
+    # Column 1
+    "w3923": 1250.0,   # Сменный аккумулятор
+    "9mmq": 2300.0,    # Мякоть солевика
+    "g00n": 8600.0,    # Мякоть сластены
+    "5ddo": 600.0,     # Мякоть куборбуза
+    "y770": 1000.0,    # Мякоть лимонника
+    "prrd": 1000.0,    # Янтарная полынь
+    "npp9": 200.0,     # Чертоцвет
+    "ovv5": 70.0,      # Гнозис
+    "rrrz": 20.0,      # Бледнолист
+    "m22k": 30.0,      # Водонос
+    "033k": 10.0,      # Кислотная крапива
+    "lll2": 1500.0,    # Золотые минералы
+    "jlll": 400.0,     # Алые минералы
+    "qvv4": 150.0,     # Пурпурные минералы
+    "wooz": 25.0,      # Тусклые минералы
+    "kllj": 65.0,      # Лазурные минералы
+    "400j": 35.0,      # Изумрудные минералы
+    "ovj0": 5000.0,    # Гипофиз мертвеца
+    "woro": 5000.0,    # Опухоль мертвеца
+    "z3ozm": 3990.0,   # Сахар («Светящийся сахар»)
+    # Column 2
+    "03p1": 5750.0,    # Газовый баллон
+    "jl66": 5700.0,    # Защитное снаряжение
+    "dj92": 3500.0,    # Набор кухонных ножей
+    "55olq": 24000.0,  # Остатки приборов «Шепота»
+    "dq2n": 2950.0,    # Мультитул
+    "2d56": 6200.0,    # Набор болтов
+    "401j": 3800.0,    # Батарея холодного синтеза
+    "z7pn": 250.0,     # Ткань
+    "5lo3o": 3500.0,   # Копыто сильного кабана
+    "7l127": 280.0,    # Аномальная пыль
+    "npq3": 1000.0,    # Аномальная плазма
+    "5logg": 1200.0,   # Странный артефакт
+    "w39k3": 1400.0,   # Огромный артефактный фрагмент
+    "y4gr3": 750.0,    # Крупный артефактный фрагмент
+    "55ymq": 500.0,    # Обычный артефактный фрагмент
+    "z3k1m": 250.0,    # Малый артефактный фрагмент
+    "4koro": 97.0,     # Образцы
+    "npz3": 700.0,     # Кастрюля
+    "ov50": 600.0,     # Сковорода
+    "gnpr5": 140000.0, # Темный Лимб
+    "rjvwy": 700000.0, # Сердце Лимб
+    # Column 3
+    "dryl2": 8000.0,   # Селезенка мутанта из Любеча
+    "l0ryo": 100000.0, # Черная селезенка
+    "21065": 8000.0,   # Сердце мутанта из Любеча
+    "40vn": 10000.0,   # Аммиак
+    "j5456": 1300.0,   # Отличная тушенка
+    "qjmjk": 1000.0,   # Боевой горох
+    "jl77": 500.0,     # Железо
+    "y7po": 350.0,     # Реагенты
+    "w732": 500.0,     # Селитра
+    "qvwk": 500.0,     # Клей
+    "dm1ln": 500.0,    # Красная икра
+    "ll6q": 2500.0,    # Едкий Натрий
+    "qvm9": 7250.0,    # Азотная Кислота
+    "4njo": 500.0,     # Хлорид алюминия
+    "jon0": 500.0,     # Нашатырь
+    "g0gp": 250.0,     # Гнилые доски
+    "wokd": 2000.0,    # Смазочные материалы
+    "l2oo": 875.0,     # Зажигательное покрытие
+    "1r246": 2250.0,   # Хорог
+    "1rl71": 1300.0,   # Пыль изменения
+    # Column 4
+    "dqg5": 500.0,     # Животный жир
+    "y391o": 500.0,    # Колбасная нарезка
+    "6rpy": 1000.0,    # Помидор
+    "7rp7": 100.0,     # Чеснок
+    "5dp0": 1000.0,    # Банка с пшеном
+    "03v1": 600.0,     # Колба с раствором
+    "rr05": 1000.0,    # Дрожжи
+    "1dk6": 4000.0,    # Набор специй
+    "3rpg": 3250.0,    # Полутухлая рыба
+    "dq0n": 1500.0,    # Мясо хрюши
+    "2d76": 1500.0,    # Мясо кабана
+    "vrpd": 1500.0,    # Мясо шавки
+    "prl2": 100.0,     # Кофе
+    "zz1o2": 1750.0,   # Фасолевый суп
+    "3g12z": 1000.0,   # Жаркое из мутантов
+    "g4lz0": 6500.0,   # «Биозаплатка»
+    "6w59j": 2000.0,   # «УДАР»
+    "vjy3n": 3500.0,   # Эпинефрин
+    "g4l10": 3500.0,   # Анаболик «ATLAS»
+    "17k6": 5000.0,    # Фермент мутации
+}
+
+
+def get_buyout_table_price(item_id: str, qlt: int = 0) -> float | None:
+    """Return community buyout table price (RUB) for an item and quality tier, if listed."""
+    if item_id in BUYOUT_TABLE_QLT_PRICES:
+        q_map = BUYOUT_TABLE_QLT_PRICES[item_id]
+        return q_map.get(int(qlt), q_map.get(0))
+    return BUYOUT_TABLE_PRICES.get(item_id)
 _NEXT_F_RE = re.compile(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', re.DOTALL)
 _COSMETIC_WORDS = (
     "краска",
@@ -411,9 +514,10 @@ class LootCatalog:
     ) -> "LootCatalog":
         path = Path(listing_path)
         cat: LootCatalog | None = None
-        if path.is_file():
+        src_listing = path if path.is_file() else resolve_local_asset_path("assets/loot_bundle/listing_ru.json")
+        if src_listing is not None and src_listing.is_file():
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = json.loads(src_listing.read_text(encoding="utf-8"))
                 if isinstance(raw, list):
                     cat = cls(parse_full_listing_entries(raw, excluded_ids=excluded_ids))
             except Exception:
@@ -442,9 +546,10 @@ class LootCatalog:
 
         if wiki_cache_path is not None:
             w_path = Path(wiki_cache_path)
-            if w_path.is_file():
+            src_wiki = w_path if w_path.is_file() else resolve_local_asset_path("assets/loot_bundle/stalzone_wiki_loot.json")
+            if src_wiki is not None and src_wiki.is_file():
                 try:
-                    raw_w = json.loads(w_path.read_text(encoding="utf-8"))
+                    raw_w = json.loads(src_wiki.read_text(encoding="utf-8"))
                     if isinstance(raw_w, list):
                         cat.merge_items([LootItemInfo(**row) for row in raw_w if isinstance(row, dict)])
                 except Exception:
