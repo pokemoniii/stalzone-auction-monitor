@@ -3,13 +3,13 @@
 import argparse
 from pathlib import Path
 import sys
-import tkinter as tk
 
 from analyzer import DealResult, DiskCache
 from api_client import StalzoneApiClient
 from catalog import ItemCatalog, ItemInfo
-from gui import MonitorApp, enable_dpi_awareness
 from monitor import MonitorConfig
+from qt_gui import launch_qt_app
+from ui_helpers import enable_dpi_awareness
 from updater import cleanup_stale_update_files, is_frozen_exe
 
 
@@ -113,7 +113,6 @@ def main() -> None:
             pass
     parser = argparse.ArgumentParser(description="STALZONE Auction Monitor")
     parser.add_argument("--smoke-test", action="store_true", help="Render GUI briefly with sample data and exit")
-    parser.add_argument("--legacy-ui", action="store_true", help="Use legacy Tkinter GUI instead of PySide6 UI")
     args = parser.parse_args()
 
     enable_dpi_awareness()
@@ -128,80 +127,19 @@ def main() -> None:
         speed=config.speed,
     )
 
-    if not args.legacy_ui:
-        try:
-            from qt_gui import launch_qt_app
-
-            sample = _build_smoke_sample_deals(catalog) if args.smoke_test else None
-            launch_qt_app(
-                config,
-                CONFIG_PATH,
-                catalog,
-                api,
-                cache,
-                check_updates_on_start=not args.smoke_test,
-                smoke_test=args.smoke_test,
-                sample_deals=sample,
-            )
-            if args.smoke_test:
-                print("SMOKE TEST PASSED")
-            return
-        except ImportError:
-            pass
-
-    root = tk.Tk()
-    app = MonitorApp(
-        root,
+    sample = _build_smoke_sample_deals(catalog) if args.smoke_test else None
+    launch_qt_app(
         config,
         CONFIG_PATH,
         catalog,
         api,
         cache,
         check_updates_on_start=not args.smoke_test,
+        smoke_test=args.smoke_test,
+        sample_deals=sample,
     )
-
     if args.smoke_test:
-        sample_deals = _build_smoke_sample_deals(catalog)
-        app.monitor.set_cached_lots(
-            config.mode,
-            config.region,
-            "40vn",
-            4,
-            [
-                {"amount": 50, "buyoutPrice": 650000},
-                {"amount": 20, "buyoutPrice": 300000},
-                {"amount": 10, "buyoutPrice": 160000},
-                {"amount": 1, "buyoutPrice": 0},
-            ],
-        )
-        app.populate_deals(sample_deals)
-        if app.tree.exists("0"):
-            app.tree.selection_set("0")
-            app._on_select_deal()
-        if not cache.get_history_any_age("40vn", mode=config.mode, region=config.region):
-            from datetime import datetime, timedelta, timezone
-            now_utc = datetime.now(timezone.utc)
-            cache.set_history(
-                "40vn",
-                [
-                    {"amount": 10, "price": 150000, "time": (now_utc - timedelta(hours=3)).isoformat()},
-                    {"amount": 5, "price": 78000, "time": (now_utc - timedelta(hours=2)).isoformat()},
-                    {"amount": 10, "price": 155000, "time": (now_utc - timedelta(hours=1)).isoformat()},
-                ],
-                mode=config.mode,
-                region=config.region,
-            )
-        app.open_item_in_market("40vn")
-        root.update_idletasks()
-        app.switch_page("monitor")
-        root.after(400, root.quit)
-        root.mainloop()
-        app.market_page.shutdown()
-        root.destroy()
         print("SMOKE TEST PASSED")
-        return
-
-    root.mainloop()
 
 
 if __name__ == "__main__":

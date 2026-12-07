@@ -48,8 +48,8 @@ from PySide6.QtWidgets import (
 
 from analyzer import ALL_QUALITIES, QUALITY_NAMES, DiskCache
 from api_client import StalzoneApiClient
-from catalog import RARITY_HEX_COLORS, get_rarity_hex
-from gui import fmt_rub
+from catalog import get_rarity_hex
+from ui_helpers import fmt_rub
 from icon_loader import ItemIconLoader, make_fallback_pixmap
 from loot_catalog import (
     CORE_LOOT_CATEGORIES,
@@ -65,6 +65,7 @@ from loot_recognizer import (
     LootIconIndex,
     recognize_screenshot_local,
     recognize_screenshot_vision,
+    warm_digit_templates,
 )
 from loot_valuator import (
     SELL_AUCTION,
@@ -446,7 +447,6 @@ class LootSettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.config = config
-        self.manual_cell_size: int | None = None
         self.setWindowTitle("Настройки оценки лута")
         self.resize(480, 460)
 
@@ -946,12 +946,15 @@ class QtLootCalculatorPage(QWidget):
         img_copy = self._current_image.copy()
         roi = self._current_roi
         cfg = self.config.snapshot()
+        if cfg.loot_engine == "local" and HAS_CV2:
+            warm_digit_templates()
         self._busy_bar.setVisible(True)
 
         def _worker() -> None:
             try:
                 if cfg.loot_engine == "vision":
-                    png_bytes = _qimage_to_png_bytes(img_copy)
+                    target_img = img_copy.copy(*roi) if roi is not None else img_copy
+                    png_bytes = _qimage_to_png_bytes(target_img)
                     slots = recognize_screenshot_vision(
                         png_bytes,
                         self.loot_catalog,
@@ -1110,6 +1113,14 @@ class QtLootCalculatorPage(QWidget):
         mode = self.config.mode
         region = self.config.region
         comm = self.config.commission_pct
+        if not (self.monitor is not None and getattr(self.monitor, "is_running", False)):
+            self.api.configure(
+                mode=mode,
+                client_id=self.config.client_id,
+                client_secret=self.config.client_secret,
+                bearer_token=self.config.bearer_token,
+                speed=self.config.speed,
+            )
 
         def _worker() -> None:
             try:
@@ -1146,6 +1157,12 @@ class QtLootCalculatorPage(QWidget):
                 u.amount = e.amount
                 u.qlt = e.qlt
                 u.ptn = e.ptn
+                if e.is_unrecognized and e.vendor_unit is not None and e.vendor_unit > 0:
+                    u.vendor_unit = e.vendor_unit
+                elif e.item_id:
+                    u_saved = self.vendor_cache.get_user_price(e.item_id)
+                    if u_saved is not None:
+                        u.vendor_unit = u_saved
                 evaluate_loot_entry(u, commission_pct=self.config.commission_pct)
                 self._entries[i] = u
         self._render_table_and_summary()
@@ -1418,6 +1435,7 @@ class QtLootCalculatorPage(QWidget):
                 )
                 if editable_fence:
                     fnc_sb = QSpinBox()
+                    fnc_sb.setKeyboardTracking(False)
                     fnc_sb.setRange(0, 99999999)
                     fnc_sb.setSingleStep(100)
                     fnc_sb.setSpecialValueText("Ввести ₽")

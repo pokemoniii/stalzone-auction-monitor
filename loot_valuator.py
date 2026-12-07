@@ -21,6 +21,7 @@ from analyzer import (
 )
 from api_client import StalzoneApiClient
 from loot_catalog import LootCatalog, LootItemInfo, VendorPriceCache
+from ui_helpers import fmt_rub
 
 
 SELL_AUCTION = "auction"
@@ -34,10 +35,6 @@ SELL_LABELS = {
     SELL_PERSONAL: "🔒 Личный / Бартер",
     SELL_UNKNOWN: "❓ Уточнить",
 }
-
-
-def _fmt_sp(val: float) -> str:
-    return f"{int(round(val)):,}".replace(",", " ")
 
 
 @dataclass
@@ -164,7 +161,7 @@ def evaluate_loot_entry(entry: LootEntry, commission_pct: float = 5.0) -> LootEn
                 else:
                     entry.sell_channel = SELL_AUCTION
                     entry.sell_reason = (
-                        f"Выгоднее Скупщика на +{_fmt_sp(diff_total)} ₽ (после комиссии {comm:.0f}%)"
+                        f"Выгоднее Скупщика на +{fmt_rub(diff_total)} ₽ (после комиссии {comm:.0f}%)"
                     )
                     entry.best_unit = auc_net
             else:
@@ -201,7 +198,7 @@ def compute_auction_unit_price(
     stat = tier_stats.get(target_tier)
     if stat is None and category != "artefact" and target_tier != (0, 0):
         stat = tier_stats.get((0, 0))
-    hist_median = float(stat["median"]) if (stat is not None and stat.get("median", 0) > 0) else None
+    hist_median = float(stat["p50"]) if (stat is not None and stat.get("p50", 0) > 0) else None
 
     min_lot_unit: float | None = None
     if lots:
@@ -332,13 +329,13 @@ def format_loot_report(entries: list[LootEntry], summary: LootSummary, commissio
         grouped[key]["total"] += e.best_total
 
     lines = [
-        f"Оценка лута: {_fmt_sp(summary.total_value)} ₽ (позиций: {summary.total_positions}, шт: {summary.total_units}, вес: {summary.total_weight:.1f} кг)",
+        f"Оценка лута: {fmt_rub(summary.total_value)} ₽ (позиций: {summary.total_positions}, шт: {summary.total_units}, вес: {summary.total_weight:.1f} кг)",
         "",
     ]
 
     for ch, title in (
-        (SELL_AUCTION, f"🏛 На аукцион (чистыми, комиссия {commission_pct:.0f}%): {_fmt_sp(summary.auction_net_total)} ₽"),
-        (SELL_FENCE, f"🏪 Скупщику (NPC): {_fmt_sp(summary.fence_total)} ₽"),
+        (SELL_AUCTION, f"🏛 На аукцион (чистыми, комиссия {commission_pct:.0f}%): {fmt_rub(summary.auction_net_total)} ₽"),
+        (SELL_FENCE, f"🏪 Скупщику (NPC): {fmt_rub(summary.fence_total)} ₽"),
         (SELL_PERSONAL, "🔒 Личное / Бартер:"),
         (SELL_UNKNOWN, "❓ Уточнить цену:"),
     ):
@@ -349,12 +346,12 @@ def format_loot_report(entries: list[LootEntry], summary: LootSummary, commissio
         lines.append(title)
         for r in rows:
             var = f" [{r['variant']}]" if r["variant"] else ""
-            tot = f" — {_fmt_sp(r['total'])} ₽" if r["total"] > 0 else ""
+            tot = f" — {fmt_rub(r['total'])} ₽" if r["total"] > 0 else ""
             lines.append(f"  • {r['name']}{var} ×{r['amount']}{tot}")
         lines.append("")
 
     if summary.auction_gain_vs_fence > 0:
-        lines.append(f"Выгода аукциона над Скупщиком: +{_fmt_sp(summary.auction_gain_vs_fence)} ₽")
+        lines.append(f"Выгода аукциона над Скупщиком: +{fmt_rub(summary.auction_gain_vs_fence)} ₽")
 
     return "\n".join(lines).strip()
 

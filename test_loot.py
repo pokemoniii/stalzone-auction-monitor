@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import queue
 import tempfile
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -260,8 +262,25 @@ def test_compute_auction_and_fetch_entries_prices() -> None:
         _StubApi().get_lots("ru", "vn3n7")["lots"],
         commission_pct=5.0,
     )
-    assert gross == 118000.0 and src in ("рынок/лоты", "лоты")
+    assert gross == 118000.0 and src == "рынок/лоты"
     assert s24 == 4 and s72 == 4
+
+    # History-only (no active lots) and overpriced lot must both use history median p50
+    hist_only_p, hist_only_src, _, _ = compute_auction_unit_price(
+        "vn3n7", "misc", 0, 0, _StubApi().get_history("ru", "vn3n7")["prices"], [], commission_pct=5.0
+    )
+    assert hist_only_p == 122000.0 and hist_only_src == "рынок"
+
+    over_p, over_src, _, _ = compute_auction_unit_price(
+        "vn3n7",
+        "misc",
+        0,
+        0,
+        _StubApi().get_history("ru", "vn3n7")["prices"],
+        [{"amount": 1, "buyoutPrice": 500000}],
+        commission_pct=5.0,
+    )
+    assert over_p == 122000.0 and over_src == "рынок"
 
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
@@ -461,10 +480,9 @@ def test_wiki_loot_and_user_fence_prices() -> None:
 def test_real_screenshot_regression() -> None:
     app = QApplication.instance() or QApplication([])
     _ = app
-    shot_path = Path(
-        r"C:\Users\user\.gemini\antigravity\brain\d219ad97-be3d-466a-8d52-165c6addab34\.user_uploaded\media_1796582956029_dcda6695.jpg"
-    )
     base_dir = Path(__file__).resolve().parent
+    env_shot = os.environ.get("STALZONE_TEST_SCREENSHOT", "").strip()
+    shot_path = Path(env_shot) if env_shot else (base_dir / "test_fixtures" / "sample_inventory.jpg")
     listing_path = base_dir / "data" / "listing_ru.json"
     wiki_path = base_dir / "data" / "stalzone_wiki_loot.json"
     if not shot_path.is_file() or not listing_path.is_file():
@@ -555,7 +573,7 @@ def test_qt_loot_tab_smoke() -> None:
 
         entry = win.loot_page.add_manual_entry("40vn", amount=3)
         if entry is not None:
-            from gui import fmt_rub
+            from ui_helpers import fmt_rub
 
             entry.vendor_unit = 428.0
             entry.auction_gross_unit = 1500.0
@@ -573,6 +591,69 @@ def test_qt_loot_tab_smoke() -> None:
     print("[qt_loot_tab smoke] OK")
 
 
+def test_audit_regressions_loot_and_vision() -> None:
+    from loot_catalog import BUILTIN_CUSTOM_LOOT
+    from loot_recognizer import recognize_screenshot_vision
+
+    # 1. Local asset custom_bezoar copies into fresh icons_dir without network
+    with tempfile.TemporaryDirectory() as tmp:
+        icons_dir = Path(tmp) / "icons"
+        cat = LootCatalog(list(BUILTIN_CUSTOM_LOOT))
+        dl, tot = LootIconIndex.download_missing_icons(cat, icons_dir, categories=("trash",))
+        assert tot == 1 and dl == 1
+        assert (icons_dir / "custom_bezoar.png").is_file()
+
+    # 2. Vision API uses header auth (no key in URL params) and handles empty candidates safely
+    cat2 = LootCatalog(
+        parse_full_listing_entries(
+            [
+                {
+                    "data": "/items/misc/40vn.json",
+                    "icon": "/icons/misc/40vn.png",
+                    "name": {"lines": {"ru": "Аммиак", "en": "Ammonia"}},
+                    "color": "DEFAULT",
+                    "status": {"state": "NON_DROP"},
+                }
+            ]
+        )
+    )
+    captured_kwargs: dict = {}
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    def _fake_post_ok(_url, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _MockResp(
+            200,
+            {"candidates": [{"content": {"parts": [{"text": '[{"name": "Аммиак", "quantity": 4}]'}]}}]},
+        )
+
+    with patch("loot_recognizer.requests.post", side_effect=_fake_post_ok):
+        slots = recognize_screenshot_vision(b"PNG", cat2, provider="gemini", api_key="secret-123")
+        assert len(slots) == 1 and slots[0].item_id == "40vn" and slots[0].amount == 4
+        assert "params" not in captured_kwargs
+        assert captured_kwargs["headers"]["x-goog-api-key"] == "secret-123"
+
+    def _fake_post_empty(_url, **_kwargs):
+        return _MockResp(200, {"candidates": []})
+
+    with patch("loot_recognizer.requests.post", side_effect=_fake_post_empty):
+        try:
+            recognize_screenshot_vision(b"PNG", cat2, provider="gemini", api_key="secret-123")
+            raise AssertionError("Expected RuntimeError on empty candidates")
+        except RuntimeError as exc:
+            assert "пустой ответ" in str(exc)
+
+    print("[audit regressions loot & vision] OK")
+
+
 if __name__ == "__main__":
     test_loot_catalog_and_vendor_cache()
     test_loot_valuator_and_report()
@@ -581,4 +662,5 @@ if __name__ == "__main__":
     test_opencv_synthetic_inventory_recognition()
     test_real_screenshot_regression()
     test_qt_loot_tab_smoke()
+    test_audit_regressions_loot_and_vision()
     print("ALL LOOT TESTS PASSED")

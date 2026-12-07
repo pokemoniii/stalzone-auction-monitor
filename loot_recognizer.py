@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from typing import Callable
 
@@ -24,6 +25,7 @@ except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
     HAS_CV2 = False
 
+from catalog import resolve_local_asset_path
 from loot_catalog import CORE_LOOT_CATEGORIES, DB_BASE_URLS, LootCatalog, LootItemInfo, is_open_world_loot
 
 
@@ -168,20 +170,26 @@ class LootIconIndex:
 
         png_files = sorted(i_dir.glob("*.png")) if i_dir.is_dir() else []
         valid_files = [p for p in png_files if p.stem in catalog.by_id]
+        valid_stems = [p.stem for p in valid_files]
 
         if not force_rebuild and idx_path.is_file():
             try:
-                data = np.load(str(idx_path), allow_pickle=False)
-                ver = int(data["version"][0]) if "version" in data else 1
-                cached_ids = [str(x) for x in data["item_ids"].tolist()]
-                if ver == _INDEX_VERSION and len(cached_ids) == len(valid_files) and len(cached_ids) > 0:
-                    return cls(
-                        item_ids=cached_ids,
-                        comp_vecs=data["comp_vecs"],
-                        grad_vecs=data["grad_vecs"],
-                        raw_comps=data["raw_comps"],
-                        masks=data["masks"],
+                with np.load(str(idx_path), allow_pickle=False) as data:
+                    ver = int(data["version"][0]) if "version" in data else 1
+                    cached_ids = [str(x) for x in data["item_ids"].tolist()]
+                    cached_source = (
+                        [str(x) for x in data["source_stems"].tolist()]
+                        if "source_stems" in data
+                        else cached_ids
                     )
+                    if ver == _INDEX_VERSION and cached_source == valid_stems and len(cached_ids) > 0:
+                        return cls(
+                            item_ids=cached_ids,
+                            comp_vecs=np.array(data["comp_vecs"]),
+                            grad_vecs=np.array(data["grad_vecs"]),
+                            raw_comps=np.array(data["raw_comps"]),
+                            masks=np.array(data["masks"]),
+                        )
             except Exception:
                 pass
 
@@ -242,6 +250,7 @@ class LootIconIndex:
                 str(tmp),
                 version=np.array([_INDEX_VERSION], dtype=np.int32),
                 item_ids=np.array(idx.item_ids),
+                source_stems=np.array(valid_stems),
                 comp_vecs=idx.comp_vecs,
                 grad_vecs=idx.grad_vecs,
                 raw_comps=idx.raw_comps,
@@ -280,11 +289,31 @@ class LootIconIndex:
 
         downloaded = 0
         done = 0
-        session = requests.Session()
+        thread_local = threading.local()
+        sessions: list[requests.Session] = []
         lock = threading.Lock()
+
+        def _get_sess() -> requests.Session:
+            s = getattr(thread_local, "session", None)
+            if s is None:
+                s = requests.Session()
+                thread_local.session = s
+                with lock:
+                    sessions.append(s)
+            return s
 
         def _dl_one(it: LootItemInfo) -> bool:
             out_path = i_dir / f"{it.item_id}.png"
+            local_asset = resolve_local_asset_path(it.icon_path)
+            if local_asset is not None:
+                try:
+                    tmp = out_path.with_suffix(".tmp")
+                    shutil.copyfile(local_asset, tmp)
+                    os.replace(tmp, out_path)
+                    return True
+                except Exception:
+                    return False
+
             if it.icon_path.startswith(("http://", "https://")):
                 urls = [
                     it.icon_path,
@@ -294,6 +323,7 @@ class LootIconIndex:
                 rel = it.icon_path if it.icon_path.startswith("/") else f"/{it.icon_path}"
                 urls = [f"{base_url}{rel}" for base_url in DB_BASE_URLS]
 
+            session = _get_sess()
             for url in urls:
                 if stop_event is not None and stop_event.is_set():
                     return False
@@ -322,10 +352,11 @@ class LootIconIndex:
                         if progress_cb is not None:
                             progress_cb(done, total, downloaded)
         finally:
-            try:
-                session.close()
-            except Exception:
-                pass
+            for s in sessions:
+                try:
+                    s.close()
+                except Exception:
+                    pass
         return downloaded, total
 
     def match_patch(
@@ -658,6 +689,7 @@ def detect_cell_rarity(cell_bgr: "np.ndarray", alpha_mask_48: "np.ndarray | None
 
 _DIGIT_TEMPLATES: dict[str, list["np.ndarray"]] | None = None
 _DIGIT_TEMPLATES_FROM_QT: bool = False
+_DIGIT_TEMPLATES_LOCK = threading.Lock()
 
 
 def _fit_glyph(bin_img: "np.ndarray", out_w: int = 20, out_h: int = 24) -> "np.ndarray":
@@ -678,61 +710,70 @@ def _fit_glyph(bin_img: "np.ndarray", out_w: int = 20, out_h: int = 24) -> "np.n
 
 def _get_digit_templates() -> dict[str, list["np.ndarray"]]:
     global _DIGIT_TEMPLATES, _DIGIT_TEMPLATES_FROM_QT
-    if _DIGIT_TEMPLATES is not None:
-        if _DIGIT_TEMPLATES_FROM_QT:
-            return _DIGIT_TEMPLATES
+    with _DIGIT_TEMPLATES_LOCK:
+        on_gui_thread = False
         try:
+            from PySide6.QtCore import QThread
             from PySide6.QtWidgets import QApplication
-            if QApplication.instance() is None:
-                return _DIGIT_TEMPLATES
+
+            app = QApplication.instance()
+            on_gui_thread = app is not None and QThread.currentThread() == app.thread()
         except Exception:
+            on_gui_thread = False
+
+        if _DIGIT_TEMPLATES is not None and (_DIGIT_TEMPLATES_FROM_QT or not on_gui_thread):
             return _DIGIT_TEMPLATES
 
-    templates: dict[str, list[np.ndarray]] = {ch: [] for ch in "0123456789x"}
-    qt_ok = False
-    try:
-        from PySide6.QtCore import Qt
-        from PySide6.QtGui import QColor, QFont, QImage, QPainter
-        from PySide6.QtWidgets import QApplication
-
-        if QApplication.instance() is not None:
-            for ch in "0123456789x":
-                for fam in ("Segoe UI", "Arial", "Calibri", "Tahoma"):
-                    for wt in (QFont.Normal, QFont.Medium, QFont.DemiBold):
-                        qi = QImage(48, 48, QImage.Format_Grayscale8)
-                        qi.fill(0)
-                        p = QPainter(qi)
-                        p.setPen(QColor(255, 255, 255))
-                        p.setFont(QFont(fam, 22, wt))
-                        p.drawText(qi.rect(), Qt.AlignCenter, ch)
-                        p.end()
-                        arr = np.frombuffer(qi.constBits(), dtype=np.uint8, count=48 * qi.bytesPerLine()).reshape(
-                            (48, qi.bytesPerLine())
-                        )[:, :48]
-                        ry, rx = np.where(arr > 90)
-                        if not len(rx):
-                            continue
-                        g = (arr[ry.min() : ry.max() + 1, rx.min() : rx.max() + 1] > 90).astype(np.uint8) * 255
-                        templates[ch].append(_fit_glyph(g))
-            qt_ok = len(templates["0"]) > 0
-    except Exception:
+        templates: dict[str, list[np.ndarray]] = {ch: [] for ch in "0123456789x"}
         qt_ok = False
+        if on_gui_thread:
+            try:
+                from PySide6.QtCore import Qt
+                from PySide6.QtGui import QColor, QFont, QImage, QPainter
 
-    if not qt_ok:
-        for ch in "0123456789x":
-            for font in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
-                for thick in (1, 2):
-                    canvas = np.zeros((48, 36), dtype=np.uint8)
-                    cv2.putText(canvas, ch, (4, 34), font, 0.9, 255, thick, cv2.LINE_AA)
-                    ys, xs = np.where(canvas > 80)
-                    if not len(xs):
-                        continue
-                    g = canvas[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
-                    templates[ch].append(_fit_glyph(g))
+                for ch in "0123456789x":
+                    for fam in ("Segoe UI", "Arial", "Calibri", "Tahoma"):
+                        for wt in (QFont.Normal, QFont.Medium, QFont.DemiBold):
+                            qi = QImage(48, 48, QImage.Format_Grayscale8)
+                            qi.fill(0)
+                            p = QPainter(qi)
+                            p.setPen(QColor(255, 255, 255))
+                            p.setFont(QFont(fam, 22, wt))
+                            p.drawText(qi.rect(), Qt.AlignCenter, ch)
+                            p.end()
+                            arr = np.frombuffer(qi.constBits(), dtype=np.uint8, count=48 * qi.bytesPerLine()).reshape(
+                                (48, qi.bytesPerLine())
+                            )[:, :48]
+                            ry, rx = np.where(arr > 90)
+                            if not len(rx):
+                                continue
+                            g = (arr[ry.min() : ry.max() + 1, rx.min() : rx.max() + 1] > 90).astype(np.uint8) * 255
+                            templates[ch].append(_fit_glyph(g))
+                qt_ok = len(templates["0"]) > 0
+            except Exception:
+                qt_ok = False
 
-    _DIGIT_TEMPLATES = templates
-    _DIGIT_TEMPLATES_FROM_QT = qt_ok
-    return templates
+        if not qt_ok:
+            for ch in "0123456789x":
+                for font in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
+                    for thick in (1, 2):
+                        canvas = np.zeros((48, 36), dtype=np.uint8)
+                        cv2.putText(canvas, ch, (4, 34), font, 0.9, 255, thick, cv2.LINE_AA)
+                        ys, xs = np.where(canvas > 80)
+                        if not len(xs):
+                            continue
+                        g = canvas[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+                        templates[ch].append(_fit_glyph(g))
+
+        _DIGIT_TEMPLATES = templates
+        _DIGIT_TEMPLATES_FROM_QT = qt_ok
+        return templates
+
+
+def warm_digit_templates() -> None:
+    """Pre-build digit templates on the main Qt GUI thread."""
+    if HAS_CV2:
+        _get_digit_templates()
 
 
 def _read_digits_in_roi(roi_bgr: "np.ndarray", *, expect_trailing_x: bool) -> tuple[int, bool, bool]:
@@ -946,58 +987,75 @@ def recognize_screenshot_vision(
     if provider == "gemini":
         mdl = model.strip() or "gemini-2.5-flash"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
-        resp = requests.post(
-            url,
-            params={"key": key},
-            json={
-                "contents": [
-                    {
-                        "parts": [
-                            {"text": prompt},
-                            {"inline_data": {"mime_type": "image/png", "data": b64}},
-                        ]
-                    }
-                ],
-                "generationConfig": {"temperature": 0.1},
-            },
-            timeout=45,
-        )
+        try:
+            resp = requests.post(
+                url,
+                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                json={
+                    "contents": [
+                        {
+                            "parts": [
+                                {"text": prompt},
+                                {"inline_data": {"mime_type": "image/png", "data": b64}},
+                            ]
+                        }
+                    ],
+                    "generationConfig": {"temperature": 0.1},
+                },
+                timeout=45,
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Сетевая ошибка Gemini Vision API: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise RuntimeError(f"Gemini Vision API ошибка ({resp.status_code}): {resp.text[:200]}")
-        payload = resp.json()
-        text_out = (
-            payload.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-        )
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Некорректный JSON от Gemini Vision API: {exc}") from exc
+        candidates = payload.get("candidates") or []
+        if not candidates or not isinstance(candidates[0], dict):
+            raise RuntimeError("Gemini Vision API вернул пустой ответ (возможно, сработал фильтр безопасности).")
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text_out = str(parts[0].get("text", "")) if parts and isinstance(parts[0], dict) else ""
     else:
         ep = (base_url.strip().rstrip("/") or "https://api.openai.com/v1") + "/chat/completions"
         mdl = model.strip() or "gpt-4o-mini"
-        resp = requests.post(
-            ep,
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={
-                "model": mdl,
-                "temperature": 0.1,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                        ],
-                    }
-                ],
-            },
-            timeout=45,
-        )
+        try:
+            resp = requests.post(
+                ep,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": mdl,
+                    "temperature": 0.1,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                            ],
+                        }
+                    ],
+                },
+                timeout=45,
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Сетевая ошибка Vision API: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise RuntimeError(f"Vision API ошибка ({resp.status_code}): {resp.text[:200]}")
-        payload = resp.json()
-        text_out = payload.get("choices", [{}])[0].get("message", {}).get("content", "")
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Некорректный JSON от Vision API: {exc}") from exc
+        choices = payload.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise RuntimeError("Vision API вернул пустой ответ.")
+        text_out = str((choices[0].get("message") or {}).get("content", ""))
 
-    rows = _extract_json_array(text_out)
+    try:
+        rows = _extract_json_array(text_out)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Vision API вернул нераспознаваемый JSON: {exc}") from exc
     slots: list[DetectedLootSlot] = []
     for row in rows:
         name = str(row.get("name") or "").strip()

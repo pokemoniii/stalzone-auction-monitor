@@ -1344,6 +1344,8 @@ class AuctionMonitor:
                             max_upgrade=live_cfg.max_upgrade_level,
                             allowed_upgrades=allowed_u,
                         )
+                        and d.reliability_score >= live_cfg.min_reliability
+                        and d.profit_total >= live_cfg.min_profit_total
                     }
                     new_keys = visible_keys - self._seen_lot_keys
                     if new_keys:
@@ -1438,12 +1440,21 @@ class AuctionMonitor:
                             active_it = self.catalog.by_id.get(active_id)
                             if active_it is not None:
                                 is_wl_act = active_id in config.watchlist
+                                recheck_max = (
+                                    200
+                                    if (
+                                        not is_wl_act
+                                        and active_it.category != "artefact"
+                                        and active_id not in DEEP_QLT_SCAN_IDS
+                                    )
+                                    else None
+                                )
                                 rf = pool.submit(
                                     self._scan_one_item,
                                     active_it,
                                     is_wl_act,
                                     config,
-                                    max_lots_override=200,
+                                    max_lots_override=recheck_max,
                                 )
                                 pending[rf] = active_it
                                 recheck_futs.add(rf)
@@ -1489,6 +1500,8 @@ class AuctionMonitor:
                         max_upgrade=live_cfg.max_upgrade_level,
                         allowed_upgrades=allowed_u,
                     )
+                    and d.reliability_score >= live_cfg.min_reliability
+                    and d.profit_total >= live_cfg.min_profit_total
                 }
                 new_count = len(current_keys - self._seen_lot_keys)
                 self._seen_lot_keys = current_keys

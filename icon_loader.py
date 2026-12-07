@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import shutil
 import threading
 import time
 
@@ -12,7 +13,7 @@ from PySide6.QtCore import QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap, QPolygonF
 import requests
 
-from catalog import ItemCatalog
+from catalog import ItemCatalog, resolve_local_asset_path
 from updater import APP_VERSION
 
 
@@ -43,8 +44,18 @@ class ItemIconLoader(QObject):
         self._stopped = False
 
         self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="icon-dl")
-        self._session = requests.Session()
-        self._session.headers.update({"User-Agent": f"STALZONE-Auction-Monitor/{APP_VERSION}"})
+        self._thread_local = threading.local()
+        self._sessions: list[requests.Session] = []
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update({"User-Agent": f"STALZONE-Auction-Monitor/{APP_VERSION}"})
+            self._thread_local.session = sess
+            with self._lock:
+                self._sessions.append(sess)
+        return sess
 
     def register_icon_paths(self, mapping: dict[str, str]) -> None:
         """Register additional item_id -> icon_path mappings (e.g. non-auctionable loot items)."""
@@ -127,7 +138,7 @@ class ItemIconLoader(QObject):
                 return
             self._in_flight.add(item_id)
 
-        if icon_path.startswith(("http://", "https://")):
+        if icon_path.startswith(("http://", "https://")) or resolve_local_asset_path(icon_path) is not None:
             rel = icon_path
         else:
             rel = icon_path if icon_path.startswith("/") else f"/{icon_path}"
@@ -140,35 +151,57 @@ class ItemIconLoader(QObject):
     def _download_worker(self, item_id: str, rel_path: str) -> None:
         local_path = self.icons_dir / f"{item_id}.png"
         loaded_img: QImage | None = None
+        local_asset = resolve_local_asset_path(rel_path)
         urls = (
             [rel_path, f"https://cdn3.stalzone.wiki/exbo_item_parser/other/{item_id}.png"]
             if rel_path.startswith(("http://", "https://"))
             else [f"{base_url}{rel_path}" for base_url in ICON_BASE_URLS]
         )
         try:
-            for url in urls:
-                if self._stopped:
-                    return
+            if local_asset is not None and not self._stopped:
                 try:
-                    resp = self._session.get(url, timeout=6)
-                    if resp.status_code == 200 and resp.content:
-                        img = QImage.fromData(resp.content)
-                        if not img.isNull():
-                            self.icons_dir.mkdir(parents=True, exist_ok=True)
-                            tmp = local_path.with_suffix(".tmp")
-                            tmp.write_bytes(resp.content)
-                            os.replace(tmp, local_path)
-                            with self._lock:
-                                self._missing_on_disk.discard(item_id)
-                                self._originals.pop(item_id, None)
-                                for k in [k for k in self._scaled if k[0] == item_id]:
-                                    del self._scaled[k]
-                                for k in [k for k in self._icons if k[0] == item_id]:
-                                    del self._icons[k]
-                            loaded_img = img
-                            break
+                    img = QImage(str(local_asset))
+                    if not img.isNull():
+                        self.icons_dir.mkdir(parents=True, exist_ok=True)
+                        tmp = local_path.with_suffix(".tmp")
+                        shutil.copyfile(local_asset, tmp)
+                        os.replace(tmp, local_path)
+                        with self._lock:
+                            self._missing_on_disk.discard(item_id)
+                            self._originals.pop(item_id, None)
+                            for k in [k for k in self._scaled if k[0] == item_id]:
+                                del self._scaled[k]
+                            for k in [k for k in self._icons if k[0] == item_id]:
+                                del self._icons[k]
+                        loaded_img = img
                 except Exception:
-                    continue
+                    loaded_img = None
+
+            if loaded_img is None and local_asset is None:
+                sess = self._get_session()
+                for url in urls:
+                    if self._stopped:
+                        return
+                    try:
+                        resp = sess.get(url, timeout=6)
+                        if resp.status_code == 200 and resp.content:
+                            img = QImage.fromData(resp.content)
+                            if not img.isNull():
+                                self.icons_dir.mkdir(parents=True, exist_ok=True)
+                                tmp = local_path.with_suffix(".tmp")
+                                tmp.write_bytes(resp.content)
+                                os.replace(tmp, local_path)
+                                with self._lock:
+                                    self._missing_on_disk.discard(item_id)
+                                    self._originals.pop(item_id, None)
+                                    for k in [k for k in self._scaled if k[0] == item_id]:
+                                        del self._scaled[k]
+                                    for k in [k for k in self._icons if k[0] == item_id]:
+                                        del self._icons[k]
+                                loaded_img = img
+                                break
+                    except Exception:
+                        continue
 
             if loaded_img is not None and not self._stopped:
                 self.icon_ready.emit(item_id)
@@ -185,10 +218,14 @@ class ItemIconLoader(QObject):
             self._pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
-        try:
-            self._session.close()
-        except Exception:
-            pass
+        with self._lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 _FALLBACK_CACHE: dict[tuple[int, str], QPixmap] = {}

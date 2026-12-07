@@ -13,7 +13,6 @@ import re
 import sys
 import threading
 import time
-from typing import Any
 import webbrowser
 
 try:
@@ -94,14 +93,14 @@ from api_client import SPEED_PRESETS, StalzoneApiClient
 from catalog import (
     CATEGORY_ORDER,
     CATEGORY_RU,
+    RARITY_FULL_RU,
     ItemCatalog,
     ItemInfo,
     get_rarity_hex,
     item_matches_query,
-    resolve_quality_level,
     resolve_rarity_tier,
 )
-from gui import (
+from ui_helpers import (
     CATEGORY_RU_TO_KEY,
     filter_deals,
     fmt_rub,
@@ -110,8 +109,10 @@ from gui import (
     sort_deals,
 )
 from icon_loader import ItemIconLoader, make_fallback_pixmap
+from build_catalog import BuildCatalog
 from loot_catalog import LootCatalog
 from monitor import AuctionMonitor, MonitorConfig
+from qt_builds import QtBuildCalculatorPage
 from qt_loot import QtLootCalculatorPage
 from qt_market import FlowLayout, QtMarketExplorerPage, make_inline_group
 from updater import (
@@ -141,15 +142,6 @@ CAT_SHORT_MAP: dict[str, str] = {
     "supply": "МЕД",
     "misc": "РЕС",
     "other": "ПРОЧ",
-}
-
-RARITY_FULL_RU: dict[str, str] = {
-    "DEFAULT": "Обычный",
-    "RANK_NEWBIE": "Необычный",
-    "RANK_STALKER": "Особый",
-    "RANK_VETERAN": "Редкий",
-    "RANK_MASTER": "Исключительный",
-    "RANK_LEGEND": "Легендарный",
 }
 
 RARITY_PALETTE: dict[str, dict[str, str]] = {
@@ -281,30 +273,6 @@ QPushButton#accentBtn {
 }
 QPushButton#accentBtn:hover {
     background-color: rgba(22, 101, 52, 0.72);
-}
-QPushButton#buyBtn {
-    background-color: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(52, 211, 153, 0.50);
-    border-radius: 8px;
-    color: #6ee7b7;
-    font-weight: 700;
-    padding: 4px 12px;
-}
-QPushButton#buyBtn:hover {
-    background-color: rgba(16, 185, 129, 0.28);
-    border-color: rgba(52, 211, 153, 0.85);
-}
-QPushButton#chartBtn {
-    background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid #242d42;
-    border-radius: 8px;
-    color: #94a3b8;
-    padding: 4px;
-}
-QPushButton#chartBtn:hover {
-    background-color: #171f33;
-    border-color: #3a496b;
-    color: #eef2f9;
 }
 QLineEdit, QComboBox {
     background-color: #0a0d15;
@@ -497,21 +465,6 @@ def _fmt_shorthand_profit(val: float) -> str:
     return str(n)
 
 
-def _fmt_age_min(first_seen_ts: float, start_time_iso: str = "") -> str:
-    ref_ts = first_seen_ts
-    if start_time_iso:
-        dt = _parse_iso_dt(start_time_iso)
-        if dt is not None:
-            ref_ts = dt.timestamp()
-    secs = max(0, int(time.time() - ref_ts))
-    if secs < 60:
-        return "только что"
-    mins = secs // 60
-    if mins < 60:
-        return f"{mins} мин"
-    return f"{mins // 60} ч"
-
-
 def _apply_dark_palette(app: QApplication) -> None:
     """Ensure Fusion style + dark QPalette so Windows light theme never bleeds into viewports/checkmarks."""
     if app.property("_sz_dark_applied"):
@@ -624,8 +577,6 @@ class _BaseDealItemWidget(QWidget):
 
     clicked = Signal(object)
     double_clicked = Signal(object)
-    buy_clicked = Signal(object)
-    inspect_clicked = Signal(object)
 
     def __init__(
         self,
@@ -703,27 +654,6 @@ class DealCardWidget(_BaseDealItemWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(self.WIDE_HEIGHT)
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 12, 16, 12)
-        lay.addStretch(1)
-
-        btn_buy = QPushButton("Купил")
-        btn_buy.setObjectName("buyBtn")
-        btn_buy.setFixedSize(64, 32)
-        btn_buy.clicked.connect(lambda: self.buy_clicked.emit(self.deal))
-        lay.addWidget(btn_buy)
-
-        btn_chart = QPushButton("📈")
-        btn_chart.setObjectName("chartBtn")
-        btn_chart.setFixedSize(32, 32)
-        btn_chart.setToolTip("Стакан и аналитика")
-        btn_chart.clicked.connect(lambda: self.inspect_clicked.emit(self.deal))
-        lay.addWidget(btn_chart)
-
-        self._btn_layout = lay
-        self._btn_buy = btn_buy
-        self._btn_chart = btn_chart
-
         if initial_width is not None and initial_width > 0:
             self._update_responsive_mode(initial_width)
 
@@ -733,14 +663,6 @@ class DealCardWidget(_BaseDealItemWidget):
             return
         self._stacked = want_stacked
         self.setFixedHeight(self.STACKED_HEIGHT if want_stacked else self.WIDE_HEIGHT)
-        if want_stacked:
-            self._btn_layout.setContentsMargins(14, 18, 16, 12)
-            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignTop)
-            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignTop)
-        else:
-            self._btn_layout.setContentsMargins(14, 12, 16, 12)
-            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignVCenter)
-            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignVCenter)
         self.updateGeometry()
         self.update()
 
@@ -800,7 +722,7 @@ class DealCardWidget(_BaseDealItemWidget):
 
         if not stacked:
             icon_box = QRectF(16.0, (h - 48.0) / 2.0, 48.0, 48.0)
-            right_end = w - 122.0
+            right_end = w - 16.0
             col_profit = QRectF(right_end - 116.0, 14.0, 112.0, h - 28.0)
             col_disc = QRectF(col_profit.left() - 94.0, 14.0, 86.0, h - 28.0)
             col_sell = QRectF(col_disc.left() - 130.0, 14.0, 122.0, h - 28.0)
@@ -818,7 +740,7 @@ class DealCardWidget(_BaseDealItemWidget):
         else:
             icon_box = QRectF(14.0, 13.0, 48.0, 48.0)
             id_left = 74.0
-            id_right = max(id_left, w - 126.0)
+            id_right = max(id_left, w - 14.0)
             y_top = 14.0
             y_bot = 44.0
 
@@ -1087,27 +1009,6 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(self.WIDE_HEIGHT)
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 6)
-        lay.addStretch(1)
-
-        btn_buy = QPushButton("Купил")
-        btn_buy.setObjectName("buyBtn")
-        btn_buy.setFixedSize(54, 24)
-        btn_buy.setStyleSheet("font-size: 11px; padding: 0 6px;")
-        btn_buy.clicked.connect(lambda: self.buy_clicked.emit(self.deal))
-        lay.addWidget(btn_buy)
-
-        btn_chart = QPushButton("📈")
-        btn_chart.setObjectName("chartBtn")
-        btn_chart.setFixedSize(26, 24)
-        btn_chart.clicked.connect(lambda: self.inspect_clicked.emit(self.deal))
-        lay.addWidget(btn_chart)
-
-        self._btn_layout = lay
-        self._btn_buy = btn_buy
-        self._btn_chart = btn_chart
-
         if initial_width is not None and initial_width > 0:
             self._update_responsive_mode(initial_width)
 
@@ -1117,14 +1018,6 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
             return
         self._stacked = want_stacked
         self.setFixedHeight(self.STACKED_HEIGHT if want_stacked else self.WIDE_HEIGHT)
-        if want_stacked:
-            self._btn_layout.setContentsMargins(10, 6, 10, 6)
-            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignTop)
-            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignTop)
-        else:
-            self._btn_layout.setContentsMargins(10, 6, 10, 6)
-            self._btn_layout.setAlignment(self._btn_buy, Qt.AlignVCenter)
-            self._btn_layout.setAlignment(self._btn_chart, Qt.AlignVCenter)
         self.updateGeometry()
         self.update()
 
@@ -1161,7 +1054,7 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
 
         if not stacked:
             p.drawPixmap(QPointF(14.0, (h - pix.height()) / 2.0), pix)
-            r_end = w - 96.0
+            r_end = w - 10.0
             r_time = QRectF(r_end - 76.0, 0, 72.0, h)
             r_prof = QRectF(r_time.left() - 80.0, 0, 76.0, h)
             r_disc = QRectF(r_prof.left() - 66.0, 0, 62.0, h)
@@ -1176,7 +1069,7 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
         else:
             p.drawPixmap(QPointF(14.0, 8.0), pix)
             id_left = 44.0
-            id_right = max(id_left, w - 98.0)
+            id_right = max(id_left, w - 14.0)
             id_y = 4.0
             id_h = 30.0
             pill_y = 9.0
@@ -1371,7 +1264,7 @@ class QtApiSettingsDialog(QDialog):
             try:
                 ok, msg = tmp.test_connection(region)
             finally:
-                tmp.session.close()
+                tmp.close()
             self._test_done.emit(ok, msg)
 
         threading.Thread(target=_w, daemon=True).start()
@@ -1630,57 +1523,6 @@ class QtUpdateDialog(QDialog):
         super().closeEvent(event)
 
 
-class QtBoughtLotsDialog(QDialog):
-    """Modal dialog listing lots marked as 'Купил' with restore actions."""
-
-    def __init__(self, parent: QWidget, bought_deals: list[DealResult], on_unbuy, on_clear_all) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Отмеченные как «Купил»")
-        self.resize(480, 360)
-        _apply_dark_titlebar(self)
-        self._on_unbuy = on_unbuy
-        self._on_clear_all = on_clear_all
-
-        lay = QVBoxLayout(self)
-        self._list = QListWidget()
-        lay.addWidget(self._list, 1)
-        self._populate(bought_deals)
-
-        ftr = QHBoxLayout()
-        clr = QPushButton("Вернуть все в ленту")
-        clr.clicked.connect(self._clear_all)
-        ftr.addWidget(clr)
-        ftr.addStretch(1)
-        close_btn = QPushButton("Закрыть")
-        close_btn.clicked.connect(self.accept)
-        ftr.addWidget(close_btn)
-        lay.addLayout(ftr)
-
-    def _populate(self, deals: list[DealResult]) -> None:
-        self._list.clear()
-        for d in deals:
-            row = QWidget()
-            rl = QHBoxLayout(row)
-            rl.setContentsMargins(6, 4, 6, 4)
-            lbl = QLabel(f"<b>{d.display_name}</b><br><span style='color:#7c879e;'>{fmt_rub(d.buyout_price)} ₽ · профит +{fmt_rub(d.profit_total)} ₽</span>")
-            rl.addWidget(lbl, 1)
-            btn = QPushButton("Вернуть")
-            btn.clicked.connect(lambda _c=False, lk=d.lot_key: self._unbuy_one(lk))
-            rl.addWidget(btn)
-            it = QListWidgetItem()
-            it.setSizeHint(row.sizeHint())
-            self._list.addItem(it)
-            self._list.setItemWidget(it, row)
-
-    def _unbuy_one(self, lot_key: str) -> None:
-        remaining = self._on_unbuy(lot_key)
-        self._populate(remaining)
-
-    def _clear_all(self) -> None:
-        self._on_clear_all()
-        self._populate([])
-
-
 class QtMonitorWindow(QMainWindow):
     """Native PySide6 main window for STALZONE Auction Monitor."""
 
@@ -1718,11 +1560,15 @@ class QtMonitorWindow(QMainWindow):
             wiki_cache_path=self.config_path.parent / "stalzone_wiki_loot.json",
         )
         self.icon_loader.register_icon_paths(self.loot_catalog.icon_paths_map())
+        self.build_catalog = BuildCatalog(
+            listing_path=self.config_path.parent / "listing_ru.json",
+            cache_path=self.config_path.parent / "build_items_cache.json",
+        )
+        self.build_catalog.load_from_disk()
 
         self.deals: list[DealResult] = []
         self._visible_deals: list[DealResult] = []
         self._first_seen_ts: dict[str, float] = {}
-        self._bought_lots: dict[str, DealResult] = {}
         self._deal_widgets: list[_BaseDealItemWidget] = []
 
         self._sort_col = "newest"
@@ -1857,6 +1703,12 @@ class QtMonitorWindow(QMainWindow):
         self._tab_loot.setCheckable(True)
         self._tab_loot.clicked.connect(lambda: self.switch_page("loot"))
         nl.addWidget(self._tab_loot)
+
+        self._tab_builds = QPushButton("🧪 Сборки")
+        self._tab_builds.setObjectName("navTab")
+        self._tab_builds.setCheckable(True)
+        self._tab_builds.clicked.connect(lambda: self.switch_page("builds"))
+        nl.addWidget(self._tab_builds)
 
         self._start_btn = QPushButton("▶ Старт")
         self._start_btn.setObjectName("scanBtn")
@@ -2011,12 +1863,6 @@ class QtMonitorWindow(QMainWindow):
         self._reset_btn.setVisible(False)
         fl.addWidget(self._reset_btn)
 
-        self._bought_btn = QPushButton("Куплено (0)")
-        self._bought_btn.setObjectName("accentBtn")
-        self._bought_btn.setVisible(False)
-        self._bought_btn.clicked.connect(self._open_bought_dialog)
-        fl.addWidget(self._bought_btn)
-
         mp_lay.addWidget(fbar)
 
         # Horizontal splitter: Left (Feed + OrderBook) | Right (Categories & Watchlist Drawer)
@@ -2111,6 +1957,19 @@ class QtMonitorWindow(QMainWindow):
             on_sync_config=lambda save_creds: self._save_config(save_credentials=save_creds),
         )
         self._pages.addWidget(self.loot_page)
+
+        # Build Calculator page
+        self.builds_page = QtBuildCalculatorPage(
+            config=self.config,
+            catalog=self.build_catalog,
+            api=self.api,
+            icon_loader=self.icon_loader,
+            data_dir=data_dir,
+            on_status=self._set_status_safe,
+            on_ensure_credentials=self._ensure_prod_credentials,
+            on_open_in_market=self.open_item_in_market,
+        )
+        self._pages.addWidget(self.builds_page)
 
         # 3. Footer
         footer = QFrame()
@@ -2381,9 +2240,18 @@ class QtMonitorWindow(QMainWindow):
             self.config.sound_enabled = snd_chk.isChecked()
             self._save_config(save_credentials=False)
             self.monitor.update_config(self.config)
+            if not self.monitor.is_running:
+                self.api.configure(
+                    mode=self.config.mode,
+                    client_id=self.config.client_id,
+                    client_secret=self.config.client_secret,
+                    bearer_token=self.config.bearer_token,
+                    speed=self.config.speed,
+                )
             if self.config.mode != prev_mode:
                 self.market_page.on_context_changed()
             self.loot_page.on_context_changed()
+            self.builds_page.on_context_changed()
             self._render_deals()
 
         mode_cb.currentIndexChanged.connect(_apply)
@@ -2415,11 +2283,14 @@ class QtMonitorWindow(QMainWindow):
         self.config.region = region
         self._sync_ui_from_config()
         if region != prev:
-            self.catalog.apply_exclusions(self.cache.get_excluded_ids(region=region))
+            excl = self.cache.get_excluded_ids(region=region)
+            self.catalog.apply_exclusions(excl)
+            self.loot_catalog.apply_exclusions(excl)
             self._refresh_category_labels()
             self._refresh_watchlist_box()
             self.market_page.on_context_changed()
             self.loot_page.on_context_changed()
+            self.builds_page.on_context_changed()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
 
@@ -2544,15 +2415,17 @@ class QtMonitorWindow(QMainWindow):
         self._status_lbl.setText(msg)
 
     def switch_page(self, page_name: str) -> None:
-        if page_name not in ("monitor", "market", "loot"):
+        if page_name not in ("monitor", "market", "loot", "builds"):
             return
         self._active_page = page_name
         self._tab_monitor.setChecked(page_name == "monitor")
         self._tab_market.setChecked(page_name == "market")
         self._tab_loot.setChecked(page_name == "loot")
+        self._tab_builds.setChecked(page_name == "builds")
         if page_name == "monitor":
             self.market_page.set_active(False)
             self.loot_page.set_active(False)
+            self.builds_page.set_active(False)
             self._pages.setCurrentIndex(0)
             self._snow.set_paused(self.isMinimized())
             if self._deals_render_dirty:
@@ -2561,13 +2434,21 @@ class QtMonitorWindow(QMainWindow):
         elif page_name == "market":
             self._snow.set_paused(True)
             self.loot_page.set_active(False)
+            self.builds_page.set_active(False)
             self._pages.setCurrentIndex(1)
             self.market_page.set_active(True)
+        elif page_name == "loot":
+            self._snow.set_paused(True)
+            self.market_page.set_active(False)
+            self.builds_page.set_active(False)
+            self._pages.setCurrentIndex(2)
+            self.loot_page.set_active(True)
         else:
             self._snow.set_paused(True)
             self.market_page.set_active(False)
-            self._pages.setCurrentIndex(2)
-            self.loot_page.set_active(True)
+            self.loot_page.set_active(False)
+            self._pages.setCurrentIndex(3)
+            self.builds_page.set_active(True)
 
     def open_item_in_market(self, item_id: str, tier: tuple[int, int] | None = None) -> None:
         self.switch_page("market")
@@ -3117,12 +2998,10 @@ class QtMonitorWindow(QMainWindow):
             allowed_upgrades=allowed_u,
             catalog_by_id=self.catalog.by_id,
         )
-        bought_keys = set(self._bought_lots.keys())
         self._visible_deals = [
             d
             for d in filtered
-            if d.lot_key not in bought_keys
-            and d.profit_total >= self.config.min_profit_total
+            if d.profit_total >= self.config.min_profit_total
             and d.reliability_score >= self.config.min_reliability
         ]
 
@@ -3137,8 +3016,6 @@ class QtMonitorWindow(QMainWindow):
             or self.config.min_reliability > 0
         )
         self._reset_btn.setVisible(has_filters)
-        self._bought_btn.setText(f"Куплено ({len(self._bought_lots)})")
-        self._bought_btn.setVisible(len(self._bought_lots) > 0)
         self._filter_bar.updateGeometry()
 
         vp_w = self._scroll.viewport().width()
@@ -3215,9 +3092,7 @@ class QtMonitorWindow(QMainWindow):
 
     def _connect_deal_widget(self, w: _BaseDealItemWidget) -> None:
         w.clicked.connect(self._on_deal_clicked)
-        w.inspect_clicked.connect(self._on_deal_clicked)
         w.double_clicked.connect(self._on_deal_double_clicked)
-        w.buy_clicked.connect(self._on_deal_buy_clicked)
 
     def _on_icon_ready(self, item_id: str) -> None:
         for w in self._deal_widgets:
@@ -3251,24 +3126,6 @@ class QtMonitorWindow(QMainWindow):
     def _on_deal_double_clicked(self, deal: DealResult) -> None:
         QApplication.clipboard().setText(deal.item_name)
         self._status_lbl.setText(f"Скопировано в буфер обмена: {deal.item_name}")
-
-    def _on_deal_buy_clicked(self, deal: DealResult) -> None:
-        self._bought_lots[deal.lot_key] = deal
-        self._render_deals()
-        self._status_lbl.setText(f"Отмечено как купленное: {deal.display_name}")
-
-    def _open_bought_dialog(self) -> None:
-        def _unbuy(lk: str) -> list[DealResult]:
-            self._bought_lots.pop(lk, None)
-            self._render_deals()
-            return list(self._bought_lots.values())
-
-        def _clear() -> None:
-            self._bought_lots.clear()
-            self._render_deals()
-
-        dlg = QtBoughtLotsDialog(self, list(self._bought_lots.values()), _unbuy, _clear)
-        dlg.exec()
 
     # --- Order Book Inspector ---
 
@@ -3612,9 +3469,12 @@ class QtMonitorWindow(QMainWindow):
         self._ob_stop_event.set()
         self.market_page.shutdown()
         self.loot_page.shutdown()
+        self.builds_page.shutdown()
         self.icon_loader.shutdown()
         self._sync_config_from_ui()
         self.monitor.stop()
+        if hasattr(self.api, "close"):
+            self.api.close()
         self.cache.save()
 
     def _restart_for_update(self) -> None:

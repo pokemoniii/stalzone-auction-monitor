@@ -232,10 +232,47 @@ class StalzoneApiClient:
             burst=preset["burst"],
         )
 
-        self.session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=48, pool_maxsize=48)
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
+        self._custom_session: requests.Session | None = None
+        self._thread_local = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._all_sessions: list[requests.Session] = []
+
+    def _get_session(self) -> requests.Session:
+        if self._custom_session is not None:
+            return self._custom_session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            self._thread_local.session = sess
+            with self._sessions_lock:
+                self._all_sessions.append(sess)
+        return sess
+
+    @property
+    def session(self) -> requests.Session:
+        return self._get_session()
+
+    @session.setter
+    def session(self, value: requests.Session) -> None:
+        self._custom_session = value
+
+    def close(self) -> None:
+        with self._sessions_lock:
+            sessions = list(self._all_sessions)
+            self._all_sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        if self._custom_session is not None:
+            try:
+                self._custom_session.close()
+            except Exception:
+                pass
 
     @property
     def base_url(self) -> str:
@@ -281,20 +318,27 @@ class StalzoneApiClient:
                     "Не заданы Client ID / Client Secret (или Bearer Token) для Prod API."
                 )
 
-            resp = self.session.post(
-                OAUTH_TOKEN_URL,
-                data={
-                    "grant_type": "client_credentials",
-                    "client_id": self.client_id,
-                    "client_secret": self.client_secret,
-                    "scope": "",
-                },
-                timeout=12,
-            )
-            if resp.status_code in (400, 401, 403):
-                raise ApiAuthError(f"Ошибка авторизации OAuth ({resp.status_code}): {resp.text[:200]}")
-            resp.raise_for_status()
-            payload = resp.json()
+            try:
+                resp = self._get_session().post(
+                    OAUTH_TOKEN_URL,
+                    data={
+                        "grant_type": "client_credentials",
+                        "client_id": self.client_id,
+                        "client_secret": self.client_secret,
+                        "scope": "",
+                    },
+                    timeout=12,
+                )
+                if resp.status_code in (400, 401, 403):
+                    raise ApiAuthError(f"Ошибка авторизации OAuth ({resp.status_code}): {resp.text[:200]}")
+                resp.raise_for_status()
+                payload = resp.json()
+            except ApiAuthError:
+                raise
+            except requests.RequestException as exc:
+                raise ApiError(f"Сетевая ошибка OAuth: {exc}") from exc
+            except ValueError as exc:
+                raise ApiError(f"Некорректный ответ OAuth: {exc}") from exc
             token = payload.get("access_token", "")
             if not token:
                 raise ApiAuthError("Сервер OAuth не вернул access_token.")
@@ -317,16 +361,18 @@ class StalzoneApiClient:
             if stop_event is not None and stop_event.is_set():
                 return {}
 
-            token = self._get_token()
-            url = f"{self.base_url}{path}"
             try:
-                resp = self.session.get(
+                token = self._get_token()
+                url = f"{self.base_url}{path}"
+                resp = self._get_session().get(
                     url,
                     headers={"Authorization": f"Bearer {token}"},
                     params=params,
                     timeout=timeout,
                 )
-            except requests.RequestException as exc:
+            except ApiAuthError:
+                raise
+            except (requests.RequestException, ApiError) as exc:
                 if stop_event is not None and stop_event.is_set():
                     return {}
                 if attempt < 2:
@@ -337,6 +383,8 @@ class StalzoneApiClient:
                     else:
                         time.sleep(delay)
                     continue
+                if isinstance(exc, ApiError):
+                    raise
                 raise ApiError(f"Сетевая ошибка API: {exc}") from exc
 
             rem_hdr = resp.headers.get("X-RateLimit-Remaining")
@@ -364,8 +412,20 @@ class StalzoneApiClient:
             self.limiter.on_headers(rem_val, rst_val, lim_val, server_time=server_ts)
 
             if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    if attempt < 2:
+                        delay = 0.35 * (attempt + 1)
+                        if stop_event is not None:
+                            if stop_event.wait(delay):
+                                return {}
+                        else:
+                            time.sleep(delay)
+                        continue
+                    raise ApiError(f"Некорректный JSON от API: {exc}") from exc
                 self.limiter.on_success()
-                return resp.json()
+                return data
 
             if resp.status_code == 429:
                 ra = resp.headers.get("Retry-After")

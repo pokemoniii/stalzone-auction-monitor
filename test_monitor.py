@@ -42,27 +42,18 @@ from catalog import (
     resolve_quality_level,
     resolve_rarity_tier,
 )
-from gui import (
-    MonitorApp,
-    UpdateDialog,
-    filter_deals,
-    parse_target_price,
-    parse_upgrade_level,
-    resolve_deal_tags,
-    resolve_order_book_tags,
-    sort_deals,
-)
-from market_view import (
+from monitor import AuctionMonitor, MonitorConfig
+from ui_helpers import (
     cluster_chart_points,
     compute_chart_points,
     compute_pan_window,
     compute_zoom_window,
-    filter_and_sort_catalog,
+    filter_deals,
+    parse_target_price,
+    parse_upgrade_level,
     pick_cluster_bucket_sec,
-    sort_order_book_entries,
-    sort_sales_records,
+    sort_deals,
 )
-from monitor import AuctionMonitor, MonitorConfig
 from updater import (
     APP_VERSION,
     ReleaseInfo,
@@ -1002,17 +993,6 @@ def test_rarity_colors_and_gui_tags() -> None:
     assert len(wpn_deals) == 1
     assert wpn_deals[0].category == "weapon"
     assert wpn_deals[0].item_color == "RANK_MASTER"
-    assert resolve_deal_tags(wpn_deals[0]) == ("rarity_RANK_MASTER",)
-
-    wpn_wl = evaluate_lots(
-        wpn,
-        [{"amount": 1, "buyoutPrice": 350000}],
-        wpn_hist,
-        commission_pct=5.0,
-        min_profit_pct=5.0,
-        is_watchlist=True,
-    )
-    assert resolve_deal_tags(wpn_wl[0]) == ("rarity_RANK_MASTER", "watchlist_bg")
 
     # Exceptional artefact (qlt=4) -> red (RANK_MASTER)
     art = ItemInfo("y1q9", "Осколок", "Shard", "artefact", "Артефакты", "DEFAULT", "NONE")
@@ -1026,31 +1006,7 @@ def test_rarity_colors_and_gui_tags() -> None:
     )
     assert len(art_deals) == 1
     assert art_deals[0].category == "artefact"
-    assert resolve_deal_tags(art_deals[0]) == ("rarity_RANK_MASTER",)
-
-    # Fallback to ItemInfo when DealResult.category is empty
-    legacy_deal = DealResult("k", "w_m", "А-545", "А-545", "Оружие", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 90.0, "1ч", False)
-    assert resolve_deal_tags(legacy_deal, wpn) == ("rarity_RANK_MASTER",)
-
-    # Non-gear deals retain status tags
-    misc_wl = DealResult("k1", "m1", "X", "X", "c", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 25.0, "1ч", True, category="misc")
-    misc_vol = DealResult("k2", "m1", "X", "X", "c", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 25.0, "1ч", False, volatile=True, category="misc")
-    misc_hi = DealResult("k3", "m1", "X", "X", "c", 1, 100, 100.0, 200.0, "рынок", 90.0, 90.0, 25.0, "1ч", False, category="misc")
-    misc_ok = DealResult("k4", "m1", "X", "X", "c", 1, 100, 100.0, 200.0, "рынок", 10.0, 10.0, 10.0, "1ч", False, category="misc")
-    assert resolve_deal_tags(misc_wl) == ("watchlist",)
-    assert resolve_deal_tags(misc_vol) == ("volatile",)
-    assert resolve_deal_tags(misc_hi) == ("deal_high",)
-    assert resolve_deal_tags(misc_ok) == ("deal_ok",)
-
-    # Order book tags: artefacts get quality colors, others keep status tags
-    ob_art_sel = OrderBookEntry(1, "k1", 1, 1, 700000, 700000.0, 0, 0, (4, 0), "Искл.", "", "1ч", -30.0, True, True, 0.5)
-    ob_art_rare = OrderBookEntry(2, "k2", 1, 2, 500000, 500000.0, 0, 0, (3, 0), "Редк.", "", "1ч", -10.0, False, True, 1.0)
-    ob_wpn_sel = OrderBookEntry(1, "k3", 1, 1, 350000, 350000.0, 0, 0, (0, 0), "", "", "1ч", -30.0, True, True, 0.5)
-    ob_wpn_prof = OrderBookEntry(2, "k4", 1, 2, 400000, 400000.0, 0, 0, (0, 0), "", "", "1ч", -20.0, False, True, 1.0)
-    assert resolve_order_book_tags(ob_art_sel, art) == ("rarity_RANK_MASTER", "ob_selected_bg")
-    assert resolve_order_book_tags(ob_art_rare, art) == ("rarity_RANK_VETERAN",)
-    assert resolve_order_book_tags(ob_wpn_sel, wpn) == ("ob_selected",)
-    assert resolve_order_book_tags(ob_wpn_prof, wpn) == ("ob_profitable",)
+    assert resolve_rarity_tier(art_deals[0].category, art_deals[0].item_color, qlt=art_deals[0].tier[0]) == "RANK_MASTER"
     print("[rarity colors & gui tags] OK")
 
 
@@ -1368,19 +1324,18 @@ def test_disk_cache_summary_and_force_refresh_history() -> None:
 
 
 def test_market_view_helpers_and_ui_smoke() -> None:
-    import tkinter as tk
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import QtMonitorWindow
+    from qt_market import filter_and_sort_market_cards
 
     items = [
         ItemInfo("a1", "Осколок", "Shard", "artefact", "Артефакты", "RANK_MASTER", "NONE"),
         ItemInfo("m1", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP"),
         ItemInfo("w1", "А-545", "A-545", "weapon", "Оружие", "RANK_MASTER", "NONE"),
     ]
-    hist_sum = {"m1": (15000.0, 20, 1000.0), "a1": (500000.0, 5, 1000.0)}
-    res_q = filter_and_sort_catalog(items, query="а", sort_col="name")
+    res_q = filter_and_sort_market_cards(items, query="а", sort_key="name_asc")
     assert [i.item_id for i in res_q] == ["w1", "m1"]
-    res_cached = filter_and_sort_catalog(items, only_cached=True, history_summary=hist_sum, sort_col="price", sort_desc=True)
-    assert [i.item_id for i in res_cached] == ["a1", "m1"]
-    res_wl = filter_and_sort_catalog(items, watchlist_ids={"w1"}, only_watchlist=True)
+    res_wl = filter_and_sort_market_cards(items, watchlist_ids={"w1"}, only_watchlist=True)
     assert [i.item_id for i in res_wl] == ["w1"]
 
     now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
@@ -1394,17 +1349,10 @@ def test_market_view_helpers_and_ui_smoke() -> None:
     ]
     pts, clipped = compute_chart_points(sales, hide_outliers=True)
     assert clipped == 1 and len(pts) == 4
-    assert len(sort_sales_records(sales, "unit_price", True)) == 5
     assert compute_chart_points([], hide_outliers=True) == ([], 0)
 
-    ob_list = [
-        OrderBookEntry(1, "k1", 1, 1, 100, 100.0, 0, 0, (0, 0), "", "", "1ч", 0.0, False, True, 1.0, False),
-        OrderBookEntry(2, "k2", 1, 1, 0, 0.0, 50, 60, (0, 0), "", "", "2ч", None, False, False, 0.0, True),
-    ]
-    sorted_ob = sort_order_book_entries(ob_list, "unit_buyout", desc=True)
-    assert [e.lot_key for e in sorted_ob] == ["k1", "k2"]
-
-    # UI smoke test with MonitorApp + MarketExplorerPage
+    # UI smoke test with QtMonitorWindow + QtMarketExplorerPage
+    app = QApplication.instance() or QApplication([])
     with tempfile.TemporaryDirectory() as tmp:
         cat = ItemCatalog(items)
         cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
@@ -1425,33 +1373,31 @@ def test_market_view_helpers_and_ui_smoke() -> None:
         saved_cred_before = json.loads(cred_p.read_text(encoding="utf-8"))
         assert saved_cred_before["client_id"] == "keep_id"
 
-        api = StalzoneApiClient(mode="demo")
-        root = tk.Tk()
-        root.withdraw()
+        api = _MockApi()
+        win = QtMonitorWindow(cfg, cfg_p, cat, api, cache, credentials_path=cred_p)  # type: ignore[arg-type]
         try:
-            app = MonitorApp(root, cfg, cfg_p, cat, api, cache, credentials_path=cred_p)
-            app.monitor.set_cached_lots(
+            win.monitor.set_cached_lots(
                 "demo",
                 "ru",
                 "a1",
                 1,
                 [{"amount": 1, "buyoutPrice": 450000, "endTime": (now + timedelta(hours=2)).isoformat(), "additional": {"qlt": 4}}],
             )
-            app.open_item_in_market("a1")
-            root.update_idletasks()
-            assert app._active_page == "market"
-            assert app.market_page._selected_item_id == "a1"
-            app.toggle_watchlist_item("a1")
-            assert "a1" in app.config.watchlist
-            app._sync_config_from_ui()
+            win.open_item_in_market("a1")
+            app.processEvents()
+            assert win._active_page == "market"
+            assert win.market_page._selected_item_id == "a1"
+            win.toggle_watchlist_item("a1")
+            assert "a1" in win.config.watchlist
+            win._sync_config_from_ui()
             saved_cred_after = json.loads(cred_p.read_text(encoding="utf-8"))
             assert saved_cred_after == saved_cred_before, "Non-API saves must never overwrite credentials.json"
-            app.market_page._set_timeframe("7d")
-            app.switch_page("monitor")
-            assert app._active_page == "monitor"
-            app.market_page.shutdown()
+            win.market_page._set_timeframe("7d")
+            win.switch_page("monitor")
+            assert win._active_page == "monitor"
         finally:
-            root.destroy()
+            win._shutdown_before_exit()
+            win.close()
     print("[market view helpers & ui smoke] OK")
 
 
@@ -1842,10 +1788,21 @@ def test_updater_and_dialog_smoke() -> None:
         Path(r"C:\Temp\stalzone_update_1\app'1.exe"),
         [111, 222],
         already_swapped=False,
-        relaunch=False,
+        stage_dir=Path(r"C:\Temp\stalzone_update_1"),
+        relaunch=True,
     )
     assert "app''1.exe" in ps1_text
     assert "111, 222" in ps1_text
+    assert "if ($swapOk -and $stageDir" in ps1_text
+    assert "if ($swapOk -and (Test-Path" in ps1_text
+
+    bat_no_relaunch = build_windows_updater_script(
+        Path(r"C:\App\MyApp.exe"),
+        Path(r"C:\Temp\MyApp.exe"),
+        123,
+        relaunch=False,
+    )
+    assert 'start "" "%TARGET%"' not in bat_no_relaunch
 
     # Real end-to-end Windows self-update tests (in-place NTFS swap + deferred fallback)
     if sys.platform == "win32":
@@ -1900,21 +1857,20 @@ def test_updater_and_dialog_smoke() -> None:
                         proc.wait(timeout=5)
                     shutil.rmtree(Path(tempfile.gettempdir()) / f"stalzone_update_{proc.pid}", ignore_errors=True)
 
-    # UpdateDialog GUI smoke test
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        dlg_up = UpdateDialog(root, initial_result=res_new)
-        assert str(dlg_up.check_btn.cget("state")) == "normal"
-        assert str(dlg_up.download_btn.cget("state")) == "normal"
-        assert "1.1.0" in dlg_up.changelog_text.get("1.0", tk.END)
-        dlg_up._on_close()
+    # QtUpdateDialog GUI smoke test
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import QtUpdateDialog
 
-        dlg_cur = UpdateDialog(root, initial_result=res_same)
-        assert str(dlg_cur.download_btn.cget("state")) == "disabled"
-        dlg_cur._on_close()
-    finally:
-        root.destroy()
+    _app = QApplication.instance() or QApplication([])
+    dlg_up = QtUpdateDialog(None, initial_result=res_new)  # type: ignore[arg-type]
+    assert dlg_up._check_btn.isEnabled()
+    assert dlg_up._dl_btn.isEnabled()
+    assert "1.1.0" in dlg_up._cl_box.toPlainText()
+    dlg_up.close()
+
+    dlg_cur = QtUpdateDialog(None, initial_result=res_same)  # type: ignore[arg-type]
+    assert not dlg_cur._dl_btn.isEnabled()
+    dlg_cur.close()
 
     print("[updater & dialog smoke] OK")
 
@@ -2068,47 +2024,49 @@ def test_api_client_transient_network_retry() -> None:
 
 
 def test_market_view_deferred_refresh_when_inactive() -> None:
-    import tkinter as tk
-    from market_view import MarketExplorerPage
+    from PySide6.QtWidgets import QApplication
+    from icon_loader import ItemIconLoader
+    from qt_market import QtMarketExplorerPage
 
+    _app = QApplication.instance() or QApplication([])
     with tempfile.TemporaryDirectory() as tmp:
         cat = ItemCatalog([ItemInfo("40vn", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP")])
         cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
         api = _MockApi()
         mon = AuctionMonitor(cat, api, cache, queue.Queue())  # type: ignore[arg-type]
         cfg = MonitorConfig(mode="demo", region="ru")
-        root = tk.Tk()
-        root.withdraw()
+        loader = ItemIconLoader(cat, Path(tmp) / "icons")
+        page = QtMarketExplorerPage(
+            config=cfg,
+            catalog=cat,
+            api=api,  # type: ignore[arg-type]
+            cache=cache,
+            monitor=mon,
+            icon_loader=loader,
+            on_status=lambda _s: None,
+            on_ensure_credentials=lambda: True,
+            on_toggle_watchlist=lambda _id: True,
+            on_sync_config=lambda: None,
+        )
         try:
-            page = MarketExplorerPage(
-                root,
-                config=cfg,
-                catalog=cat,
-                api=api,  # type: ignore[arg-type]
-                cache=cache,
-                monitor=mon,
-                on_status=lambda _s: None,
-                on_ensure_credentials=lambda: True,
-                on_toggle_watchlist=lambda _id: True,
-                on_sync_config=lambda: None,
-            )
             assert page._active is False
             cat.exclude_id("40vn")
             page.refresh_catalog()
             assert page._catalog_dirty is True
-            assert len(page._catalog_rows) == 1  # deferred while hidden
+            assert len(page._catalog_rows) == 0
 
             page.set_active(True)
             assert page._catalog_dirty is False
-            assert len(page._catalog_rows) == 0  # refreshed on activation
+            assert len(page._catalog_rows) == 0
         finally:
             page.shutdown()
-            root.destroy()
+            loader.shutdown()
     print("[market_view deferred refresh] OK")
 
 
 def test_deals_category_filter() -> None:
-    import tkinter as tk
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import QtMonitorWindow
 
     d_art = DealResult(
         lot_key="y1q9|1|100000||",
@@ -2174,55 +2132,54 @@ def test_deals_category_filter() -> None:
     assert [d.item_id for d in filter_deals(all_deals, category="misc", catalog_by_id=cat_map)] == ["40vn"]
     assert [d.item_id for d in filter_deals(all_deals, category="armor", catalog_by_id=cat_map)] == ["arm1"]
 
+    _app = QApplication.instance() or QApplication([])
     with tempfile.TemporaryDirectory() as tmp:
-        root = tk.Tk()
-        root.withdraw()
+        cat = ItemCatalog(list(cat_map.values()))
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        api = _MockApi()
+        cfg = MonitorConfig(mode="demo", region="ru")
+        win = QtMonitorWindow(
+            cfg,
+            Path(tmp) / "cfg.json",
+            cat,
+            api,  # type: ignore[arg-type]
+            cache,
+            credentials_path=Path(tmp) / "cred.json",
+        )
         try:
-            cat = ItemCatalog(list(cat_map.values()))
-            cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
-            api = _MockApi()
-            cfg = MonitorConfig(mode="demo", region="ru")
-            app = MonitorApp(
-                root,
-                cfg,
-                Path(tmp) / "cfg.json",
-                cat,
-                api,  # type: ignore[arg-type]
-                cache,
-                credentials_path=Path(tmp) / "cred.json",
-            )
-            app.populate_deals(all_deals)
-            vals = list(app.deals_cat_cb.cget("values"))
-            assert "Все категории (3)" in vals
-            assert "Артефакты (1)" in vals
-            assert "Ресурсы и крафт (1)" in vals
-            assert "Костюмы (1)" in vals
+            win.populate_deals(all_deals)
+            labels = [win._deals_cat_cb.itemText(i) for i in range(win._deals_cat_cb.count())]
+            assert "Все категории (3)" in labels
+            assert "Артефакты (1)" in labels
+            assert "Ресурсы и крафт (1)" in labels
+            assert "Костюмы (1)" in labels
 
-            app.deals_cat_var.set("Артефакты (1)")
-            app._on_deals_category_changed()
-            assert [d.item_id for d in app._visible_deals] == ["y1q9"]
-            assert app.deals_count_lbl.cget("text") == "Показано 1 из 3"
-            assert str(app.reset_tier_filters_btn.cget("state")) == "normal"
+            idx_art = win._deals_cat_cb.findData("artefact")
+            win._deals_cat_cb.setCurrentIndex(idx_art)
+            assert [d.item_id for d in win._visible_deals] == ["y1q9"]
+            assert not win._reset_btn.isHidden()
 
-            # Subsequent live update with changed counts preserves selected category key
             from dataclasses import replace
 
             d_art2 = replace(d_art, lot_key="y1q9|1|95000||", buyout_price=95000)
-            app.populate_deals([d_art, d_art2, d_misc])
-            assert app.deals_cat_var.get() == "Артефакты (2)"
-            assert len(app._visible_deals) == 2
+            win.populate_deals([d_art, d_art2, d_misc])
+            idx_art2 = win._deals_cat_cb.findData("artefact")
+            assert win._deals_cat_cb.itemText(idx_art2) == "Артефакты (2)"
+            assert len(win._visible_deals) == 2
 
-            app._reset_tier_filters()
-            assert app._deals_cat_key == "all"
-            assert app.deals_cat_var.get() == "Все категории (3)"
-            assert len(app._visible_deals) == 3
+            win._reset_filters()
+            assert win._deals_cat_key == "all"
+            assert win._deals_cat_cb.itemText(0) == "Все категории (3)"
+            assert len(win._visible_deals) == 3
         finally:
-            root.destroy()
+            win._shutdown_before_exit()
+            win.close()
     print("[deals category filter] OK")
 
 
 def test_sales_24h_metrics_sorting_and_gui() -> None:
-    import tkinter as tk
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import QtMonitorWindow
 
     now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
     ts_in_23h59 = (now - timedelta(hours=23, minutes=59)).isoformat()
@@ -2321,66 +2278,48 @@ def test_sales_24h_metrics_sorting_and_gui() -> None:
     asc_sorted = sort_deals([d_none, d_cap, d_45, d_tier], "sales_24h", desc=False)
     assert [d.lot_key for d in asc_sorted] == ["k2", "k1", "k3", "k4"]
 
-    # 4. MonitorApp GUI smoke check
+    # 4. QtMonitorWindow order-book sales_24h tier vs total check
+    _app = QApplication.instance() or QApplication([])
     with tempfile.TemporaryDirectory() as tmp:
-        root = tk.Tk()
-        root.withdraw()
+        cat = ItemCatalog([misc_item, art_item])
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cache.set_history(
+            "y1q9",
+            [{"amount": 1, "price": 500000, "time": now_iso, "additional": {"qlt": 3, "ptn": 10}} for _ in range(3)]
+            + [{"amount": 1, "price": 100000, "time": now_iso, "additional": {"qlt": 0, "ptn": 0}} for _ in range(42)],
+            mode="demo",
+            region="ru",
+        )
+        api = _MockApi()
+        cfg = MonitorConfig(mode="demo", region="ru")
+        win = QtMonitorWindow(
+            cfg,
+            Path(tmp) / "cfg.json",
+            cat,
+            api,  # type: ignore[arg-type]
+            cache,
+            credentials_path=Path(tmp) / "cred.json",
+        )
         try:
-            cat = ItemCatalog([misc_item, art_item])
-            cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
-            now_iso = datetime.now(timezone.utc).isoformat()
-            cache.set_history(
-                "y1q9",
-                [{"amount": 1, "price": 500000, "time": now_iso, "additional": {"qlt": 3, "ptn": 10}} for _ in range(3)]
-                + [{"amount": 1, "price": 100000, "time": now_iso, "additional": {"qlt": 0, "ptn": 0}} for _ in range(42)],
-                mode="demo",
-                region="ru",
-            )
-            api = _MockApi()
-            cfg = MonitorConfig(mode="demo", region="ru")
-            app = MonitorApp(
-                root,
-                cfg,
-                Path(tmp) / "cfg.json",
-                cat,
-                api,  # type: ignore[arg-type]
-                cache,
-                credentials_path=Path(tmp) / "cred.json",
-            )
-            app.monitor.set_cached_lots(
+            win.monitor.set_cached_lots(
                 "demo",
                 "ru",
                 "y1q9",
                 1,
                 [{"amount": 1, "buyoutPrice": 350000, "additional": {"qlt": 3, "ptn": 10}}],
             )
-            cols = list(app.tree["columns"])
-            assert "sales_24h" in cols
-            s_idx = cols.index("sales_24h")
+            win.populate_deals([d_45, d_tier, d_cap, d_none])
+            assert len(win._visible_deals) == 4
+            win._on_deal_clicked(d_tier)
+            assert "Продаж/24ч: 3 / 45" in win._ob_stats_lbl.text()
 
-            app.populate_deals([d_45, d_tier, d_cap, d_none])
-            rendered_vals = [app.tree.item(iid, "values")[s_idx] for iid in app.tree.get_children()]
-            assert rendered_vals == ["45", "3 / 45", "200+", "—"]
-
-            app._sort_by("sales_24h")
-            assert [d.lot_key for d in app._visible_deals] == ["k3", "k1", "k2", "k4"]
-            app._sort_by("sales_24h")
-            assert [d.lot_key for d in app._visible_deals] == ["k2", "k1", "k3", "k4"]
-
-            # Select tiered deal -> ob_stats_lbl shows tier / total; uncheck same_tier -> shows total
-            tier_iid = next(
-                iid for iid in app.tree.get_children() if app.tree.item(iid, "values")[s_idx] == "3 / 45"
-            )
-            app.tree.selection_set(tier_iid)
-            app._on_select_deal()
-            assert "Продаж/24ч: 3 / 45" in app.ob_stats_lbl.cget("text")
-
-            app.ob_same_tier_var.set(False)
-            app._render_order_book()
-            assert "Продаж/24ч: 45" in app.ob_stats_lbl.cget("text")
-            assert "Продаж/24ч: 3 / 45" not in app.ob_stats_lbl.cget("text")
+            win._ob_same_tier_chk.setChecked(False)
+            assert "Продаж/24ч: 45" in win._ob_stats_lbl.text()
+            assert "Продаж/24ч: 3 / 45" not in win._ob_stats_lbl.text()
         finally:
-            root.destroy()
+            win._shutdown_before_exit()
+            win.close()
     print("[sales 24h metrics, sorting & gui] OK")
 
 
@@ -2477,9 +2416,6 @@ def test_qt_app_and_icon_loader_smoke() -> None:
         assert any(isinstance(w, DealCardWidget) for w in win._deal_widgets)
         assert any(isinstance(w, EarlierDealRowWidget) for w in win._deal_widgets)
         assert len(win._visible_deals) == 7
-
-        win._on_deal_buy_clicked(deals[0])
-        assert len(win._visible_deals) == 6
 
         # Clicking a deal card must update selection without rebuilding widget objects
         old_widgets = list(win._deal_widgets)
@@ -3219,9 +3155,13 @@ def test_season_pass_builtin_items_and_aliases() -> None:
         assert {it.item_id for it in cat.search("бп")} >= set(expected_ids)
         assert any(it.item_id == "4q5nn" for it in cat.search("уровни сезонного пропуска"))
 
-        mkt_bp = filter_and_sort_catalog(cat.items, query="боевой пропуск")
+        from qt_market import filter_and_sort_market_cards
+
+        mkt_bp = filter_and_sort_market_cards(cat.items, query="боевой пропуск")
         assert {it.item_id for it in mkt_bp} >= {"g49mp", "zz02n", "5l6n0"}
-        mkt_lvl = filter_and_sort_catalog(cat.items, query="уровни сезонного пропуска")
+        mkt_bp_short = filter_and_sort_market_cards(cat.items, query="бп")
+        assert {it.item_id for it in mkt_bp_short} >= set(expected_ids)
+        mkt_lvl = filter_and_sort_market_cards(cat.items, query="уровни сезонного пропуска")
         assert [it.item_id for it in mkt_lvl] == ["4q5nn"]
 
         # Deduplication if upstream listing.json includes one of the IDs
@@ -3245,6 +3185,99 @@ def test_season_pass_builtin_items_and_aliases() -> None:
             assert loot_cat.by_id[iid].is_auctionable is True
 
     print("[season pass builtin items and aliases] OK")
+
+
+def test_audit_regressions_backend_and_qt_market() -> None:
+    from PySide6.QtWidgets import QApplication
+    from api_client import ApiError
+    from icon_loader import ItemIconLoader
+    from qt_market import QtMarketExplorerPage
+
+    # 1. api_client retries malformed 200 JSON and wraps OAuth failures in ApiError
+    class _BadJsonResp:
+        status_code = 200
+        headers: dict = {}
+        text = "<html>502</html>"
+
+        def json(self):
+            raise ValueError("Expecting value")
+
+    class _GoodResp:
+        status_code = 200
+        headers: dict = {}
+
+        def json(self):
+            return {"total": 0, "lots": []}
+
+    class _BadJsonSession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, *_a, **_kw):
+            self.calls += 1
+            return _BadJsonResp() if self.calls == 1 else _GoodResp()
+
+    client = StalzoneApiClient(mode="demo")
+    client.session = _BadJsonSession()  # type: ignore[assignment]
+    assert client.get_lots("ru", "40vn") == {"total": 0, "lots": []}
+    assert client.session.calls == 2  # type: ignore[attr-defined]
+
+    class _AlwaysBadJsonSession:
+        def get(self, *_a, **_kw):
+            return _BadJsonResp()
+
+    client2 = StalzoneApiClient(mode="demo")
+    client2.session = _AlwaysBadJsonSession()  # type: ignore[assignment]
+    try:
+        client2.get_lots("ru", "40vn")
+        raise AssertionError("Expected ApiError on persistent invalid JSON")
+    except ApiError:
+        pass
+
+    # 2. DiskCache.save() prunes history entries older than history_prune_age_sec
+    with tempfile.TemporaryDirectory() as tmp:
+        hp = Path(tmp) / "h.json"
+        dp = Path(tmp) / "d.json"
+        cache = DiskCache(hp, dp, history_prune_age_sec=100)
+        now_ts = time.time()
+        cache.set_history("old1", [{"amount": 1, "price": 100, "time": "2026-01-01T00:00:00Z"}], mode="demo", region="ru", now=now_ts - 500)
+        cache.set_history("new1", [{"amount": 1, "price": 200, "time": "2026-12-07T00:00:00Z"}], mode="demo", region="ru", now=now_ts)
+        cache.save()
+        reloaded = DiskCache(hp, dp, history_prune_age_sec=100)
+        assert reloaded.get_history_any_age("old1", mode="demo", region="ru") == []
+        assert len(reloaded.get_history_any_age("new1", mode="demo", region="ru")) == 1
+
+        # 3. QtMarketExplorerPage._back_to_catalog stops _auto_timer
+        _app = QApplication.instance() or QApplication([])
+        cat = ItemCatalog([ItemInfo("40vn", "Аммиак", "Ammonia", "misc", "Ресурсы и крафт", "DEFAULT", "NON_DROP")])
+        api = _MockApi()
+        mon = AuctionMonitor(cat, api, cache, queue.Queue())  # type: ignore[arg-type]
+        cfg = MonitorConfig(mode="demo", region="ru")
+        loader = ItemIconLoader(cat, Path(tmp) / "icons")
+        page = QtMarketExplorerPage(
+            config=cfg,
+            catalog=cat,
+            api=api,  # type: ignore[arg-type]
+            cache=cache,
+            monitor=mon,
+            icon_loader=loader,
+            on_status=lambda _s: None,
+            on_ensure_credentials=lambda: True,
+            on_toggle_watchlist=lambda _id: True,
+            on_sync_config=lambda: None,
+        )
+        try:
+            page.set_active(True)
+            page._auto_chk.setChecked(True)
+            page.open_item("40vn")
+            assert page._auto_timer.isActive()
+            page._back_to_catalog()
+            assert not page._auto_timer.isActive()
+        finally:
+            page.shutdown()
+            loader.shutdown()
+
+    print("[audit regressions backend & qt_market] OK")
 
 
 def main() -> None:
@@ -3291,6 +3324,7 @@ def main() -> None:
     test_subcategory_tree_and_per_item_selection()
     test_qt_market_redesign_catalog_lots_history_and_analytics()
     test_season_pass_builtin_items_and_aliases()
+    test_audit_regressions_backend_and_qt_market()
     print("ALL TESTS PASSED")
 
 

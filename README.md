@@ -40,11 +40,13 @@ python main.py
 Запуск модульных тестов:
 ```bash
 python test_monitor.py
+python test_loot.py
+python test_builds.py
 ```
 
 Сборка автономного `.exe` через PyInstaller:
 ```bash
-python -m PyInstaller --noconfirm --clean --onefile --windowed --icon "assets/app_icon.ico" --add-data "CHANGELOG.md;." --add-data "assets/app_icon.ico;assets" --add-data "assets/app_icon.png;assets" --name STALZONE-Auction-Monitor main.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --icon "assets/app_icon.ico" --add-data "CHANGELOG.md;." --add-data "assets/app_icon.ico;assets" --add-data "assets/app_icon.png;assets" --add-data "assets/custom_icons;assets/custom_icons" --exclude-module tkinter --name STALZONE-Auction-Monitor main.py
 ```
 
 ## Лицензия

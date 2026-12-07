@@ -24,11 +24,9 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
-    QBrush,
     QColor,
     QFont,
     QFontMetrics,
-    QIcon,
     QKeySequence,
     QLinearGradient,
     QPainter,
@@ -67,12 +65,12 @@ from analyzer import (
     MAX_UPGRADE_LEVEL,
     MIN_UPGRADE_LEVEL,
     QUALITY_NAMES,
+    TIMEFRAME_HOURS,
     DiskCache,
     ItemAnalytics,
     MarketCardSummary,
     OrderBookEntry,
     SaleRecord,
-    _clean_anomalies,
     _parse_iso_dt,
     _tier_key,
     analyze_item_market,
@@ -82,43 +80,30 @@ from analyzer import (
 )
 from api_client import StalzoneApiClient
 from catalog import (
-    CATEGORY_ORDER,
-    CATEGORY_RU,
+    ITEM_RANK_RU,
+    QUALITY_FULL_NAMES,
+    QUALITY_UI_HEX,
     ItemCatalog,
     ItemInfo,
     get_rarity_hex,
-    resolve_rarity_tier,
+    item_matches_query,
 )
 from icon_loader import ItemIconLoader, make_fallback_pixmap
-from market_view import (
+from monitor import AuctionMonitor, MonitorConfig
+from ui_helpers import (
     AUTO_INTERVAL_OPTIONS,
     CATALOG_ROW_LIMIT,
-    RARITY_FILTER_OPTIONS,
     TIMEFRAME_OPTIONS,
     UPGRADE_LABELS,
     ChartCluster,
-    _fmt_rub,
-    _parse_interval_sec,
-    _parse_upgrade_str,
     cluster_chart_points,
     compute_chart_points,
     compute_pan_window,
     compute_zoom_window,
-    filter_and_sort_catalog,
-    sort_order_book_entries,
-    sort_sales_records,
+    fmt_rub as _fmt_rub,
+    parse_interval_sec as _parse_interval_sec,
+    parse_upgrade_level as _parse_upgrade_str,
 )
-from monitor import AuctionMonitor, MonitorConfig
-
-
-RARITY_UI_HEX: dict[str, str] = {
-    "DEFAULT": "#cbd5e1",
-    "RANK_NEWBIE": "#4ade80",
-    "RANK_STALKER": "#818cf8",
-    "RANK_VETERAN": "#f472b6",
-    "RANK_MASTER": "#f87171",
-    "RANK_LEGEND": "#fbbf24",
-}
 
 
 class FlowLayout(QLayout):
@@ -239,33 +224,6 @@ class _NumericTableItem(QTableWidgetItem):
             return self._sort_val < other._sort_val  # type: ignore[operator]
         return super().__lt__(other)
 
-
-QUALITY_FULL_NAMES: dict[int, str] = {
-    0: "Обычный",
-    1: "Необычный",
-    2: "Особый",
-    3: "Редкий",
-    4: "Исключительный",
-    5: "Легендарный",
-}
-
-QUALITY_UI_HEX: dict[int, str] = {
-    0: "#cbd5e1",
-    1: "#4ade80",
-    2: "#60a5fa",
-    3: "#c084fc",
-    4: "#f87171",
-    5: "#fbbf24",
-}
-
-ITEM_RANK_RU: dict[str, str] = {
-    "DEFAULT": "Обычный",
-    "RANK_NEWBIE": "Новичок",
-    "RANK_STALKER": "Сталкер",
-    "RANK_VETERAN": "Ветеран",
-    "RANK_MASTER": "Мастер",
-    "RANK_LEGEND": "Легенда",
-}
 
 MARKET_CATEGORY_TABS: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("popular", "Популярное", None),
@@ -435,9 +393,8 @@ def filter_and_sort_market_cards(
             continue
         if only_watchlist and it.item_id not in wl:
             continue
-        if q:
-            if q not in it.name_ru.lower() and q not in it.name_en.lower() and q not in it.item_id.lower():
-                continue
+        if q and not item_matches_query(it, q):
+            continue
         filtered.append(it)
 
     if sort_key == "price_asc":
@@ -488,7 +445,15 @@ def filter_and_sort_market_cards(
         tot = s.sales_total if s is not None else 0
         has_24 = 0 if s24 > 0 else (1 if tot > 0 else 2)
         if q:
-            starts = 0 if (it.name_ru.lower().startswith(q) or it.item_id.lower() == q) else 1
+            starts = (
+                0
+                if (
+                    it.name_ru.lower().startswith(q)
+                    or it.item_id.lower() == q
+                    or any(a.lower().startswith(q) for a in it.search_aliases)
+                )
+                else 1
+            )
             return (starts, has_24, -s24, -tot, 0 if it.item_id in wl else 1, it.name_ru.lower())
         wl_pri = 0 if (has_24 == 2 and it.item_id in wl) else 1
         return (has_24, -s24, -tot, wl_pri, 0, it.name_ru.lower())
@@ -2499,7 +2464,7 @@ class QtMarketExplorerPage(QWidget):
                 self.refresh_catalog(force=True)
             if self._selected_item_id and self._detail_signature() != self._last_detail_sig:
                 self._render_item_detail()
-            if self._auto_chk.isChecked():
+            if self._auto_chk.isChecked() and self._page_stack.currentIndex() == 1:
                 self._start_auto_timer()
         else:
             self._auto_timer.stop()
@@ -2602,6 +2567,7 @@ class QtMarketExplorerPage(QWidget):
 
         def _worker() -> None:
             err_msg: str | None = None
+            saved_in_stage1 = ensure_deep_days is None
             try:
                 self.monitor.fetch_item_snapshot(
                     item_id,
@@ -2610,7 +2576,7 @@ class QtMarketExplorerPage(QWidget):
                     stop_event=self._stop_event,
                     fetch_history_if_missing=True,
                     force_refresh_history=force_history,
-                    save_cache=True,
+                    save_cache=saved_in_stage1,
                     merge_history=True,
                 )
             except Exception as exc:
@@ -2640,6 +2606,11 @@ class QtMarketExplorerPage(QWidget):
                         )
                     except Exception as exc:
                         err_msg = str(exc)
+                else:
+                    try:
+                        self.cache.save()
+                    except Exception:
+                        pass
 
             self._refresh_done.emit(req_seq, item_id, err_msg)
 
@@ -2805,6 +2776,8 @@ class QtMarketExplorerPage(QWidget):
         self._cat_model.notify_icon_ready(item_id)
 
     def _back_to_catalog(self) -> None:
+        self._auto_timer.stop()
+        self._auto_cd_lbl.setText("")
         self._lots_drawer.close_drawer()
         self._page_stack.setCurrentIndex(0)
 
@@ -2943,7 +2916,7 @@ class QtMarketExplorerPage(QWidget):
         self._auto_timer.start()
 
     def _on_auto_tick(self) -> None:
-        if not self._active or not self._selected_item_id:
+        if not self._active or not self._selected_item_id or self._page_stack.currentIndex() != 1:
             return
         self._auto_remaining_sec -= 1
         if self._auto_remaining_sec <= 0:
@@ -3007,16 +2980,32 @@ class QtMarketExplorerPage(QWidget):
         eff_allowed_q = allowed_q if has_var_qlt else None
 
         # History tab analytics (uses self._history_period: 24h / 7d / 30d / 90d / 365d)
-        hist_analytics = analyze_item_market(
-            lots,
-            prices,
-            timeframe=self._history_period,
-            only_tier=self._only_tier,
-            allowed_qualities=eff_allowed_q,
-            min_upgrade=min_upg,
-            max_upgrade=max_upg,
-            item=item,
-        )
+        if self._history_period == self._timeframe and eff_allowed_q == allowed_q:
+            hist_sales = analytics.filtered_sales
+            hist_sales_total = analytics.sales_total
+        elif self._timeframe == "all" and eff_allowed_q == allowed_q:
+            hours_hp = TIMEFRAME_HOURS.get(self._history_period)
+            if hours_hp is not None:
+                from datetime import timedelta
+
+                cutoff_hp = datetime.now(timezone.utc) - timedelta(hours=hours_hp)
+                hist_sales = [s for s in analytics.filtered_sales if s.dt_utc is not None and s.dt_utc >= cutoff_hp]
+            else:
+                hist_sales = analytics.filtered_sales
+            hist_sales_total = analytics.sales_total
+        else:
+            hist_analytics = analyze_item_market(
+                lots,
+                prices,
+                timeframe=self._history_period,
+                only_tier=self._only_tier,
+                allowed_qualities=eff_allowed_q,
+                min_upgrade=min_upg,
+                max_upgrade=max_upg,
+                item=item,
+            )
+            hist_sales = hist_analytics.filtered_sales
+            hist_sales_total = hist_analytics.sales_total
 
         if self._only_tier is not None:
             t_lbl = format_tier_label(self._only_tier, is_artefact=analytics.has_artefact_qualities)
@@ -3192,8 +3181,8 @@ class QtMarketExplorerPage(QWidget):
             self._lots_table.setUpdatesEnabled(True)
 
         # --- Sub-tab 2: История (Image 6) ---
-        shown_sales = hist_analytics.filtered_sales[:500]
-        if not shown_sales and (hist_analytics.sales_total > 0 or analytics.sales_total > 0):
+        shown_sales = hist_sales[:500]
+        if not shown_sales and (hist_sales_total > 0 or analytics.sales_total > 0):
             period_lbl = dict(HISTORY_PERIOD_OPTIONS).get(self._history_period, self._history_period)
             if eff_allowed_q is not None:
                 q_lbl = QUALITY_FULL_NAMES.get(next(iter(eff_allowed_q)), "")
@@ -3203,7 +3192,7 @@ class QtMarketExplorerPage(QWidget):
             else:
                 self._hist_empty_lbl.setText(
                     f"Нет продаж за выбранный период ({period_lbl}). "
-                    f"Всего в истории: {hist_analytics.sales_total} — выберите 7д, 30д, 90д или 365д."
+                    f"Всего в истории: {hist_sales_total} — выберите 7д, 30д, 90д или 365д."
                 )
             self._hist_empty_lbl.show()
         else:

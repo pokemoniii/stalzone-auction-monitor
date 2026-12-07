@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import sys
 import threading
 import time
 import requests
@@ -122,6 +123,56 @@ RARITY_HEX_COLORS = {
     "RANK_MASTER": "#FF5252",
     "RANK_LEGEND": "#FFD43B",
 }
+
+QUALITY_FULL_NAMES: dict[int, str] = {
+    0: "Обычный",
+    1: "Необычный",
+    2: "Особый",
+    3: "Редкий",
+    4: "Исключительный",
+    5: "Легендарный",
+}
+
+RARITY_FULL_RU: dict[str, str] = {
+    rank: QUALITY_FULL_NAMES[qlt] for qlt, rank in QLT_TO_RANK.items()
+}
+
+ITEM_RANK_RU: dict[str, str] = {
+    "DEFAULT": "Обычный",
+    "RANK_NEWBIE": "Новичок",
+    "RANK_STALKER": "Сталкер",
+    "RANK_VETERAN": "Ветеран",
+    "RANK_MASTER": "Мастер",
+    "RANK_LEGEND": "Легенда",
+}
+
+QUALITY_UI_HEX: dict[int, str] = {
+    0: "#cbd5e1",
+    1: "#4ade80",
+    2: "#60a5fa",
+    3: "#c084fc",
+    4: "#f87171",
+    5: "#fbbf24",
+}
+
+
+def resolve_local_asset_path(rel_path: str) -> Path | None:
+    """Resolve a bundled relative asset path in PyInstaller _MEIPASS, source dir, or exe dir."""
+    if not rel_path or rel_path.startswith(("http://", "https://", "/")):
+        return None
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / rel_path)
+    candidates.append(Path(__file__).resolve().parent / rel_path)
+    candidates.append(Path(sys.executable).resolve().parent / rel_path)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
 
 
 def resolve_rarity_tier(

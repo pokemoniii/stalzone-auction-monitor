@@ -1389,6 +1389,7 @@ class DiskCache:
         history_ttl_sec: int = 14400,
         dead_ttl_sec: int = 7200,
         non_auction_path: str | Path | None = None,
+        history_prune_age_sec: int = 30 * 86400,
     ) -> None:
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -1399,6 +1400,7 @@ class DiskCache:
         )
         self.history_ttl_sec = history_ttl_sec
         self.dead_ttl_sec = dead_ttl_sec
+        self.history_prune_age_sec = history_prune_age_sec
         self._history_dirty = False
         self._dead_dirty = False
         self._na_dirty = False
@@ -1932,6 +1934,24 @@ class DiskCache:
             dead_payload = None
             na_payload = None
             with self._lock:
+                if self.history_prune_age_sec > 0 and self._history:
+                    cutoff_ts = time.time() - self.history_prune_age_sec
+                    stale_keys = []
+                    for hk, rec in self._history.items():
+                        if isinstance(rec, dict):
+                            try:
+                                rts = float(rec.get("ts") or 0.0)
+                            except (TypeError, ValueError):
+                                rts = 0.0
+                            if 1_000_000_000.0 < rts < cutoff_ts:
+                                stale_keys.append(hk)
+                    if stale_keys:
+                        for sk in stale_keys:
+                            self._history.pop(sk, None)
+                            self._summary_cache.pop(sk, None)
+                            self._card_summary_cache.pop(sk, None)
+                        self._history_dirty = True
+                        self._history_version += 1
                 if force or self._history_dirty:
                     hist_payload = {"_schema": self.SCHEMA_VERSION, "entries": dict(self._history)}
                     self._history_dirty = False

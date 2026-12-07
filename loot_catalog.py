@@ -32,23 +32,6 @@ LOOT_CATEGORY_RU = {
     "barter": "Бартер (споты)",
 }
 
-LOOT_PRIORITY_CATEGORIES: tuple[str, ...] = (
-    "artefact",
-    "trash",
-    "barter",
-    "misc",
-    "supply",
-    "bullet",
-    "grenade",
-    "attachment",
-    "containers",
-    "backpacks",
-    "device",
-    "other",
-    "weapon",
-    "armor",
-)
-
 CORE_LOOT_CATEGORIES: tuple[str, ...] = (
     "artefact",
     "trash",
@@ -386,6 +369,18 @@ class LootCatalog:
                 self._rebuild_name_maps()
         return added
 
+    def apply_exclusions(self, excluded_ids: set[str]) -> None:
+        """Recompute auctionability flags when the active region's excluded IDs change."""
+        excl = set(excluded_ids or ())
+        with self._lock:
+            for it in self.items:
+                if it.is_personal or it.category in ("trash", "barter") or it.item_id == "custom_bezoar":
+                    it.is_auctionable = False
+                elif it.data_path.startswith("wiki:") and it.category != "misc":
+                    it.is_auctionable = False
+                else:
+                    it.is_auctionable = (it.item_id not in KNOWN_NON_AUCTION_IDS) and (it.item_id not in excl)
+
     @classmethod
     def from_item_catalog(cls, catalog: ItemCatalog) -> "LootCatalog":
         converted = [
@@ -670,9 +665,21 @@ class VendorPriceCache:
         if not missing:
             return results
 
-        session = requests.Session()
+        thread_local = threading.local()
+        sessions: list[requests.Session] = []
+        sess_lock = threading.Lock()
+
+        def _get_sess() -> requests.Session:
+            s = getattr(thread_local, "session", None)
+            if s is None:
+                s = requests.Session()
+                thread_local.session = s
+                with sess_lock:
+                    sessions.append(s)
+            return s
 
         def _fetch_one(it: LootItemInfo) -> tuple[str, float | None, float | None]:
+            session = _get_sess()
             if it.data_path.startswith("wiki:"):
                 wiki_id = it.data_path[5:]
                 try:
@@ -720,10 +727,11 @@ class VendorPriceCache:
                     eff_wt = wt if wt is not None else (known[1] if known else None)
                     results[item_id] = (eff_bp, eff_wt)
         finally:
-            try:
-                session.close()
-            except Exception:
-                pass
+            for s in sessions:
+                try:
+                    s.close()
+                except Exception:
+                    pass
             self.save()
 
         return results
