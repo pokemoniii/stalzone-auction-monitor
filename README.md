@@ -42,6 +42,7 @@ python main.py
 python test_monitor.py
 python test_loot.py
 python test_builds.py
+python test_buyout.py
 ```
 
 Сборка автономного `.exe` через PyInstaller:

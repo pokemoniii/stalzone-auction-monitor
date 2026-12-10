@@ -20,7 +20,7 @@ try:
 except ImportError:  # pragma: no cover
     winsound = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -113,6 +114,7 @@ from build_catalog import BuildCatalog
 from loot_catalog import LootCatalog
 from monitor import AuctionMonitor, MonitorConfig
 from qt_builds import QtBuildCalculatorPage
+from qt_buyout import QtBuyoutCalculatorPage
 from qt_loot import QtLootCalculatorPage
 from qt_market import FlowLayout, QtMarketExplorerPage, make_inline_group
 from updater import (
@@ -1710,6 +1712,12 @@ class QtMonitorWindow(QMainWindow):
         self._tab_builds.clicked.connect(lambda: self.switch_page("builds"))
         nl.addWidget(self._tab_builds)
 
+        self._tab_buyout = QPushButton("💰 Скупка")
+        self._tab_buyout.setObjectName("navTab")
+        self._tab_buyout.setCheckable(True)
+        self._tab_buyout.clicked.connect(lambda: self.switch_page("buyout"))
+        nl.addWidget(self._tab_buyout)
+
         self._start_btn = QPushButton("▶ Старт")
         self._start_btn.setObjectName("scanBtn")
         self._start_btn.setProperty("running", "false")
@@ -1971,6 +1979,21 @@ class QtMonitorWindow(QMainWindow):
         )
         self._pages.addWidget(self.builds_page)
 
+        # Buyout Calculator & Chat Price-List page
+        self.buyout_page = QtBuyoutCalculatorPage(
+            config=self.config,
+            catalog=self.catalog,
+            api=self.api,
+            cache=self.cache,
+            monitor=self.monitor,
+            icon_loader=self.icon_loader,
+            data_dir=data_dir,
+            on_status=self._set_status_safe,
+            on_ensure_credentials=self._ensure_prod_credentials,
+            on_open_in_market=self.open_item_in_market,
+        )
+        self._pages.addWidget(self.buyout_page)
+
         # 3. Footer
         footer = QFrame()
         footer.setObjectName("statusFooter")
@@ -2164,15 +2187,21 @@ class QtMonitorWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switch_page("monitor"))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.switch_page("market"))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.switch_page("loot"))
+        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.switch_page("builds"))
+        QShortcut(QKeySequence("Ctrl+5"), self, activated=lambda: self.switch_page("buyout"))
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self._on_ctrl_v)
         QShortcut(
             QKeySequence("F5"),
             self,
-            activated=lambda: self.market_page.refresh_selected(force_history=True)
-            if self._active_page == "market"
-            else None,
+            activated=self._on_f5_refresh,
         )
         QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
+
+    def _on_f5_refresh(self) -> None:
+        if self._active_page == "market":
+            self.market_page.refresh_selected(force_history=True)
+        elif self._active_page == "buyout":
+            self.buyout_page._start_fetch_prices(force_refresh=True)
 
     def _on_ctrl_v(self) -> None:
         if self._active_page != "loot":
@@ -2252,6 +2281,7 @@ class QtMonitorWindow(QMainWindow):
                 self.market_page.on_context_changed()
             self.loot_page.on_context_changed()
             self.builds_page.on_context_changed()
+            self.buyout_page.on_context_changed()
             self._render_deals()
 
         mode_cb.currentIndexChanged.connect(_apply)
@@ -2291,6 +2321,7 @@ class QtMonitorWindow(QMainWindow):
             self.market_page.on_context_changed()
             self.loot_page.on_context_changed()
             self.builds_page.on_context_changed()
+            self.buyout_page.on_context_changed()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
 
@@ -2415,17 +2446,20 @@ class QtMonitorWindow(QMainWindow):
         self._status_lbl.setText(msg)
 
     def switch_page(self, page_name: str) -> None:
-        if page_name not in ("monitor", "market", "loot", "builds"):
+        if page_name not in ("monitor", "market", "loot", "builds", "buyout"):
             return
         self._active_page = page_name
         self._tab_monitor.setChecked(page_name == "monitor")
         self._tab_market.setChecked(page_name == "market")
         self._tab_loot.setChecked(page_name == "loot")
         self._tab_builds.setChecked(page_name == "builds")
+        self._tab_buyout.setChecked(page_name == "buyout")
+        prev_idx = self._pages.currentIndex()
         if page_name == "monitor":
             self.market_page.set_active(False)
             self.loot_page.set_active(False)
             self.builds_page.set_active(False)
+            self.buyout_page.set_active(False)
             self._pages.setCurrentIndex(0)
             self._snow.set_paused(self.isMinimized())
             if self._deals_render_dirty:
@@ -2435,20 +2469,63 @@ class QtMonitorWindow(QMainWindow):
             self._snow.set_paused(True)
             self.loot_page.set_active(False)
             self.builds_page.set_active(False)
+            self.buyout_page.set_active(False)
             self._pages.setCurrentIndex(1)
             self.market_page.set_active(True)
         elif page_name == "loot":
             self._snow.set_paused(True)
             self.market_page.set_active(False)
             self.builds_page.set_active(False)
+            self.buyout_page.set_active(False)
             self._pages.setCurrentIndex(2)
             self.loot_page.set_active(True)
+        elif page_name == "builds":
+            self._snow.set_paused(True)
+            self.market_page.set_active(False)
+            self.loot_page.set_active(False)
+            self.buyout_page.set_active(False)
+            self._pages.setCurrentIndex(3)
+            self.builds_page.set_active(True)
         else:
             self._snow.set_paused(True)
             self.market_page.set_active(False)
             self.loot_page.set_active(False)
-            self._pages.setCurrentIndex(3)
-            self.builds_page.set_active(True)
+            self.builds_page.set_active(False)
+            self._pages.setCurrentIndex(4)
+            self.buyout_page.set_active(True)
+
+        if self._pages.currentIndex() != prev_idx:
+            self._animate_page_enter(self._pages.currentWidget())
+
+    def _animate_page_enter(self, widget: QWidget | None) -> None:
+        """Fast, gentle 120ms opacity settle on tab switch; cleans up effect immediately."""
+        if widget is None or os.environ.get("QT_QPA_PLATFORM") == "offscreen" or not self.isVisible():
+            return
+        prev = getattr(widget, "_page_fade_anim", None)
+        if prev is not None:
+            try:
+                prev.stop()
+            except RuntimeError:
+                pass
+        eff = QGraphicsOpacityEffect(widget)
+        eff.setOpacity(0.84)
+        widget.setGraphicsEffect(eff)
+        anim = QPropertyAnimation(eff, b"opacity", widget)
+        anim.setDuration(120)
+        anim.setStartValue(0.84)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def _cleanup() -> None:
+            try:
+                if widget.graphicsEffect() is eff:
+                    widget.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+
+        anim.finished.connect(_cleanup)
+        widget._page_fade_anim = anim  # type: ignore[attr-defined]
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
 
     def open_item_in_market(self, item_id: str, tier: tuple[int, int] | None = None) -> None:
         self.switch_page("market")
@@ -3470,6 +3547,7 @@ class QtMonitorWindow(QMainWindow):
         self.market_page.shutdown()
         self.loot_page.shutdown()
         self.builds_page.shutdown()
+        self.buyout_page.shutdown()
         self.icon_loader.shutdown()
         self._sync_config_from_ui()
         self.monitor.stop()
