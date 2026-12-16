@@ -331,13 +331,18 @@ class AuctionMonitor:
         self._lots_cache: dict[tuple[str, str, str], tuple[float, int, list[dict]]] = {}
         self._save_lock = threading.Lock()
         self._save_in_progress = False
+        self._last_cache_save_mono = 0.0
         self._newly_classified_count = 0
 
-    def _save_cache_async(self) -> None:
+    def _save_cache_async(self, *, min_interval_sec: float = 60.0) -> None:
+        now_mono = time.monotonic()
         with self._save_lock:
             if self._save_in_progress:
                 return
+            if min_interval_sec > 0.0 and self._last_cache_save_mono > 0.0 and (now_mono - self._last_cache_save_mono) < min_interval_sec:
+                return
             self._save_in_progress = True
+            self._last_cache_save_mono = now_mono
 
         def _worker() -> None:
             try:
@@ -1463,7 +1468,7 @@ class AuctionMonitor:
 
                     _flush_deals_if_dirty(now)
 
-                    if now - last_ui_push >= 0.12 or checked == total:
+                    if now - last_ui_push >= 0.15 or checked == total:
                         last_ui_push = now
                         total_active = sum(len(v) for v in deals_by_item.values())
                         self.event_queue.put(

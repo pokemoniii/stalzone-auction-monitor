@@ -643,7 +643,7 @@ class BuildCatalog:
                             continue
                     return (item_id, None, False)
 
-                with ThreadPoolExecutor(max_workers=12) as pool:
+                with ThreadPoolExecutor(max_workers=6) as pool:
                     futures = [pool.submit(_fetch_one, iid, dp, ic) for (iid, dp, ic) in pending]
                     for fut in as_completed(futures):
                         if stop_event is not None and stop_event.is_set():

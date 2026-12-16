@@ -4,6 +4,7 @@ from collections import deque
 from email.utils import parsedate_to_datetime
 import threading
 import time
+from urllib.parse import quote
 import requests
 from requests.adapters import HTTPAdapter
 
@@ -41,6 +42,18 @@ class ApiError(Exception):
 
 class ApiAuthError(ApiError):
     """Authentication / missing credentials error."""
+
+
+class ApiNotFoundError(ApiError):
+    """Resource (player / clan) not found (HTTP 404)."""
+
+
+class ApiPrivateProfileError(ApiError):
+    """Player profile is hidden by privacy settings."""
+
+
+class ApiRateLimitError(ApiError):
+    """API rate limit exceeded (HTTP 429)."""
 
 
 class AdaptiveRateLimiter:
@@ -115,7 +128,7 @@ class AdaptiveRateLimiter:
                         return
                     wait_sec = (1.0 - self.tokens) / eff_rps
 
-            wait_sec = max(0.005, min(wait_sec, 0.4))
+            wait_sec = max(0.008, min(wait_sec, 0.4))
             if stop_event is not None:
                 if stop_event.wait(wait_sec):
                     return
@@ -353,6 +366,10 @@ class StalzoneApiClient:
         params: dict | None = None,
         stop_event: threading.Event | None = None,
         timeout: float | tuple[float, float] = (4.0, 8.0),
+        *,
+        raise_on_404: bool = False,
+        not_found_msg: str = "Ресурс не найден (404).",
+        check_private_403: bool = False,
     ) -> dict:
         for attempt in range(3):
             if stop_event is not None and stop_event.is_set():
@@ -436,9 +453,17 @@ class StalzoneApiClient:
                 self.limiter.on_rate_limit(ra_val)
                 if attempt < 2:
                     continue
-                raise ApiError("Превышен лимит запросов API (429 Too Many Requests).")
+                raise ApiRateLimitError("Превышен лимит запросов API (429 Too Many Requests).")
 
             if resp.status_code in (401, 403):
+                body_low = (resp.text or "").lower()
+                if (
+                    resp.status_code == 403
+                    and check_private_403
+                    and any(tok in body_low for tok in ("private", "hidden", "privacy", "скрыт", "приват"))
+                ):
+                    self.limiter.on_success()
+                    raise ApiPrivateProfileError("Профиль игрока скрыт настройками приватности.")
                 with self._auth_lock:
                     if self._cached_token == token:
                         self._cached_token = ""
@@ -446,10 +471,17 @@ class StalzoneApiClient:
                     can_retry = attempt == 0 and self.mode == "prod" and not self.manual_bearer
                 if can_retry:
                     continue
+                if self.mode == "demo" and check_private_403:
+                    raise ApiAuthError(
+                        f"Нет доступа к профилю в Demo-режиме ({resp.status_code}). "
+                        "Переключитесь на Prod API и укажите Client ID / Client Secret в ⚙ API."
+                    )
                 raise ApiAuthError(f"Ошибка доступа API ({resp.status_code}). Проверьте ключи.")
 
             if resp.status_code == 404:
                 self.limiter.on_success()
+                if raise_on_404:
+                    raise ApiNotFoundError(not_found_msg)
                 return {}
 
             if resp.status_code >= 500 and attempt < 2:
@@ -501,6 +533,61 @@ class StalzoneApiClient:
             params=params,
             stop_event=stop_event,
             timeout=timeout,
+        )
+
+    def get_character_profile(
+        self,
+        region: str,
+        character: str,
+        stop_event: threading.Event | None = None,
+    ) -> dict:
+        char_name = character.strip()
+        if not char_name:
+            raise ApiError("Укажите никнейм игрока.")
+        reg = region.strip().lower() or "ru"
+        encoded = quote(char_name, safe="")
+        return self._request_json(
+            f"/{reg}/character/by-name/{encoded}/profile",
+            stop_event=stop_event,
+            raise_on_404=True,
+            not_found_msg=f"Игрок «{char_name}» не найден в регионе {reg.upper()}.",
+            check_private_403=True,
+        )
+
+    def get_clan_info(
+        self,
+        region: str,
+        clan_id: str,
+        stop_event: threading.Event | None = None,
+    ) -> dict:
+        cid = clan_id.strip()
+        if not cid:
+            raise ApiError("Не указан идентификатор клана.")
+        reg = region.strip().lower() or "ru"
+        encoded = quote(cid, safe="")
+        return self._request_json(
+            f"/{reg}/clan/{encoded}/info",
+            stop_event=stop_event,
+            raise_on_404=True,
+            not_found_msg=f"Клан «{cid}» не найден в регионе {reg.upper()}.",
+        )
+
+    def get_clan_members(
+        self,
+        region: str,
+        clan_id: str,
+        stop_event: threading.Event | None = None,
+    ) -> list | dict:
+        cid = clan_id.strip()
+        if not cid:
+            raise ApiError("Не указан идентификатор клана.")
+        reg = region.strip().lower() or "ru"
+        encoded = quote(cid, safe="")
+        return self._request_json(
+            f"/{reg}/clan/{encoded}/members",
+            stop_event=stop_event,
+            raise_on_404=True,
+            not_found_msg=f"Состав клана «{cid}» не найден в регионе {reg.upper()}.",
         )
 
     def test_connection(self, region: str = "ru") -> tuple[bool, str]:

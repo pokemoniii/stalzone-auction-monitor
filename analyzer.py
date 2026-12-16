@@ -36,7 +36,11 @@ def atomic_write_json(path: Path, payload: dict, *, indent: int | None = None) -
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=indent), encoding="utf-8")
+        if indent is None:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        else:
+            raw = json.dumps(payload, ensure_ascii=False, indent=indent)
+        tmp.write_text(raw, encoding="utf-8")
         os.replace(tmp, path)
     except Exception:
         try:

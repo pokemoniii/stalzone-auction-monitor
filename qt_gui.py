@@ -117,6 +117,7 @@ from qt_builds import QtBuildCalculatorPage
 from qt_buyout import QtBuyoutCalculatorPage
 from qt_loot import QtLootCalculatorPage
 from qt_market import FlowLayout, QtMarketExplorerPage, make_inline_group
+from qt_player import QtPlayerViewerPage
 from updater import (
     APP_VERSION,
     GITHUB_RELEASES_PAGE,
@@ -526,7 +527,8 @@ class SnowOverlayWidget(QWidget):
             for _ in range(40)
         ]
         self._timer = QTimer(self)
-        self._timer.setInterval(50)
+        self._timer.setTimerType(Qt.CoarseTimer)
+        self._timer.setInterval(66)
         self._timer.timeout.connect(self._step)
         self._timer.start()
 
@@ -1604,6 +1606,10 @@ class QtMonitorWindow(QMainWindow):
         self._last_cat_refresh_mono = 0.0
         self._cat_refresh_pending = False
         self._deals_render_dirty = False
+        self._has_been_shown = False
+        self._last_deals_render_mono = 0.0
+        self._last_progress_render_mono = 0.0
+        self._pending_progress: tuple | None = None
         self._last_deals_cat_sig: tuple | None = None
 
         self._cat_search_timer = QTimer(self)
@@ -1645,17 +1651,54 @@ class QtMonitorWindow(QMainWindow):
         self._ob_fetch_done.connect(self._on_ob_fetch_done)
 
         self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(100)
+        self._poll_timer.setTimerType(Qt.CoarseTimer)
+        self._poll_timer.setInterval(500)
         self._poll_timer.timeout.connect(self._poll_events)
         self._poll_timer.start()
 
         self._freshness_timer = QTimer(self)
+        self._freshness_timer.setTimerType(Qt.CoarseTimer)
         self._freshness_timer.setInterval(15000)
         self._freshness_timer.timeout.connect(self._on_freshness_tick)
         self._freshness_timer.start()
 
         if check_updates_on_start:
             QTimer.singleShot(1500, self._start_silent_update_check)
+
+    def _is_window_hidden_or_minimized(self) -> bool:
+        return self.isMinimized() or (self._has_been_shown and not self.isVisible())
+
+    def _should_pause_snow(self) -> bool:
+        return (
+            self._is_window_hidden_or_minimized()
+            or not self.isActiveWindow()
+            or self._active_page != "monitor"
+        )
+
+    def _sync_poll_timer_interval(self) -> None:
+        if not hasattr(self, "_poll_timer"):
+            return
+        if not self.monitor.is_running:
+            target = 500
+        elif self._is_window_hidden_or_minimized() or not self.isActiveWindow():
+            target = 300
+        else:
+            target = 100
+        if self._poll_timer.interval() != target:
+            self._poll_timer.setInterval(target)
+
+    def _on_window_activity_changed(self) -> None:
+        if hasattr(self, "_snow"):
+            self._snow.set_paused(self._should_pause_snow())
+        self._sync_poll_timer_interval()
+        if not self._is_window_hidden_or_minimized() and self.isActiveWindow():
+            if self._pending_progress is not None:
+                prog = self._pending_progress
+                self._pending_progress = None
+                self._apply_progress_ui(prog)
+            if self._deals_render_dirty and self._active_page == "monitor":
+                self._deals_render_dirty = False
+                self._render_deals()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1664,8 +1707,22 @@ class QtMonitorWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
-        if event.type() == QEvent.WindowStateChange and hasattr(self, "_snow"):
-            self._snow.set_paused(self.isMinimized() or self._active_page != "monitor")
+        if event.type() in (
+            QEvent.WindowStateChange,
+            QEvent.ActivationChange,
+            QEvent.WindowActivate,
+            QEvent.WindowDeactivate,
+        ):
+            self._on_window_activity_changed()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._on_window_activity_changed()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._has_been_shown = True
+        super().showEvent(event)
+        self._on_window_activity_changed()
 
     def _build_ui(self) -> None:
         self._central = QWidget()
@@ -1717,6 +1774,12 @@ class QtMonitorWindow(QMainWindow):
         self._tab_buyout.setCheckable(True)
         self._tab_buyout.clicked.connect(lambda: self.switch_page("buyout"))
         nl.addWidget(self._tab_buyout)
+
+        self._tab_player = QPushButton("👤 Игрок")
+        self._tab_player.setObjectName("navTab")
+        self._tab_player.setCheckable(True)
+        self._tab_player.clicked.connect(lambda: self.switch_page("player"))
+        nl.addWidget(self._tab_player)
 
         self._start_btn = QPushButton("▶ Старт")
         self._start_btn.setObjectName("scanBtn")
@@ -1994,6 +2057,16 @@ class QtMonitorWindow(QMainWindow):
         )
         self._pages.addWidget(self.buyout_page)
 
+        # Player Profile & Clan Viewer page
+        self.player_page = QtPlayerViewerPage(
+            config=self.config,
+            api=self.api,
+            data_dir=data_dir,
+            on_status=self._set_status_safe,
+            on_ensure_credentials=self._ensure_prod_credentials,
+        )
+        self._pages.addWidget(self.player_page)
+
         # 3. Footer
         footer = QFrame()
         footer.setObjectName("statusFooter")
@@ -2202,6 +2275,8 @@ class QtMonitorWindow(QMainWindow):
             self.market_page.refresh_selected(force_history=True)
         elif self._active_page == "buyout":
             self.buyout_page._start_fetch_prices(force_refresh=True)
+        elif self._active_page == "player":
+            self.player_page.refresh_current()
 
     def _on_ctrl_v(self) -> None:
         if self._active_page != "loot":
@@ -2282,6 +2357,7 @@ class QtMonitorWindow(QMainWindow):
             self.loot_page.on_context_changed()
             self.builds_page.on_context_changed()
             self.buyout_page.on_context_changed()
+            self.player_page.on_context_changed()
             self._render_deals()
 
         mode_cb.currentIndexChanged.connect(_apply)
@@ -2322,6 +2398,7 @@ class QtMonitorWindow(QMainWindow):
             self.loot_page.on_context_changed()
             self.builds_page.on_context_changed()
             self.buyout_page.on_context_changed()
+            self.player_page.on_context_changed()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
 
@@ -2446,7 +2523,7 @@ class QtMonitorWindow(QMainWindow):
         self._status_lbl.setText(msg)
 
     def switch_page(self, page_name: str) -> None:
-        if page_name not in ("monitor", "market", "loot", "builds", "buyout"):
+        if page_name not in ("monitor", "market", "loot", "builds", "buyout", "player"):
             return
         self._active_page = page_name
         self._tab_monitor.setChecked(page_name == "monitor")
@@ -2454,15 +2531,17 @@ class QtMonitorWindow(QMainWindow):
         self._tab_loot.setChecked(page_name == "loot")
         self._tab_builds.setChecked(page_name == "builds")
         self._tab_buyout.setChecked(page_name == "buyout")
+        self._tab_player.setChecked(page_name == "player")
         prev_idx = self._pages.currentIndex()
         if page_name == "monitor":
             self.market_page.set_active(False)
             self.loot_page.set_active(False)
             self.builds_page.set_active(False)
             self.buyout_page.set_active(False)
+            self.player_page.set_active(False)
             self._pages.setCurrentIndex(0)
-            self._snow.set_paused(self.isMinimized())
-            if self._deals_render_dirty:
+            self._snow.set_paused(self._should_pause_snow())
+            if self._deals_render_dirty and not self._is_window_hidden_or_minimized():
                 self._deals_render_dirty = False
                 self._render_deals()
         elif page_name == "market":
@@ -2470,6 +2549,7 @@ class QtMonitorWindow(QMainWindow):
             self.loot_page.set_active(False)
             self.builds_page.set_active(False)
             self.buyout_page.set_active(False)
+            self.player_page.set_active(False)
             self._pages.setCurrentIndex(1)
             self.market_page.set_active(True)
         elif page_name == "loot":
@@ -2477,6 +2557,7 @@ class QtMonitorWindow(QMainWindow):
             self.market_page.set_active(False)
             self.builds_page.set_active(False)
             self.buyout_page.set_active(False)
+            self.player_page.set_active(False)
             self._pages.setCurrentIndex(2)
             self.loot_page.set_active(True)
         elif page_name == "builds":
@@ -2484,15 +2565,25 @@ class QtMonitorWindow(QMainWindow):
             self.market_page.set_active(False)
             self.loot_page.set_active(False)
             self.buyout_page.set_active(False)
+            self.player_page.set_active(False)
             self._pages.setCurrentIndex(3)
             self.builds_page.set_active(True)
+        elif page_name == "buyout":
+            self._snow.set_paused(True)
+            self.market_page.set_active(False)
+            self.loot_page.set_active(False)
+            self.builds_page.set_active(False)
+            self.player_page.set_active(False)
+            self._pages.setCurrentIndex(4)
+            self.buyout_page.set_active(True)
         else:
             self._snow.set_paused(True)
             self.market_page.set_active(False)
             self.loot_page.set_active(False)
             self.builds_page.set_active(False)
-            self._pages.setCurrentIndex(4)
-            self.buyout_page.set_active(True)
+            self.buyout_page.set_active(False)
+            self._pages.setCurrentIndex(5)
+            self.player_page.set_active(True)
 
         if self._pages.currentIndex() != prev_idx:
             self._animate_page_enter(self._pages.currentWidget())
@@ -2970,7 +3061,7 @@ class QtMonitorWindow(QMainWindow):
 
     # --- Deals Feed Rendering ---
 
-    def populate_deals(self, deals: list[DealResult]) -> None:
+    def populate_deals(self, deals: list[DealResult], *, throttle: bool = False) -> None:
         now = time.time()
         active_keys = {d.lot_key for d in deals}
         for stale in [k for k in self._first_seen_ts if k not in active_keys]:
@@ -2979,9 +3070,14 @@ class QtMonitorWindow(QMainWindow):
             if d.lot_key not in self._first_seen_ts:
                 self._first_seen_ts[d.lot_key] = now
         self.deals = list(deals)
-        if self._active_page != "monitor":
+        if self._active_page != "monitor" or (throttle and self._is_window_hidden_or_minimized()):
             self._deals_render_dirty = True
             return
+        if throttle and self._has_been_shown and not self.isActiveWindow():
+            now_mono = time.monotonic()
+            if (now_mono - self._last_deals_render_mono) < 2.0:
+                self._deals_render_dirty = True
+                return
         self._deals_render_dirty = False
         self._render_deals()
 
@@ -3037,15 +3133,20 @@ class QtMonitorWindow(QMainWindow):
             kept.append(d)
         if removed_any:
             self.deals = kept
-            if self._active_page != "monitor":
+            if self._active_page != "monitor" or self._is_window_hidden_or_minimized():
                 self._deals_render_dirty = True
             else:
                 self._render_deals()
-        elif self._active_page == "monitor" and self._deal_widgets:
+        elif (
+            self._active_page == "monitor"
+            and self._deal_widgets
+            and not self._is_window_hidden_or_minimized()
+        ):
             for w in self._deal_widgets:
                 w.update()
 
     def _render_deals(self) -> None:
+        self._last_deals_render_mono = time.monotonic()
         self._refresh_deals_category_options()
         if self._sort_col == "newest":
             sorted_all = sorted(
@@ -3473,6 +3574,22 @@ class QtMonitorWindow(QMainWindow):
         self._start_btn.style().unpolish(self._start_btn)
         self._start_btn.style().polish(self._start_btn)
         self.monitor.start(self.config)
+        self._sync_poll_timer_interval()
+
+    def _apply_progress_ui(self, latest_progress: tuple) -> None:
+        self._last_progress_render_mono = time.monotonic()
+        checked, total, skipped, found, rps, cur_name, rem, lim = latest_progress[1:9]
+        cd = float(latest_progress[9]) if len(latest_progress) > 9 else 0.0
+        self._progress.setValue(int((checked / max(1, total)) * 100.0))
+        rl_txt = f" | Лимит: {rem}/{lim}" if rem is not None and lim is not None else ""
+        if cd >= 0.5:
+            self._status_lbl.setText(
+                f"Проверено {checked}/{total} | Пауза лимита {cd:.0f}с{rl_txt} | Найдено: {found} | {cur_name}"
+            )
+        else:
+            self._status_lbl.setText(
+                f"Проверено {checked}/{total} (пустых: {skipped}) | ~{rps:.1f} запр/с{rl_txt} | Найдено: {found} | {cur_name}"
+            )
 
     def _poll_events(self) -> None:
         cat_dirty = False
@@ -3503,30 +3620,34 @@ class QtMonitorWindow(QMainWindow):
                     self._start_btn.setProperty("running", "false")
                     self._start_btn.style().unpolish(self._start_btn)
                     self._start_btn.style().polish(self._start_btn)
+                    self._sync_poll_timer_interval()
         except queue.Empty:
             pass
 
         if latest_deals is not None:
-            self.populate_deals(latest_deals)
+            self.populate_deals(latest_deals, throttle=True)
             if total_new_deals > 0 and self.config.sound_enabled and winsound is not None:
                 try:
                     winsound.MessageBeep(winsound.MB_OK)
                 except Exception:
                     pass
+        elif (
+            self._deals_render_dirty
+            and self._active_page == "monitor"
+            and not self._is_window_hidden_or_minimized()
+            and (self.isActiveWindow() or (time.monotonic() - self._last_deals_render_mono) >= 2.0)
+        ):
+            self._deals_render_dirty = False
+            self._render_deals()
 
         if latest_progress is not None:
-            checked, total, skipped, found, rps, cur_name, rem, lim = latest_progress[1:9]
-            cd = float(latest_progress[9]) if len(latest_progress) > 9 else 0.0
-            self._progress.setValue(int((checked / max(1, total)) * 100.0))
-            rl_txt = f" | Лимит: {rem}/{lim}" if rem is not None and lim is not None else ""
-            if cd >= 0.5:
-                self._status_lbl.setText(
-                    f"Проверено {checked}/{total} | Пауза лимита {cd:.0f}с{rl_txt} | Найдено: {found} | {cur_name}"
-                )
+            if self._is_window_hidden_or_minimized():
+                self._pending_progress = latest_progress
+            elif self.isActiveWindow() or (time.monotonic() - self._last_progress_render_mono) >= 0.5:
+                self._pending_progress = None
+                self._apply_progress_ui(latest_progress)
             else:
-                self._status_lbl.setText(
-                    f"Проверено {checked}/{total} (пустых: {skipped}) | ~{rps:.1f} запр/с{rl_txt} | Найдено: {found} | {cur_name}"
-                )
+                self._pending_progress = latest_progress
 
         if cat_dirty:
             self._cat_refresh_pending = True
@@ -3548,6 +3669,7 @@ class QtMonitorWindow(QMainWindow):
         self.loot_page.shutdown()
         self.builds_page.shutdown()
         self.buyout_page.shutdown()
+        self.player_page.shutdown()
         self.icon_loader.shutdown()
         self._sync_config_from_ui()
         self.monitor.stop()

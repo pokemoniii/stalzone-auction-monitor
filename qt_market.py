@@ -1814,6 +1814,7 @@ class QtMarketExplorerPage(QWidget):
         self._search_timer.timeout.connect(self._render_catalog_list)
 
         self._auto_timer = QTimer(self)
+        self._auto_timer.setTimerType(Qt.CoarseTimer)
         self._auto_timer.setInterval(1000)
         self._auto_timer.timeout.connect(self._on_auto_tick)
 
@@ -2917,6 +2918,9 @@ class QtMarketExplorerPage(QWidget):
 
     def _on_auto_tick(self) -> None:
         if not self._active or not self._selected_item_id or self._page_stack.currentIndex() != 1:
+            return
+        win = self.window()
+        if win is not None and (win.isMinimized() or not win.isVisible()):
             return
         self._auto_remaining_sec -= 1
         if self._auto_remaining_sec <= 0:

@@ -156,6 +156,17 @@ def enable_dpi_awareness() -> None:
             pass
 
 
+def set_low_process_priority() -> bool:
+    """Lower Windows process priority to BELOW_NORMAL so active games never stutter."""
+    BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetCurrentProcess()
+        return bool(kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS))
+    except Exception:
+        return False
+
+
 def resolve_app_icon_path() -> Path | None:
     """Locate the application .ico file in frozen or source execution mode."""
     return resolve_local_asset_path("assets/app_icon.ico")

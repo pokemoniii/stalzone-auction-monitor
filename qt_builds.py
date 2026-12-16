@@ -657,6 +657,7 @@ class QtBuildCalculatorPage(QWidget):
 
         self._stop_event = threading.Event()
         self._active = False
+        self._sync_started = False
         self._updating_editor = False
         self._selected_slot_idx: int = 0
         self._buff_filter_cat: str = ""
@@ -679,10 +680,6 @@ class QtBuildCalculatorPage(QWidget):
         self._build_ui()
         self._register_catalog_icons()
         self._refresh_all()
-
-        # Start background sync if any items from listing are not yet cached.
-        if self.catalog.missing_count() > 0:
-            self._start_catalog_sync()
 
     @property
     def current_build(self) -> BuildConfig:
@@ -712,6 +709,7 @@ class QtBuildCalculatorPage(QWidget):
         self.icon_loader.register_icon_paths(mapping)
 
     def _start_catalog_sync(self) -> None:
+        self._sync_started = True
         self._sync_lbl.setVisible(True)
         self._sync_lbl.setText("⏳ Загрузка базы предметов...")
         self.catalog.sync_missing_async(
@@ -741,6 +739,8 @@ class QtBuildCalculatorPage(QWidget):
         self._active = active
         if active:
             self._refresh_all()
+            if not self._sync_started and self.catalog.missing_count() > 0:
+                self._start_catalog_sync()
 
     def on_context_changed(self) -> None:
         # Clear cached prices when region or API mode changes.

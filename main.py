@@ -9,7 +9,7 @@ from api_client import StalzoneApiClient
 from catalog import ItemCatalog, ItemInfo
 from monitor import MonitorConfig
 from qt_gui import launch_qt_app
-from ui_helpers import enable_dpi_awareness
+from ui_helpers import enable_dpi_awareness, set_low_process_priority
 from updater import cleanup_stale_update_files, is_frozen_exe
 
 
@@ -116,6 +116,7 @@ def main() -> None:
     args = parser.parse_args()
 
     enable_dpi_awareness()
+    set_low_process_priority()
     config = MonitorConfig.load(CONFIG_PATH)
     cache = DiskCache(HISTORY_CACHE_PATH, DEAD_CACHE_PATH)
     catalog = _load_or_fallback_catalog(excluded_ids=cache.get_excluded_ids(region=config.region))
