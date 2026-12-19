@@ -332,7 +332,8 @@ def parse_build_item_json(
 
     name_ru = _extract_ru(raw.get("name")) or item_id
     color = str(raw.get("color") or "DEFAULT")
-    status_state = str((raw.get("status") or {}).get("state") or "")
+    raw_status = raw.get("status")
+    status_state = str(raw_status.get("state") or "") if isinstance(raw_status, dict) else ""
     tradable = status_state not in {"PERSONAL_ON_GET", "PERSONAL_DROP_ON_GET", "PERSONAL_ON_PICKUP"}
 
     weight = 0.0
@@ -374,7 +375,10 @@ def parse_build_item_json(
                 elif ek == "core.tooltip.info.category":
                     sub_ru = val_ru
             elif et == "numeric":
-                val = float(elem.get("value") or 0.0)
+                try:
+                    val = float(elem.get("value") or 0.0)
+                except (TypeError, ValueError):
+                    continue
                 if ek == "core.tooltip.info.weight":
                     weight = val
                 elif ek == "stalker.tooltip.backpack.info.size":
@@ -392,8 +396,11 @@ def parse_build_item_json(
                     numeric_factors[short_k] = numeric_factors.get(short_k, 0.0) + val
             elif et == "range" and ek.startswith(FACTOR_PREFIX):
                 short_k = _strip_factor(ek)
-                min_v = float(elem.get("min") or 0.0)
-                max_v = float(elem.get("max") or 0.0)
+                try:
+                    min_v = float(elem.get("min") or 0.0)
+                    max_v = float(elem.get("max") or 0.0)
+                except (TypeError, ValueError):
+                    continue
                 base_100 = min_v if abs(min_v) >= abs(max_v) else max_v
                 stat_name = _extract_ru(elem.get("name")) or short_k
                 art_stats.append(
@@ -491,6 +498,8 @@ class BuildCatalog:
         self._buffs: dict[str, BuffDef] = {}
         self._skipped_ids: set[str] = set()
         self._syncing = False
+        self._listing_cache_key: tuple[int, int] | None = None
+        self._listing_cache_targets: list[tuple[str, str, str]] = []
 
     def load_from_disk(self) -> int:
         if not self.cache_path.exists():
@@ -510,7 +519,10 @@ class BuildCatalog:
         for item_id, entry in items.items():
             if not isinstance(entry, dict):
                 continue
-            parsed = _item_from_dict(entry)
+            try:
+                parsed = _item_from_dict(entry)
+            except Exception:
+                continue
             if isinstance(parsed, ArtifactDef):
                 arts[item_id] = parsed
             elif isinstance(parsed, ContainerDef):
@@ -560,20 +572,32 @@ class BuildCatalog:
         if not self.listing_path.exists():
             return []
         try:
+            st = self.listing_path.stat()
+            cache_key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return []
+        with self._lock:
+            if self._listing_cache_key == cache_key:
+                return list(self._listing_cache_targets)
+        try:
             raw_list = json.loads(self.listing_path.read_text(encoding="utf-8"))
         except Exception:
             return []
         targets: list[tuple[str, str, str]] = []
-        for entry in raw_list:
-            if not isinstance(entry, dict):
-                continue
-            dp = str(entry.get("data") or "")
-            if _is_relevant_listing_path(dp) is None:
-                continue
-            item_id = _extract_item_id_from_path(dp)
-            icon_path = str(entry.get("icon") or "")
-            targets.append((item_id, dp, icon_path))
-        return targets
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    continue
+                dp = str(entry.get("data") or "")
+                if _is_relevant_listing_path(dp) is None:
+                    continue
+                item_id = _extract_item_id_from_path(dp)
+                icon_path = str(entry.get("icon") or "")
+                targets.append((item_id, dp, icon_path))
+        with self._lock:
+            self._listing_cache_key = cache_key
+            self._listing_cache_targets = targets
+        return list(targets)
 
     def missing_count(self) -> int:
         targets = self._listing_targets()
@@ -605,7 +629,10 @@ class BuildCatalog:
 
         def _worker() -> None:
             loaded_new = 0
+            skipped_added = 0
             errors = 0
+            sessions: list[requests.Session] = []
+            sess_lock = threading.Lock()
             try:
                 targets = self._listing_targets()
                 with self._lock:
@@ -633,6 +660,8 @@ class BuildCatalog:
                     if sess is None:
                         sess = requests.Session()
                         session_local.sess = sess
+                        with sess_lock:
+                            sessions.append(sess)
                     for base in DB_RAW_BASES:
                         try:
                             resp = sess.get(f"{base}{data_path}", timeout=10)
@@ -643,10 +672,13 @@ class BuildCatalog:
                             continue
                     return (item_id, None, False)
 
-                with ThreadPoolExecutor(max_workers=6) as pool:
+                pool = ThreadPoolExecutor(max_workers=6)
+                cancelled = False
+                try:
                     futures = [pool.submit(_fetch_one, iid, dp, ic) for (iid, dp, ic) in pending]
                     for fut in as_completed(futures):
                         if stop_event is not None and stop_event.is_set():
+                            cancelled = True
                             break
                         done_cnt += 1
                         try:
@@ -656,16 +688,25 @@ class BuildCatalog:
                                 loaded_new += 1
                             elif ok:
                                 with self._lock:
-                                    self._skipped_ids.add(iid)
+                                    if iid not in self._skipped_ids:
+                                        self._skipped_ids.add(iid)
+                                        skipped_added += 1
                             else:
                                 errors += 1
                         except Exception:
                             errors += 1
                         if on_progress and (done_cnt % 10 == 0 or done_cnt == total):
                             on_progress(done_cnt, total)
-                if loaded_new > 0 or self._skipped_ids:
+                finally:
+                    pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
+                if loaded_new > 0 or skipped_added > 0:
                     self.save_to_disk()
             finally:
+                for s in sessions:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
                 with self._lock:
                     self._syncing = False
                 if on_done:

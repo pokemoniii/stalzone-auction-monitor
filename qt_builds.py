@@ -9,13 +9,12 @@ import uuid
 from typing import Callable
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -26,8 +25,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
-    QSlider,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -40,18 +37,14 @@ from api_client import StalzoneApiClient
 from build_catalog import (
     ArmorDef,
     ArtifactDef,
-    BuffDef,
     BuildCatalog,
-    ContainerDef,
 )
 from build_engine import (
     NATURAL_WITHDRAWAL,
     QUALITY_PERCENT_RANGES,
-    ArtifactPriceQuote,
     ArtifactSlot,
     BuildConfig,
     BuildPriceSummary,
-    BuildStatsResult,
     ExtraStatBonus,
     artifact_negative_stat_keys,
     artifact_positive_stat_keys,
@@ -66,11 +59,46 @@ from build_engine import (
     quality_for_percent,
     save_builds,
 )
-from catalog import ITEM_RANK_RU, QUALITY_FULL_NAMES, QUALITY_UI_HEX, get_rarity_hex
+from catalog import ITEM_RANK_RU, QUALITY_FULL_NAMES, QUALITY_UI_HEX, RARITY_HEX_COLORS, get_rarity_hex
 from icon_loader import ItemIconLoader, make_fallback_pixmap
 from monitor import MonitorConfig
 from qt_market import FlowLayout
-from ui_helpers import fmt_rub
+from ui_helpers import (
+    UI_ANIM_MS,
+    UI_COLORS,
+    AnimatedStackedWidget,
+    EmptyStateCard,
+    InfoBanner,
+    SectionHeader,
+    fade_in_widget,
+    fmt_rub,
+    format_rich_tooltip,
+    make_pill_style,
+    show_toast,
+)
+
+
+def _item_color_hex(category: str, color: str | None) -> str:
+    """Resolve display hex color for build catalog items with safe fallback."""
+    resolved = get_rarity_hex(category, color or "DEFAULT")
+    if resolved:
+        return resolved
+    col = (color or "DEFAULT").upper()
+    if col in RARITY_HEX_COLORS:
+        return RARITY_HEX_COLORS[col]
+    return UI_COLORS["text_primary"]
+
+
+def _clear_layout(lay) -> None:
+    """Immediately detach, hide, and schedule deletion of all child widgets in a layout."""
+    while lay.count():
+        it = lay.takeAt(0)
+        if it is not None:
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
 
 def _fmt_stat_val(val: float, unit: str = "", signed: bool = False) -> str:
@@ -104,9 +132,9 @@ def _format_armor_preview(arm: ArmorDef) -> str:
 
 
 _SCROLLBAR_QSS = (
-    "QScrollBar:vertical { background: transparent; width: 7px; margin: 2px; }"
-    "QScrollBar::handle:vertical { background: #263147; border-radius: 3px; min-height: 24px; }"
-    "QScrollBar::handle:vertical:hover { background: #3b4b6b; }"
+    "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"
+    "QScrollBar::handle:vertical { background: #313a50; border-radius: 4px; min-height: 26px; }"
+    "QScrollBar::handle:vertical:hover { background: #e5a96b; }"
     "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
     "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
 )
@@ -115,7 +143,14 @@ _SCROLLBAR_QSS = (
 class _FramelessModalDialog(QDialog):
     """Frameless dark modal dialog with draggable custom title bar and smooth fade-in."""
 
-    def __init__(self, title: str, width: int = 620, height: int = 560, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        width: int = 640,
+        height: int = 580,
+        subtitle: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(width, height)
@@ -125,6 +160,7 @@ class _FramelessModalDialog(QDialog):
         self._drag_pos: QPoint | None = None
         self._fade_anim: QPropertyAnimation | None = None
 
+        c = UI_COLORS
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -132,19 +168,28 @@ class _FramelessModalDialog(QDialog):
         self._chrome = QFrame()
         self._chrome.setObjectName("modalChrome")
         self._chrome.setStyleSheet(
-            "QFrame#modalChrome { background-color: #0d111a; border: 1px solid #2b3854; border-radius: 12px; }"
-            "QLabel { color: #ffffff; font-weight: 600; background: transparent; border: none; }"
-            "QLineEdit, QComboBox { background-color: #131823; color: #ffffff; border: 1px solid #2d3a52; border-radius: 6px; padding: 6px 10px; font-weight: 600; }"
-            "QLineEdit:focus, QComboBox:focus { border: 1px solid #38bdf8; }"
-            "QListWidget { background-color: #10141d; color: #ffffff; border: 1px solid #222b3d; border-radius: 8px; outline: none; font-weight: 600; }"
-            "QListWidget::item { padding: 8px 10px; border-bottom: 1px solid #182030; color: #ffffff; }"
-            "QListWidget::item:hover { background-color: #161f30; }"
-            "QListWidget::item:selected { background-color: #1e293b; border-left: 3px solid #38bdf8; }"
-            "QTableWidget { background-color: #10141d; color: #ffffff; border: 1px solid #222b3d; border-radius: 8px; gridline-color: #1b2333; font-weight: 600; }"
-            "QHeaderView::section { background-color: #151b28; color: #ffffff; border: none; padding: 6px 8px; font-weight: 800; }"
-            "QPushButton { background-color: #1a2232; color: #ffffff; border: 1px solid #2d384f; border-radius: 6px; padding: 6px 12px; font-weight: 700; }"
-            "QPushButton:hover { background-color: #243047; border-color: #3b4f73; }"
-            "QPushButton:checked { background-color: #1d4ed8; border-color: #3b82f6; }"
+            f"QFrame#modalChrome {{ background-color: {c['bg_app']}; border: 1px solid {c['border_strong']}; border-radius: 13px; }}"
+            f"QLabel {{ color: {c['text_primary']}; background: transparent; border: none; }}"
+            f"QLineEdit, QComboBox {{ background-color: {c['bg_input']}; color: {c['text_primary']}; "
+            f"border: 1px solid {c['border']}; border-radius: 8px; padding: 6px 10px; font-weight: 600; }}"
+            f"QLineEdit:hover, QComboBox:hover {{ border-color: {c['border_strong']}; }}"
+            f"QLineEdit:focus, QComboBox:focus {{ border: 1px solid {c['blue']}; background-color: #151a26; }}"
+            f"QListWidget {{ background-color: {c['bg_input']}; color: {c['text_primary']}; "
+            f"border: 1px solid {c['border']}; border-radius: 10px; outline: none; padding: 3px; }}"
+            f"QListWidget::item {{ padding: 8px 10px; border-bottom: 1px solid {c['border_subtle']}; "
+            f"border-radius: 6px; color: {c['text_primary']}; }}"
+            f"QListWidget::item:hover {{ background-color: {c['bg_surface_alt']}; }}"
+            f"QListWidget::item:selected {{ background-color: {c['bg_selected']}; border: 1px solid {c['copper_border']}; }}"
+            f"QTableWidget {{ background-color: {c['bg_input']}; color: {c['text_primary']}; "
+            f"border: 1px solid {c['border']}; border-radius: 10px; gridline-color: {c['border_subtle']}; }}"
+            f"QHeaderView::section {{ background-color: {c['bg_surface_alt']}; color: {c['copper_soft']}; "
+            f"border: none; border-bottom: 1px solid {c['border']}; padding: 7px 9px; font-weight: 700; font-size: 11px; }}"
+            f"QPushButton {{ background-color: {c['bg_surface_alt']}; color: {c['text_primary']}; "
+            f"border: 1px solid {c['border']}; border-radius: 8px; padding: 6px 13px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {c['bg_hover']}; border-color: {c['border_strong']}; }}"
+            f"QPushButton:checked {{ background-color: {c['copper_bg']}; border-color: {c['copper_border']}; color: #f8eedb; }}"
+            f"QPushButton#primaryBtn {{ background-color: {c['copper']}; border: 1px solid {c['copper_soft']}; color: #16130b; font-weight: 700; }}"
+            f"QPushButton#primaryBtn:hover {{ background-color: {c['copper_soft']}; }}"
             + _SCROLLBAR_QSS
         )
         outer.addWidget(self._chrome)
@@ -154,22 +199,34 @@ class _FramelessModalDialog(QDialog):
         chrome_lay.setSpacing(0)
 
         self._title_bar = QFrame()
-        self._title_bar.setFixedHeight(38)
+        self._title_bar.setFixedHeight(46 if subtitle else 42)
         self._title_bar.setStyleSheet(
-            "QFrame { background-color: #121824; border-bottom: 1px solid #202838; "
-            "border-top-left-radius: 11px; border-top-right-radius: 11px; }"
+            f"QFrame {{ background-color: {c['bg_surface']}; border-bottom: 1px solid {c['border']}; "
+            "border-top-left-radius: 12px; border-top-right-radius: 12px; }"
         )
         tb = QHBoxLayout(self._title_bar)
-        tb.setContentsMargins(14, 0, 8, 0)
+        tb.setContentsMargins(16, 4, 10, 4)
+
+        tb_col = QVBoxLayout()
+        tb_col.setContentsMargins(0, 0, 0, 0)
+        tb_col.setSpacing(1)
         tb_lbl = QLabel(title)
-        tb_lbl.setStyleSheet("font-size: 13px; font-weight: 800; color: #ffffff;")
-        tb.addWidget(tb_lbl, 1)
+        tb_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {c['text_primary']};")
+        tb_col.addWidget(tb_lbl)
+        if subtitle:
+            sub_lbl = QLabel(subtitle)
+            sub_lbl.setStyleSheet(f"font-size: 11px; color: {c['text_secondary']};")
+            tb_col.addWidget(sub_lbl)
+        tb.addLayout(tb_col, 1)
 
         close_x = QPushButton("✕")
-        close_x.setFixedSize(26, 26)
+        close_x.setFixedSize(28, 28)
+        close_x.setCursor(Qt.PointingHandCursor)
+        close_x.setToolTip("Закрыть окно (Esc)")
         close_x.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #cbd5e1; font-weight: 800; border-radius: 6px; padding: 0; }"
-            "QPushButton:hover { background-color: #991b1b; color: #ffffff; }"
+            f"QPushButton {{ background: transparent; border: none; color: {c['text_secondary']}; "
+            "font-weight: 700; border-radius: 7px; padding: 0; }"
+            "QPushButton:hover { background-color: rgba(239, 68, 68, 0.25); color: #fecaca; }"
         )
         close_x.clicked.connect(self.reject)
         tb.addWidget(close_x)
@@ -177,7 +234,7 @@ class _FramelessModalDialog(QDialog):
 
         body = QWidget()
         self.content_layout = QVBoxLayout(body)
-        self.content_layout.setContentsMargins(14, 12, 14, 14)
+        self.content_layout.setContentsMargins(16, 14, 16, 16)
         self.content_layout.setSpacing(10)
         chrome_lay.addWidget(body, 1)
 
@@ -185,9 +242,15 @@ class _FramelessModalDialog(QDialog):
         super().showEvent(event)
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             return
+        if self._fade_anim is not None:
+            try:
+                self._fade_anim.stop()
+            except RuntimeError:
+                pass
+            self._fade_anim = None
         self.setWindowOpacity(0.0)
         anim = QPropertyAnimation(self, b"windowOpacity", self)
-        anim.setDuration(130)
+        anim.setDuration(UI_ANIM_MS["fast"])
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.OutCubic)
@@ -195,7 +258,7 @@ class _FramelessModalDialog(QDialog):
         anim.start()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton and event.position().y() <= 40:
+        if event.button() == Qt.LeftButton and event.position().y() <= 46:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
             return
@@ -224,7 +287,12 @@ class ItemPickerDialog(_FramelessModalDialog):
         icon_loader: ItemIconLoader,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(title, width=640, height=560, parent=parent)
+        sub_map = {
+            "artefact": "Найдите нужный артефакт по названию или отфильтруйте по свойствам",
+            "container": "Выберите контейнер или рюкзак — от него зависят ячейки, защита и эффективность",
+            "armor": "Выберите бронекостюм для расчёта пулестойкости, скорости и приведённого ХП",
+        }
+        super().__init__(title, width=680, height=580, subtitle=sub_map.get(kind, ""), parent=parent)
         self.kind = kind
         self.catalog = catalog
         self.icon_loader = icon_loader
@@ -233,9 +301,19 @@ class ItemPickerDialog(_FramelessModalDialog):
         lay = self.content_layout
 
         top = QHBoxLayout()
+        top.setSpacing(8)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self._populate)
+
         self._search = QLineEdit()
+        self._search.setClearButtonEnabled(True)
         self._search.setPlaceholderText("Поиск по названию...")
-        self._search.textChanged.connect(self._populate)
+        self._search.setToolTip(
+            format_rich_tooltip("Поиск", "Начните вводить название предмета на русском языке.")
+        )
+        self._search.textChanged.connect(lambda _t: self._search_timer.start())
         top.addWidget(self._search, 1)
 
         self._pos_cb = QComboBox()
@@ -243,15 +321,27 @@ class ItemPickerDialog(_FramelessModalDialog):
         self._sub_cb = QComboBox()
 
         if kind == "artefact":
-            self._pos_cb.addItem("Выберите положительное свойство", "")
+            self._pos_cb.addItem("Любой плюс", "")
             for sk, sr in artifact_positive_stat_keys(catalog):
                 self._pos_cb.addItem(sr, sk)
+            self._pos_cb.setToolTip(
+                format_rich_tooltip(
+                    "Фильтр по положительному свойству",
+                    "Показывает только артефакты с выбранным бонусом и сортирует от самых сильных к слабым.",
+                )
+            )
             self._pos_cb.currentIndexChanged.connect(self._populate)
             top.addWidget(self._pos_cb)
 
-            self._neg_cb.addItem("Выберите отрицательное свойство", "")
+            self._neg_cb.addItem("Любой минус", "")
             for sk, sr in artifact_negative_stat_keys(catalog):
                 self._neg_cb.addItem(sr, sk)
+            self._neg_cb.setToolTip(
+                format_rich_tooltip(
+                    "Фильтр по отрицательному свойству",
+                    "Помогает подобрать артефакт по типу заражения или дебаффа.",
+                )
+            )
             self._neg_cb.currentIndexChanged.connect(self._populate)
             top.addWidget(self._neg_cb)
             self._sub_cb.setVisible(False)
@@ -261,6 +351,7 @@ class ItemPickerDialog(_FramelessModalDialog):
             self._sub_cb.addItem("Все (контейнеры и рюкзаки)", "all")
             self._sub_cb.addItem("Только контейнеры", "containers")
             self._sub_cb.addItem("Только рюкзаки", "backpacks")
+            self._sub_cb.setToolTip("Показать все варианты или только контейнеры / рюкзаки.")
             self._sub_cb.currentIndexChanged.connect(self._populate)
             top.addWidget(self._sub_cb)
         elif kind == "armor":
@@ -271,22 +362,36 @@ class ItemPickerDialog(_FramelessModalDialog):
             subs = sorted({(a.subcategory, a.subcategory_ru) for a in items if a.subcategory})
             for sk, sr in subs:
                 self._sub_cb.addItem(sr or sk, sk)
+            self._sub_cb.setToolTip("Отфильтровать бронекостюмы по классу (боевые, научные, комбинированные и т.д.).")
             self._sub_cb.currentIndexChanged.connect(self._populate)
             top.addWidget(self._sub_cb)
         lay.addLayout(top)
 
         self._list = QListWidget()
-        self._list.setIconSize(QSize(34, 34))
+        self._list.setIconSize(QSize(36, 36))
         self._list.itemDoubleClicked.connect(self._accept_selected)
         lay.addWidget(self._list, 1)
 
+        self._empty_hint = QLabel("Ничего не найдено. Попробуйте очистить поиск или изменить фильтр.")
+        self._empty_hint.setAlignment(Qt.AlignCenter)
+        self._empty_hint.setStyleSheet(f"color: {UI_COLORS['text_muted']}; font-size: 12px; padding: 8px;")
+        self._empty_hint.setVisible(False)
+        lay.addWidget(self._empty_hint)
+
         btns = QHBoxLayout()
+        self._count_lbl = QLabel("")
+        self._count_lbl.setStyleSheet(f"color: {UI_COLORS['text_secondary']}; font-size: 11px;")
+        btns.addWidget(self._count_lbl)
         btns.addStretch(1)
+
         cancel_btn = QPushButton("Отмена")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
         btns.addWidget(cancel_btn)
-        ok_btn = QPushButton("Выбрать")
-        ok_btn.setStyleSheet("background-color: #2563eb; border-color: #3b82f6; color: #ffffff;")
+
+        ok_btn = QPushButton("✓ Выбрать")
+        ok_btn.setObjectName("primaryBtn")
+        ok_btn.setCursor(Qt.PointingHandCursor)
         ok_btn.clicked.connect(self._accept_selected)
         btns.addWidget(ok_btn)
         lay.addLayout(btns)
@@ -296,72 +401,80 @@ class ItemPickerDialog(_FramelessModalDialog):
 
     def _populate(self) -> None:
         q = self._search.text().strip().lower()
-        self._list.clear()
+        self._list.setUpdatesEnabled(False)
+        try:
+            self._list.clear()
 
-        entries: list[tuple[str, str, str, str]] = []
-        if self.kind == "artefact":
-            pos_key = self._pos_cb.currentData() or ""
-            neg_key = self._neg_cb.currentData() or ""
-            matched: list[tuple[float, float, ArtifactDef]] = []
-            for a in self.catalog.list_artifacts():
-                if q and q not in a.name_ru.lower():
-                    continue
-                pos_val = 0.0
-                neg_val = 0.0
-                has_pos = not pos_key
-                has_neg = not neg_key
-                for st in a.stats:
-                    meta = get_stat_meta(st.key, st.name_ru)
-                    is_ben = (meta.higher_is_better and st.base_100 > 0) or (meta.is_debuff and st.base_100 < 0)
-                    is_harm = (meta.is_debuff and st.base_100 > 0) or (meta.higher_is_better and st.base_100 < 0)
-                    if pos_key and st.key == pos_key and is_ben:
-                        has_pos = True
-                        pos_val = abs(st.base_100)
-                    if neg_key and st.key == neg_key and is_harm:
-                        has_neg = True
-                        neg_val = abs(st.base_100)
-                if has_pos and has_neg:
-                    matched.append((pos_val, neg_val, a))
-            if pos_key or neg_key:
-                matched.sort(key=lambda row: (-row[0], row[1], row[2].name_ru.lower()))
-            for _pv, _nv, a in matched:
-                entries.append((a.item_id, a.name_ru, _format_artifact_preview(a), get_rarity_hex(a.color)))
-        elif self.kind == "container":
-            mode = self._sub_cb.currentData() or "all"
-            for c in self.catalog.list_containers():
-                if mode == "containers" and c.is_backpack:
-                    continue
-                if mode == "backpacks" and not c.is_backpack:
-                    continue
-                if q and q not in c.name_ru.lower():
-                    continue
-                tier = c.rank_ru or ITEM_RANK_RU.get(c.color, "Обычный")
-                kind_tag = "Рюкзак" if c.is_backpack else "Контейнер"
-                sub = f"[{tier}] {kind_tag}  •  Ячеек: {c.capacity}  •  Защита: {c.inner_protection:.1f}%  •  Эфф.: {c.effectiveness:.0f}%"
-                entries.append((c.item_id, c.name_ru, sub, get_rarity_hex(c.color)))
-        elif self.kind == "armor":
-            sub_filter = self._sub_cb.currentData() or ""
-            for arm in self.catalog.list_armors():
-                if sub_filter and arm.subcategory != sub_filter:
-                    continue
-                if q and q not in arm.name_ru.lower():
-                    continue
-                tier = arm.rank_ru or ITEM_RANK_RU.get(arm.color, "Обычный")
-                sub = f"[{tier}] {_format_armor_preview(arm)}"
-                entries.append((arm.item_id, arm.name_ru, sub, get_rarity_hex(arm.color)))
+            entries: list[tuple[str, str, str, str]] = []
+            if self.kind == "artefact":
+                pos_key = self._pos_cb.currentData() or ""
+                neg_key = self._neg_cb.currentData() or ""
+                matched: list[tuple[float, float, ArtifactDef]] = []
+                for a in self.catalog.list_artifacts():
+                    if q and q not in a.name_ru.lower():
+                        continue
+                    pos_val = 0.0
+                    neg_val = 0.0
+                    has_pos = not pos_key
+                    has_neg = not neg_key
+                    for st in a.stats:
+                        meta = get_stat_meta(st.key, st.name_ru)
+                        is_ben = (meta.higher_is_better and st.base_100 > 0) or (meta.is_debuff and st.base_100 < 0)
+                        is_harm = (meta.is_debuff and st.base_100 > 0) or (meta.higher_is_better and st.base_100 < 0)
+                        if pos_key and st.key == pos_key and is_ben:
+                            has_pos = True
+                            pos_val = abs(st.base_100)
+                        if neg_key and st.key == neg_key and is_harm:
+                            has_neg = True
+                            neg_val = abs(st.base_100)
+                    if has_pos and has_neg:
+                        matched.append((pos_val, neg_val, a))
+                if pos_key or neg_key:
+                    matched.sort(key=lambda row: (-row[0], row[1], row[2].name_ru.lower()))
+                for _pv, _nv, a in matched:
+                    entries.append((a.item_id, a.name_ru, _format_artifact_preview(a), _item_color_hex("artefact", a.color)))
+            elif self.kind == "container":
+                mode = self._sub_cb.currentData() or "all"
+                for c in self.catalog.list_containers():
+                    if mode == "containers" and c.is_backpack:
+                        continue
+                    if mode == "backpacks" and not c.is_backpack:
+                        continue
+                    if q and q not in c.name_ru.lower():
+                        continue
+                    tier = c.rank_ru or ITEM_RANK_RU.get(c.color, "Обычный")
+                    kind_tag = "Рюкзак" if c.is_backpack else "Контейнер"
+                    sub = f"[{tier}] {kind_tag}  •  Ячеек: {c.capacity}  •  Защита: {c.inner_protection:.1f}%  •  Эфф.: {c.effectiveness:.0f}%"
+                    cat_key = "backpacks" if c.is_backpack else "containers"
+                    entries.append((c.item_id, c.name_ru, sub, _item_color_hex(cat_key, c.color)))
+            elif self.kind == "armor":
+                sub_filter = self._sub_cb.currentData() or ""
+                for arm in self.catalog.list_armors():
+                    if sub_filter and arm.subcategory != sub_filter:
+                        continue
+                    if q and q not in arm.name_ru.lower():
+                        continue
+                    tier = arm.rank_ru or ITEM_RANK_RU.get(arm.color, "Обычный")
+                    sub = f"[{tier}] {_format_armor_preview(arm)}"
+                    entries.append((arm.item_id, arm.name_ru, sub, _item_color_hex("armor", arm.color)))
 
-        for iid, name, subtitle, color_hex in entries:
-            item = QListWidgetItem(f"{name}\n{subtitle}")
-            item.setData(Qt.UserRole, iid)
-            item.setForeground(QColor(color_hex))
-            pix = self.icon_loader.get_pixmap(iid, 34)
-            if pix is None:
-                pix = make_fallback_pixmap(34, color_hex)
-            item.setIcon(QIcon(pix))
-            self._list.addItem(item)
+            for iid, name, subtitle, color_hex in entries:
+                item = QListWidgetItem(f"{name}\n{subtitle}")
+                item.setData(Qt.UserRole, iid)
+                item.setForeground(QColor(color_hex))
+                pix = self.icon_loader.get_pixmap(iid, 36)
+                if pix is None:
+                    pix = make_fallback_pixmap(36, color_hex)
+                item.setIcon(QIcon(pix))
+                self._list.addItem(item)
 
-        if self._list.count() > 0:
-            self._list.setCurrentRow(0)
+            cnt = self._list.count()
+            self._count_lbl.setText(f"Найдено: {cnt}  •  Двойной клик для быстрого выбора")
+            self._empty_hint.setVisible(cnt == 0)
+            if cnt > 0:
+                self._list.setCurrentRow(0)
+        finally:
+            self._list.setUpdatesEnabled(True)
 
     def _accept_selected(self) -> None:
         cur = self._list.currentItem()
@@ -381,7 +494,13 @@ class BuffPickerDialog(_FramelessModalDialog):
         selected_ids: list[str],
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__("Выбор усилений", width=620, height=560, parent=parent)
+        super().__init__(
+            "Выбор усилений",
+            width=640,
+            height=570,
+            subtitle="Отметьте еду, напитки или медикаменты — их бонусы сразу добавятся к итогу сборки",
+            parent=parent,
+        )
         self.catalog = catalog
         self.icon_loader = icon_loader
         self.selected_buff_ids: list[str] = list(dict.fromkeys(selected_ids))
@@ -391,36 +510,45 @@ class BuffPickerDialog(_FramelessModalDialog):
         lay = self.content_layout
 
         top = QHBoxLayout()
+        top.setSpacing(6)
         self._cat_btns: dict[str, QPushButton] = {}
         for cat_key, cat_lbl in (("", "Все"), ("medicine", "Медикаменты"), ("food", "Еда"), ("drink", "Напитки")):
             b = QPushButton(cat_lbl)
             b.setCheckable(True)
             b.setChecked(cat_key == "")
+            b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _c=False, k=cat_key: self._set_cat(k))
             top.addWidget(b)
             self._cat_btns[cat_key] = b
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self._populate)
+
         self._search = QLineEdit()
+        self._search.setClearButtonEnabled(True)
         self._search.setPlaceholderText("Поиск усиления...")
-        self._search.textChanged.connect(self._populate)
+        self._search.textChanged.connect(lambda _t: self._search_timer.start())
         top.addWidget(self._search, 1)
         lay.addLayout(top)
 
         self._list = QListWidget()
         self._list.setIconSize(QSize(34, 34))
         self._list.itemChanged.connect(self._on_item_changed)
-        self._list.itemClicked.connect(self._on_item_clicked)
         lay.addWidget(self._list, 1)
 
         btns = QHBoxLayout()
         self._cnt_lbl = QLabel("")
-        self._cnt_lbl.setStyleSheet("color: #ffffff; font-weight: 700;")
+        self._cnt_lbl.setStyleSheet(f"color: {UI_COLORS['text_secondary']}; font-weight: 700; font-size: 12px;")
         btns.addWidget(self._cnt_lbl)
         btns.addStretch(1)
         clr_btn = QPushButton("Сбросить все")
+        clr_btn.setCursor(Qt.PointingHandCursor)
         clr_btn.clicked.connect(self._clear_all)
         btns.addWidget(clr_btn)
-        ok_btn = QPushButton("Готово")
-        ok_btn.setStyleSheet("background-color: #2563eb; border-color: #3b82f6; color: #ffffff; font-weight: 700;")
+        ok_btn = QPushButton("✓ Готово")
+        ok_btn.setObjectName("primaryBtn")
+        ok_btn.setCursor(Qt.PointingHandCursor)
         ok_btn.clicked.connect(self.accept)
         btns.addWidget(ok_btn)
         lay.addLayout(btns)
@@ -438,6 +566,7 @@ class BuffPickerDialog(_FramelessModalDialog):
         q = self._search.text().strip().lower()
         active_set = set(self.selected_buff_ids)
         self._populating = True
+        self._list.setUpdatesEnabled(False)
         try:
             self._list.clear()
             for bf in self.catalog.list_buffs():
@@ -453,21 +582,16 @@ class BuffPickerDialog(_FramelessModalDialog):
                 item.setData(Qt.UserRole, bf.item_id)
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Checked if bf.item_id in active_set else Qt.Unchecked)
-                item.setForeground(QColor("#ffffff"))
+                item.setForeground(QColor(UI_COLORS["text_primary"]))
                 pix = self.icon_loader.get_pixmap(bf.item_id, 34)
                 if pix is None:
-                    pix = make_fallback_pixmap(34, get_rarity_hex(bf.color))
+                    pix = make_fallback_pixmap(34, _item_color_hex("medicine", bf.color))
                 item.setIcon(QIcon(pix))
                 self._list.addItem(item)
         finally:
+            self._list.setUpdatesEnabled(True)
             self._populating = False
         self._update_count()
-
-    def _on_item_clicked(self, item: QListWidgetItem) -> None:
-        if self._populating:
-            return
-        new_state = Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
-        item.setCheckState(new_state)
 
     def _on_item_changed(self, item: QListWidgetItem) -> None:
         if self._populating:
@@ -488,7 +612,7 @@ class BuffPickerDialog(_FramelessModalDialog):
         self._populate()
 
     def _update_count(self) -> None:
-        self._cnt_lbl.setText(f"Выбрано: {len(self.selected_buff_ids)}")
+        self._cnt_lbl.setText(f"Выбрано усилений: {len(self.selected_buff_ids)}")
 
 
 class BuildCompareDialog(_FramelessModalDialog):
@@ -503,20 +627,32 @@ class BuildCompareDialog(_FramelessModalDialog):
         initial_a_idx: int = 0,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__("Сравнение сборок", width=780, height=620, parent=parent)
+        super().__init__(
+            "Сравнение сборок",
+            width=800,
+            height=630,
+            subtitle="Зелёным отмечены показатели, где сборка B лучше сборки A; красным — где уступает",
+            parent=parent,
+        )
         self.builds = builds
         self.catalog = catalog
         self.prices_by_build = prices_by_build
         self.on_request_prices = on_request_prices
 
         lay = self.content_layout
+        c = UI_COLORS
 
         sel_row = QHBoxLayout()
-        sel_row.addWidget(QLabel("Сборка A:"))
+        sel_row.setSpacing(8)
+        lbl_a = QLabel("Сборка A:")
+        lbl_a.setStyleSheet(f"color: {c['text_secondary']}; font-weight: 700;")
+        sel_row.addWidget(lbl_a)
         self._cb_a = QComboBox()
         sel_row.addWidget(self._cb_a, 1)
-        sel_row.addSpacing(12)
-        sel_row.addWidget(QLabel("Сборка B:"))
+        sel_row.addSpacing(8)
+        lbl_b = QLabel("Сборка B:")
+        lbl_b.setStyleSheet(f"color: {c['text_secondary']}; font-weight: 700;")
+        sel_row.addWidget(lbl_b)
         self._cb_b = QComboBox()
         sel_row.addWidget(self._cb_b, 1)
 
@@ -533,29 +669,39 @@ class BuildCompareDialog(_FramelessModalDialog):
 
         if self.on_request_prices is not None:
             ref_btn = QPushButton("💰 Обновить цены обеих")
+            ref_btn.setObjectName("primaryBtn")
+            ref_btn.setCursor(Qt.PointingHandCursor)
+            ref_btn.setToolTip("Запросить актуальные минимальные цены выкупа для обеих сборок")
             ref_btn.clicked.connect(self._refresh_both_prices)
             sel_row.addWidget(ref_btn)
         lay.addLayout(sel_row)
 
         self._price_bar = QFrame()
-        self._price_bar.setStyleSheet("background-color: #121824; border: 1px solid #222b3d; border-radius: 8px;")
+        self._price_bar.setStyleSheet(
+            f"background-color: {c['bg_surface']}; border: 1px solid {c['border']}; border-radius: 10px;"
+        )
         pb_lay = QHBoxLayout(self._price_bar)
-        pb_lay.setContentsMargins(12, 8, 12, 8)
+        pb_lay.setContentsMargins(14, 10, 14, 10)
+        pb_lay.setSpacing(12)
         self._lbl_pa = QLabel("Цена A: —")
+        self._lbl_pa.setStyleSheet(f"font-weight: 700; color: {c['text_primary']};")
         self._lbl_pb = QLabel("Цена B: —")
+        self._lbl_pb.setStyleSheet(f"font-weight: 700; color: {c['text_primary']};")
         self._lbl_pdiff = QLabel("Разница: —")
-        self._lbl_pdiff.setStyleSheet("font-weight: 700;")
+        self._lbl_pdiff.setStyleSheet(f"font-weight: 700; color: {c['text_secondary']};")
         pb_lay.addWidget(self._lbl_pa, 1)
         pb_lay.addWidget(self._lbl_pb, 1)
         pb_lay.addWidget(self._lbl_pdiff, 1)
         lay.addWidget(self._price_bar)
 
         self._table = QTableWidget(0, 4)
+        self._table.setAlternatingRowColors(True)
         self._table.setHorizontalHeaderLabels(["Характеристика", "Сборка A", "Сборка B", "Δ (B − A)"])
         self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for col in (1, 2, 3):
             self._table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setDefaultSectionSize(30)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setSelectionMode(QTableWidget.NoSelection)
         lay.addWidget(self._table, 1)
@@ -563,6 +709,7 @@ class BuildCompareDialog(_FramelessModalDialog):
         close_row = QHBoxLayout()
         close_row.addStretch(1)
         close_btn = QPushButton("Закрыть")
+        close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(self.accept)
         close_row.addWidget(close_btn)
         lay.addLayout(close_row)
@@ -593,17 +740,17 @@ class BuildCompareDialog(_FramelessModalDialog):
         pa = pa_sum.total_buyout if pa_sum is not None else None
         pb = pb_sum.total_buyout if pb_sum is not None else None
 
-        self._lbl_pa.setText(f"Цена A: {fmt_rub(pa) if pa is not None else 'не обновл.'}")
-        self._lbl_pb.setText(f"Цена B: {fmt_rub(pb) if pb is not None else 'не обновл.'}")
+        self._lbl_pa.setText(f"Цена A: {fmt_rub(pa) + ' ₽' if pa is not None else 'не обновл.'}")
+        self._lbl_pb.setText(f"Цена B: {fmt_rub(pb) + ' ₽' if pb is not None else 'не обновл.'}")
         cmp = compare_builds(sa, pa, sb, pb)
         if cmp.price_diff is not None:
             sign = "+" if cmp.price_diff > 0 else ""
-            col = "#ef4444" if cmp.price_diff > 0 else ("#22c55e" if cmp.price_diff < 0 else "#94a3b8")
-            self._lbl_pdiff.setText(f"Разница: {sign}{fmt_rub(cmp.price_diff)}")
+            col = UI_COLORS["red_soft"] if cmp.price_diff > 0 else (UI_COLORS["green_soft"] if cmp.price_diff < 0 else UI_COLORS["text_secondary"])
+            self._lbl_pdiff.setText(f"Разница (B − A): {sign}{fmt_rub(cmp.price_diff)} ₽")
             self._lbl_pdiff.setStyleSheet(f"font-weight: 700; color: {col};")
         else:
             self._lbl_pdiff.setText("Разница: —")
-            self._lbl_pdiff.setStyleSheet("font-weight: 700; color: #94a3b8;")
+            self._lbl_pdiff.setStyleSheet(f"font-weight: 700; color: {UI_COLORS['text_secondary']};")
 
         self._table.setRowCount(len(cmp.rows))
         for r, row in enumerate(cmp.rows):
@@ -614,11 +761,11 @@ class BuildCompareDialog(_FramelessModalDialog):
             for it in (it_a, it_b, it_d):
                 it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if row.is_improvement is True:
-                it_d.setForeground(QColor("#22c55e"))
+                it_d.setForeground(QColor(UI_COLORS["green_soft"]))
             elif row.is_improvement is False:
-                it_d.setForeground(QColor("#ef4444"))
+                it_d.setForeground(QColor(UI_COLORS["red_soft"]))
             else:
-                it_d.setForeground(QColor("#94a3b8"))
+                it_d.setForeground(QColor(UI_COLORS["text_secondary"]))
             self._table.setItem(r, 1, it_a)
             self._table.setItem(r, 2, it_b)
             self._table.setItem(r, 3, it_d)
@@ -629,8 +776,8 @@ class QtBuildCalculatorPage(QWidget):
 
     _sync_progress_sig = Signal(int, int)
     _sync_done_sig = Signal(int, int)
-    _prices_ready_sig = Signal(str, object)
-    _prices_error_sig = Signal(str, str)
+    _prices_ready_sig = Signal(int, str, object)
+    _prices_error_sig = Signal(int, str, str)
 
     def __init__(
         self,
@@ -664,6 +811,8 @@ class QtBuildCalculatorPage(QWidget):
         self._builds: list[BuildConfig] = load_builds(self.builds_path)
         self._current_build_idx: int = 0
         self._prices_by_build: dict[str, BuildPriceSummary] = {}
+        self._prices_gen = 0
+        self._inflight_price_fetches = 0
         self._compare_dlg: BuildCompareDialog | None = None
 
         self._sync_progress_sig.connect(self._on_sync_progress)
@@ -675,7 +824,12 @@ class QtBuildCalculatorPage(QWidget):
         self._icon_refresh_timer = QTimer(self)
         self._icon_refresh_timer.setSingleShot(True)
         self._icon_refresh_timer.setInterval(180)
-        self._icon_refresh_timer.timeout.connect(self._refresh_all)
+        self._icon_refresh_timer.timeout.connect(self._refresh_icons_only)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(350)
+        self._save_timer.timeout.connect(self._flush_save_builds)
 
         self._build_ui()
         self._register_catalog_icons()
@@ -686,11 +840,18 @@ class QtBuildCalculatorPage(QWidget):
         self._current_build_idx = max(0, min(len(self._builds) - 1, self._current_build_idx))
         return self._builds[self._current_build_idx]
 
-    def _save_builds(self) -> None:
+    def _save_builds(self, *, immediate: bool = False) -> None:
+        if immediate:
+            self._save_timer.stop()
+            self._flush_save_builds()
+            return
+        self._save_timer.start()
+
+    def _flush_save_builds(self) -> None:
         try:
             save_builds(self.builds_path, self._builds)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.on_status(f"Ошибка сохранения сборок: {exc}")
 
     def _register_catalog_icons(self) -> None:
         mapping: dict[str, str] = {}
@@ -742,98 +903,175 @@ class QtBuildCalculatorPage(QWidget):
             if not self._sync_started and self.catalog.missing_count() > 0:
                 self._start_catalog_sync()
 
+    def _refresh_icons_only(self) -> None:
+        """Update only visible icon pixmaps without tearing down layouts."""
+        c = UI_COLORS
+        b = self.current_build
+        cont = self.catalog.get_container(b.container_id)
+        if cont is not None:
+            cat_key = "backpacks" if cont.is_backpack else "containers"
+            pix = self.icon_loader.get_pixmap(cont.item_id, 46)
+            self._cont_icon.setPixmap(pix or make_fallback_pixmap(46, _item_color_hex(cat_key, cont.color)))
+        arm = self.catalog.get_armor(b.armor_id)
+        if arm is not None:
+            pix = self.icon_loader.get_pixmap(arm.item_id, 46)
+            self._armor_icon.setPixmap(pix or make_fallback_pixmap(46, _item_color_hex("armor", arm.color)))
+        slot = self._current_slot()
+        if slot is not None:
+            q_hex = QUALITY_UI_HEX.get(slot.quality, c["text_primary"])
+            pix = self.icon_loader.get_pixmap(slot.item_id, 40)
+            self._art_icon.setPixmap(pix or make_fallback_pixmap(40, q_hex))
+        self._refresh_container_and_slots()
+        self._refresh_buffs_chips()
+
     def on_context_changed(self) -> None:
-        # Clear cached prices when region or API mode changes.
+        # Clear cached prices and invalidate in-flight fetches when region or API mode changes.
+        self._prices_gen += 1
+        self._inflight_price_fetches = 0
+        self._fetch_prices_btn.setEnabled(True)
+        self._fetch_prices_btn.setText("💰 Обновить цены")
         self._prices_by_build.clear()
         self._refresh_price_panel()
 
     def shutdown(self) -> None:
         self._stop_event.set()
-        self._save_builds()
+        self._prices_gen += 1
+        self._icon_refresh_timer.stop()
+        self._save_timer.stop()
+        self._flush_save_builds()
 
     # ---------------- UI Construction ----------------
 
     def _build_ui(self) -> None:
-        self.setStyleSheet(
-            "QWidget { color: #ffffff; font-weight: 600; }"
-            "QLabel { color: #ffffff; font-weight: 600; }"
-            "QPushButton { color: #ffffff; font-weight: 700; }"
-            "QPushButton:hover { border-color: #3b4f73; }"
-            "QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { color: #ffffff; font-weight: 700; }"
-            "QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus { border-color: #38bdf8; }"
-            + _SCROLLBAR_QSS
-        )
+        c = UI_COLORS
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Top build management bar
+        # 1. Top Build Management Bar
         top_bar = QFrame()
         top_bar.setObjectName("filterBar")
         tbl = QHBoxLayout(top_bar)
-        tbl.setContentsMargins(10, 6, 10, 6)
-        tbl.setSpacing(6)
+        tbl.setContentsMargins(14, 8, 14, 8)
+        tbl.setSpacing(8)
 
         self._tabs_lay = QHBoxLayout()
-        self._tabs_lay.setSpacing(4)
+        self._tabs_lay.setContentsMargins(0, 0, 0, 0)
+        self._tabs_lay.setSpacing(6)
         tbl.addLayout(self._tabs_lay)
 
-        add_build_btn = QPushButton("+")
-        add_build_btn.setFixedWidth(28)
-        add_build_btn.setToolTip("Создать новую сборку (до 20)")
+        add_build_btn = QPushButton("+ Новая")
+        add_build_btn.setObjectName("pillBtn")
+        add_build_btn.setCursor(Qt.PointingHandCursor)
+        add_build_btn.setToolTip(
+            format_rich_tooltip("Создать новую сборку", "Добавляет чистую вкладку для новой сборки (до 20 сборок).")
+        )
         add_build_btn.clicked.connect(self._add_build)
         tbl.addWidget(add_build_btn)
 
         dup_btn = QPushButton("Копия")
-        dup_btn.setToolTip("Дублировать текущую сборку")
+        dup_btn.setObjectName("ghostBtn")
+        dup_btn.setCursor(Qt.PointingHandCursor)
+        dup_btn.setToolTip(
+            format_rich_tooltip(
+                "Дублировать сборку",
+                "Создаёт копию текущей сборки — удобно, чтобы заменить 1–2 артефакта и сравнить варианты.",
+            )
+        )
         dup_btn.clicked.connect(self._duplicate_build)
         tbl.addWidget(dup_btn)
 
         ren_btn = QPushButton("✏")
-        ren_btn.setFixedWidth(28)
-        ren_btn.setToolTip("Переименовать сборку")
+        ren_btn.setObjectName("ghostBtn")
+        ren_btn.setFixedWidth(30)
+        ren_btn.setCursor(Qt.PointingHandCursor)
+        ren_btn.setToolTip("Переименовать текущую сборку")
         ren_btn.clicked.connect(self._rename_build)
         tbl.addWidget(ren_btn)
 
         del_btn = QPushButton("✕")
-        del_btn.setFixedWidth(28)
-        del_btn.setToolTip("Удалить сборку")
+        del_btn.setObjectName("ghostBtn")
+        del_btn.setFixedWidth(30)
+        del_btn.setCursor(Qt.PointingHandCursor)
+        del_btn.setToolTip("Удалить текущую сборку (или очистить, если она единственная)")
         del_btn.clicked.connect(self._delete_build)
         tbl.addWidget(del_btn)
 
         tbl.addStretch(1)
 
+        sep_v = QFrame()
+        sep_v.setFixedSize(1, 22)
+        sep_v.setStyleSheet(f"background-color: {c['border']};")
+        tbl.addWidget(sep_v)
+
         self._sync_lbl = QLabel("")
-        self._sync_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+        self._sync_lbl.setStyleSheet(make_pill_style(c["amber_soft"], bg_alpha=0.14, border_alpha=0.35))
         self._sync_lbl.setVisible(False)
         tbl.addWidget(self._sync_lbl)
 
         self._top_price_lbl = QLabel("Цена сборки: —")
-        self._top_price_lbl.setStyleSheet(
-            "background-color: #141c2b; border: 1px solid #2a3650; border-radius: 6px; "
-            "padding: 4px 10px; font-weight: 700; color: #fbbf24;"
+        self._top_price_lbl.setStyleSheet(make_pill_style(c["amber_soft"], bg_alpha=0.14, border_alpha=0.38, radius=8, padding="5px 11px", font_size=12))
+        self._top_price_lbl.setToolTip(
+            format_rich_tooltip(
+                "Суммарная цена артефактов",
+                "Сумма минимальных цен выкупа на аукционе для всех артефактов в сборке с учётом их редкости и заточки.",
+            )
         )
         tbl.addWidget(self._top_price_lbl)
 
         self._fetch_prices_btn = QPushButton("💰 Обновить цены")
-        self._fetch_prices_btn.setStyleSheet("background-color: #1d4ed8; border-color: #3b82f6; color: #ffffff; font-weight: 700;")
+        self._fetch_prices_btn.setObjectName("primaryBtn")
+        self._fetch_prices_btn.setCursor(Qt.PointingHandCursor)
+        self._fetch_prices_btn.setToolTip(
+            format_rich_tooltip(
+                "Узнать живые цены на аукционе",
+                "Запрашивает активные лоты аукциона для каждого артефакта в вашей сборке и считает минимальный бюджет.",
+            )
+        )
         self._fetch_prices_btn.clicked.connect(lambda: self._fetch_prices_for_build(self.current_build))
         tbl.addWidget(self._fetch_prices_btn)
 
         compare_btn = QPushButton("⚖ Сравнить")
+        compare_btn.setCursor(Qt.PointingHandCursor)
+        compare_btn.setToolTip(
+            format_rich_tooltip(
+                "Сравнить две сборки",
+                "Открывает таблицу сравнения характеристик и стоимости двух любых ваших сборок рядом.",
+            )
+        )
         compare_btn.clicked.connect(self._open_compare_dialog)
         tbl.addWidget(compare_btn)
 
         clear_btn = QPushButton("🗑 Очистить")
+        clear_btn.setObjectName("ghostBtn")
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setToolTip("Убрать контейнер, броню, артефакты и усиления из текущей сборки")
         clear_btn.clicked.connect(self._clear_build)
         tbl.addWidget(clear_btn)
 
         root.addWidget(top_bar)
 
+        # Body container
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(14, 10, 14, 12)
+        body_lay.setSpacing(10)
+
+        # Beginner-friendly dismissible step banner
+        self._guide_banner = InfoBanner(
+            "1) Слева выберите контейнер и броню  →  2) Нажмите на пустую ячейку, чтобы добавить артефакт  →  "
+            "3) Настройте заточку/качество по центру и нажмите «💰 Обновить цены» для оценки на аукционе.",
+            kind="tip",
+            title="Конструктор сборок STALCRAFT",
+            dismissible=True,
+        )
+        body_lay.addWidget(self._guide_banner)
+
         # 3-Column Splitter
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
-        root.addWidget(splitter, 1)
+        splitter.setHandleWidth(8)
+        body_lay.addWidget(splitter, 1)
 
         splitter.addWidget(self._build_left_column())
         splitter.addWidget(self._build_middle_column())
@@ -842,22 +1080,20 @@ class QtBuildCalculatorPage(QWidget):
         splitter.setStretchFactor(1, 4)
         splitter.setStretchFactor(2, 3)
 
-    def _make_card(self, title: str = "") -> tuple[QFrame, QVBoxLayout]:
+        root.addWidget(body, 1)
+
+    def _make_card(self, title: str = "", subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
         card = QFrame()
-        card.setStyleSheet(
-            "QFrame { background-color: #10141d; border: 1px solid #202838; border-radius: 10px; }"
-            "QLabel { border: none; background: transparent; }"
-        )
+        card.setObjectName("cardFrame")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 10, 12, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
         if title:
-            hdr = QLabel(title)
-            hdr.setStyleSheet("font-size: 14px; font-weight: 700; color: #f8fafc;")
-            lay.addWidget(hdr)
+            lay.addWidget(SectionHeader(title, subtitle))
         return card, lay
 
     def _build_left_column(self) -> QWidget:
+        c = UI_COLORS
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -867,37 +1103,58 @@ class QtBuildCalculatorPage(QWidget):
         lay.setSpacing(10)
 
         # Container slots card
-        slots_card, sc_lay = self._make_card("Контейнер")
+        slots_card, sc_lay = self._make_card(
+            "Ячейки контейнера",
+            "Нажмите на ячейку, чтобы добавить или настроить артефакт",
+        )
         self._slots_lay = QVBoxLayout()
         self._slots_lay.setSpacing(6)
         sc_lay.addLayout(self._slots_lay)
         lay.addWidget(slots_card)
 
         # Selected container card
-        cont_card, cc_lay = self._make_card()
+        cont_card, cc_lay = self._make_card("Контейнер / рюкзак")
         c_row = QHBoxLayout()
+        c_row.setSpacing(10)
         self._cont_icon = QLabel()
         self._cont_icon.setFixedSize(52, 52)
         self._cont_icon.setAlignment(Qt.AlignCenter)
-        self._cont_icon.setStyleSheet("background-color: #161d2b; border: 1px solid #263147; border-radius: 8px;")
+        self._cont_icon.setStyleSheet(
+            f"background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 9px;"
+        )
         c_row.addWidget(self._cont_icon)
 
         c_info = QVBoxLayout()
-        c_info.setSpacing(3)
+        c_info.setSpacing(4)
         self._cont_name = QLabel("Контейнер не выбран")
-        self._cont_name.setStyleSheet("font-size: 13px; font-weight: 700; color: #f59e0b;")
+        self._cont_name.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {c['amber_soft']};")
         self._cont_name.setWordWrap(True)
         c_info.addWidget(self._cont_name)
         self._cont_meta = QLabel("По умолчанию: 6 ячеек, 100% эфф.")
-        self._cont_meta.setStyleSheet("font-size: 12px; font-weight: 600; color: #f1f5f9;")
+        self._cont_meta.setStyleSheet(f"font-size: 11px; color: {c['text_secondary']};")
+        self._cont_meta.setWordWrap(True)
+        self._cont_meta.setToolTip(
+            format_rich_tooltip(
+                "Параметры контейнера",
+                "• Защита (%) — снижает вредное заражение от артефактов внутри.\n"
+                "• Эффективность (%) — усиливает полезные свойства артефактов.",
+            )
+        )
         c_info.addWidget(self._cont_meta)
 
         c_btns = QHBoxLayout()
+        c_btns.setSpacing(6)
         pick_cont_btn = QPushButton("Выбрать контейнер / рюкзак")
+        pick_cont_btn.setCursor(Qt.PointingHandCursor)
+        pick_cont_btn.setToolTip("Открыть каталог контейнеров и рюкзаков")
         pick_cont_btn.clicked.connect(self._pick_container)
-        c_btns.addWidget(pick_cont_btn)
+        c_btns.addWidget(pick_cont_btn, 1)
+
         clr_cont_btn = QPushButton("✕")
+        clr_cont_btn.setObjectName("ghostBtn")
         clr_cont_btn.setFixedWidth(30)
+        clr_cont_btn.setCursor(Qt.PointingHandCursor)
+        clr_cont_btn.setToolTip("Снять контейнер (вернуться к 6 стандартным ячейкам)")
         clr_cont_btn.clicked.connect(self._clear_container)
         c_btns.addWidget(clr_cont_btn)
         c_info.addLayout(c_btns)
@@ -907,37 +1164,54 @@ class QtBuildCalculatorPage(QWidget):
         lay.addWidget(cont_card)
 
         # Armor card
-        armor_card, ac_lay = self._make_card()
+        armor_card, ac_lay = self._make_card("Бронекостюм")
         a_row = QHBoxLayout()
+        a_row.setSpacing(10)
         self._armor_icon = QLabel()
         self._armor_icon.setFixedSize(52, 52)
         self._armor_icon.setAlignment(Qt.AlignCenter)
-        self._armor_icon.setStyleSheet("background-color: #161d2b; border: 1px solid #263147; border-radius: 8px;")
+        self._armor_icon.setStyleSheet(
+            f"background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 9px;"
+        )
         a_row.addWidget(self._armor_icon)
 
         a_info = QVBoxLayout()
-        a_info.setSpacing(3)
+        a_info.setSpacing(4)
         self._armor_name = QLabel("Броня не выбрана")
-        self._armor_name.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0;")
+        self._armor_name.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {c['text_primary']};")
         self._armor_name.setWordWrap(True)
         a_info.addWidget(self._armor_name)
-        self._armor_meta = QLabel("—")
-        self._armor_meta.setStyleSheet("font-size: 12px; font-weight: 600; color: #f1f5f9;")
+        self._armor_meta = QLabel("Добавьте броню для расчёта EHP и скорости")
+        self._armor_meta.setStyleSheet(f"font-size: 11px; color: {c['text_secondary']};")
+        self._armor_meta.setWordWrap(True)
         a_info.addWidget(self._armor_meta)
 
         a_ctrl = QHBoxLayout()
-        a_ctrl.addWidget(QLabel("Заточка:"))
+        a_ctrl.setSpacing(6)
+        upg_lbl = QLabel("Заточка:")
+        upg_lbl.setStyleSheet(f"font-size: 11px; color: {c['text_secondary']};")
+        a_ctrl.addWidget(upg_lbl)
         self._armor_upg = QSpinBox()
         self._armor_upg.setRange(0, 15)
         self._armor_upg.setPrefix("+")
-        self._armor_upg.setFixedWidth(58)
+        self._armor_upg.setFixedWidth(62)
+        self._armor_upg.setToolTip(
+            format_rich_tooltip("Заточка брони", "Каждый уровень заточки (+0..+15) увеличивает пулестойкость брони на 2.2%.")
+        )
         self._armor_upg.valueChanged.connect(self._on_armor_upgrade_changed)
         a_ctrl.addWidget(self._armor_upg)
+
         pick_arm_btn = QPushButton("Выбрать")
+        pick_arm_btn.setCursor(Qt.PointingHandCursor)
+        pick_arm_btn.setToolTip("Выбрать бронекостюм из каталога")
         pick_arm_btn.clicked.connect(self._pick_armor)
-        a_ctrl.addWidget(pick_arm_btn)
+        a_ctrl.addWidget(pick_arm_btn, 1)
+
         clr_arm_btn = QPushButton("✕")
+        clr_arm_btn.setObjectName("ghostBtn")
         clr_arm_btn.setFixedWidth(30)
+        clr_arm_btn.setCursor(Qt.PointingHandCursor)
+        clr_arm_btn.setToolTip("Снять бронекостюм")
         clr_arm_btn.clicked.connect(self._clear_armor)
         a_ctrl.addWidget(clr_arm_btn)
         a_info.addLayout(a_ctrl)
@@ -951,6 +1225,7 @@ class QtBuildCalculatorPage(QWidget):
         return scroll
 
     def _build_middle_column(self) -> QWidget:
+        c = UI_COLORS
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -959,60 +1234,91 @@ class QtBuildCalculatorPage(QWidget):
         lay.setContentsMargins(2, 0, 2, 0)
         lay.setSpacing(10)
 
-        # Artifact Properties Editor Card
-        art_card, ae_lay = self._make_card("Свойства артефакта")
-        self._art_empty_lbl = QLabel("Выберите или заполните ячейку в разделе «Контейнер».")
-        self._art_empty_lbl.setStyleSheet("color: #f1f5f9; font-size: 12px; font-weight: 600; padding: 6px 0;")
-        ae_lay.addWidget(self._art_empty_lbl)
+        # Artifact Properties Editor Card with smooth AnimatedStackedWidget (Empty vs Editor)
+        art_card, ae_lay = self._make_card(
+            "Настройка артефакта",
+            "Заточка, процент качества, редкость и доп. свойства выбранной ячейки",
+        )
+
+        self._art_stack = AnimatedStackedWidget(duration_ms=UI_ANIM_MS["fast"], start_opacity=0.84)
+
+        self._art_empty_card = EmptyStateCard(
+            "✨",
+            "Ячейка пока пуста",
+            "Нажмите кнопку ниже, чтобы вставить артефакт в выбранную ячейку, или кликните по любой ячейке слева.",
+            action_text="+ Выбрать артефакт",
+            on_action=lambda: self._pick_artifact_for_slot(self._selected_slot_idx),
+        )
+        self._art_stack.addWidget(self._art_empty_card)
 
         self._art_editor_box = QWidget()
         eb = QVBoxLayout(self._art_editor_box)
         eb.setContentsMargins(0, 0, 0, 0)
-        eb.setSpacing(8)
+        eb.setSpacing(10)
 
         # Header row
         ah = QHBoxLayout()
+        ah.setSpacing(10)
         self._art_icon = QLabel()
-        self._art_icon.setFixedSize(44, 44)
+        self._art_icon.setFixedSize(46, 46)
         self._art_icon.setAlignment(Qt.AlignCenter)
-        self._art_icon.setStyleSheet("background-color: #161d2b; border: 1px solid #263147; border-radius: 8px;")
+        self._art_icon.setStyleSheet(
+            f"background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 9px;"
+        )
         ah.addWidget(self._art_icon)
 
         ah_text = QVBoxLayout()
+        ah_text.setSpacing(2)
         self._art_title = QLabel("—")
         self._art_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        self._art_title.setWordWrap(True)
         ah_text.addWidget(self._art_title)
         self._art_price_lbl = QLabel("Цена на аукционе: —")
-        self._art_price_lbl.setStyleSheet("font-size: 11px; color: #fbbf24;")
+        self._art_price_lbl.setStyleSheet(f"font-size: 11px; color: {c['amber_soft']}; font-weight: 600;")
         ah_text.addWidget(self._art_price_lbl)
         ah.addLayout(ah_text, 1)
 
         swap_btn = QPushButton("Сменить")
+        swap_btn.setCursor(Qt.PointingHandCursor)
+        swap_btn.setToolTip("Заменить артефакт в этой ячейке на другой")
         swap_btn.clicked.connect(lambda: self._pick_artifact_for_slot(self._selected_slot_idx))
         ah.addWidget(swap_btn)
 
-        mkt_btn = QPushButton("📈 В рынок")
+        mkt_btn = QPushButton("📈 Рынок")
+        mkt_btn.setCursor(Qt.PointingHandCursor)
+        mkt_btn.setToolTip("Открыть историю продаж и активные лоты этого артефакта во вкладке «Рынок и история»")
         mkt_btn.clicked.connect(self._open_selected_in_market)
         ah.addWidget(mkt_btn)
         eb.addLayout(ah)
 
-        # Two-column artifact stats preview (name left, green/red value right)
-        self._art_stats_lay = QVBoxLayout()
-        self._art_stats_lay.setSpacing(2)
-        eb.addLayout(self._art_stats_lay)
-
-        sep = QFrame()
-        sep.setFixedHeight(1)
-        sep.setStyleSheet("background-color: #202838; border: none;")
-        eb.addWidget(sep)
+        # Two-column artifact stats preview box
+        stats_box = QFrame()
+        stats_box.setObjectName("artStatsBox")
+        stats_box.setStyleSheet(
+            f"QFrame#artStatsBox {{ background-color: {c['bg_input']}; border: 1px solid {c['border_subtle']}; border-radius: 8px; }}"
+            "QFrame#artStatsBox QLabel { border: none; background: transparent; }"
+        )
+        self._art_stats_lay = QVBoxLayout(stats_box)
+        self._art_stats_lay.setContentsMargins(10, 8, 10, 8)
+        self._art_stats_lay.setSpacing(3)
+        eb.addWidget(stats_box)
 
         # Уровень (0..15 + presets 0, 5, 10, 15)
         up_top = QHBoxLayout()
-        up_top.addWidget(QLabel("Уровень:"))
+        up_lbl = QLabel("Уровень заточки")
+        up_lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {c['text_secondary']};")
+        up_top.addWidget(up_lbl)
         up_top.addStretch(1)
         self._upg_spin = QSpinBox()
         self._upg_spin.setRange(0, 15)
-        self._upg_spin.setFixedWidth(72)
+        self._upg_spin.setPrefix("+")
+        self._upg_spin.setFixedWidth(74)
+        self._upg_spin.setToolTip(
+            format_rich_tooltip(
+                "Заточка артефакта (+0..+15)",
+                "Усиливает полезные свойства артефакта. На +5, +10 и +15 открываются дополнительные свойства.",
+            )
+        )
         self._upg_spin.valueChanged.connect(self._on_upgrade_changed)
         up_top.addWidget(self._upg_spin)
         eb.addLayout(up_top)
@@ -1021,8 +1327,14 @@ class QtBuildCalculatorPage(QWidget):
         up_btns.setSpacing(6)
         self._upg_preset_btns: dict[int, QPushButton] = {}
         for lv in (0, 5, 10, 15):
-            qb = QPushButton(str(lv))
+            qb = QPushButton(f"+{lv}")
+            qb.setObjectName("pillBtn")
             qb.setCheckable(True)
+            qb.setCursor(Qt.PointingHandCursor)
+            qb.setToolTip(
+                f"Установить заточку +{lv}"
+                + (f" (открывает {lv // 5} доп. св-в)" if lv > 0 else " (без доп. свойств)")
+            )
             qb.clicked.connect(lambda _c=False, v=lv: self._upg_spin.setValue(v))
             up_btns.addWidget(qb, 1)
             self._upg_preset_btns[lv] = qb
@@ -1030,14 +1342,23 @@ class QtBuildCalculatorPage(QWidget):
 
         # Качество (85..175 + colored presets 100, 115, 130, 145, 160, 175)
         pct_top = QHBoxLayout()
-        pct_top.addWidget(QLabel("Качество:"))
+        pct_lbl = QLabel("Качество (процент)")
+        pct_lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {c['text_secondary']};")
+        pct_top.addWidget(pct_lbl)
         pct_top.addStretch(1)
         self._pct_spin = QDoubleSpinBox()
         self._pct_spin.setRange(85.0, 175.0)
         self._pct_spin.setSingleStep(0.5)
         self._pct_spin.setDecimals(1)
         self._pct_spin.setSuffix("%")
-        self._pct_spin.setFixedWidth(82)
+        self._pct_spin.setFixedWidth(86)
+        self._pct_spin.setToolTip(
+            format_rich_tooltip(
+                "Процент качества артефакта",
+                "Чем выше процент (85%–175%), тем сильнее характеристики и выше редкость артефакта.",
+                "Можно быстро выбрать максимум для нужной редкости кнопками ниже.",
+            )
+        )
         self._pct_spin.valueChanged.connect(self._on_percent_spin_changed)
         pct_top.addWidget(self._pct_spin)
         eb.addLayout(pct_top)
@@ -1047,17 +1368,26 @@ class QtBuildCalculatorPage(QWidget):
         _pct_presets = (
             (0, 100, "#374151", "#6b7280"),
             (1, 115, "#166534", "#22c55e"),
-            (2, 130, "#1e40af", "#3b82f6"),
+            (2, 130, "#c26227", "#e07a38"),
             (3, 145, "#6b21a8", "#a855f7"),
             (4, 160, "#991b1b", "#ef4444"),
             (5, 175, "#854d0e", "#eab308"),
         )
         self._pct_preset_btns: dict[int, QPushButton] = {}
         for q_preset, p_val, bg, brd in _pct_presets:
-            pb = QPushButton(str(p_val))
+            q_name = QUALITY_FULL_NAMES.get(q_preset, "")
+            lo, hi = QUALITY_PERCENT_RANGES.get(q_preset, (85.0, 175.0))
+            pb = QPushButton(f"{p_val}%")
+            pb.setCursor(Qt.PointingHandCursor)
+            pb.setToolTip(
+                format_rich_tooltip(
+                    f"{q_name} ({p_val}%)",
+                    f"Выставляет редкость «{q_name}» (диапазон {lo:.0f}%–{hi:.0f}%) на максимум {p_val}%.",
+                )
+            )
             pb.setStyleSheet(
-                f"QPushButton {{ background-color: {bg}; border: 1px solid {brd}; border-radius: 5px; "
-                "padding: 4px 0; color: #ffffff; font-weight: 800; }}"
+                f"QPushButton {{ background-color: {bg}; border: 1px solid {brd}; border-radius: 6px; "
+                "padding: 4px 0; color: #ffffff; font-weight: 700; font-size: 11px; }"
                 "QPushButton:hover { border: 1px solid #ffffff; }"
             )
             pb.clicked.connect(lambda _c=False, q=q_preset, v=float(p_val): self._set_quality_preset(q, v))
@@ -1067,25 +1397,31 @@ class QtBuildCalculatorPage(QWidget):
 
         # Редкость (label + colored square buttons)
         rar_top = QHBoxLayout()
-        rar_top.addWidget(QLabel("Редкость:"))
+        rar_lbl = QLabel("Редкость")
+        rar_lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {c['text_secondary']};")
+        rar_top.addWidget(rar_lbl)
         rar_top.addStretch(1)
         self._rarity_name_lbl = QLabel("Обычный")
-        self._rarity_name_lbl.setStyleSheet("font-weight: 800;")
+        self._rarity_name_lbl.setStyleSheet("font-weight: 700;")
         rar_top.addWidget(self._rarity_name_lbl)
         eb.addLayout(rar_top)
 
         rar_row = QHBoxLayout()
-        rar_row.setSpacing(6)
+        rar_row.setSpacing(7)
         self._rarity_btns: dict[int, QPushButton] = {}
         for qlt in range(6):
             q_hex = QUALITY_UI_HEX[qlt]
+            q_name = QUALITY_FULL_NAMES[qlt]
+            lo, hi = QUALITY_PERCENT_RANGES.get(qlt, (85.0, 175.0))
             rb = QPushButton("")
-            rb.setFixedSize(26, 26)
+            rb.setFixedSize(28, 28)
             rb.setCheckable(True)
-            rb.setToolTip(QUALITY_FULL_NAMES[qlt])
+            rb.setCursor(Qt.PointingHandCursor)
+            rb.setToolTip(f"{q_name} ({lo:.0f}%–{hi:.0f}%)")
             rb.setStyleSheet(
-                f"QPushButton {{ background-color: {q_hex}; border: 2px solid #202838; border-radius: 6px; }}"
-                f"QPushButton:checked {{ border: 2px solid #ffffff; }}"
+                f"QPushButton {{ background-color: {q_hex}; border: 2px solid {c['border']}; border-radius: 7px; }}"
+                "QPushButton:hover { border: 2px solid #cbd5e1; }"
+                "QPushButton:checked { border: 2px solid #ffffff; }"
             )
             rb.clicked.connect(lambda _c=False, q=qlt: self._on_rarity_btn_clicked(q))
             rar_row.addWidget(rb)
@@ -1094,41 +1430,49 @@ class QtBuildCalculatorPage(QWidget):
         eb.addLayout(rar_row)
 
         # Дополнительные свойства (+5 / +10 / +15)
-        self._ext_hdr = QLabel("Дополнительные свойства (0/3):")
-        self._ext_hdr.setStyleSheet("font-size: 12px; font-weight: 800; color: #ffffff; margin-top: 2px;")
+        self._ext_hdr = QLabel("Дополнительные свойства (0/3)")
+        self._ext_hdr.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {c['text_primary']}; margin-top: 2px;")
         eb.addWidget(self._ext_hdr)
+
+        ext_hint = QLabel("Открываются на +5, +10 и +15 (при +15 заполняются автоматически)")
+        ext_hint.setStyleSheet(f"font-size: 11px; color: {c['text_muted']};")
+        ext_hint.setWordWrap(True)
+        eb.addWidget(ext_hint)
 
         self._extra_chips_host = QWidget()
         self._extra_chips_lay = FlowLayout(self._extra_chips_host, margin=0, h_spacing=6, v_spacing=6)
         eb.addWidget(self._extra_chips_host)
 
         self._extra_add_cb = QComboBox()
+        self._extra_add_cb.setToolTip("Выберите дополнительное свойство из списка доступных для этого артефакта")
         self._extra_add_cb.currentIndexChanged.connect(self._on_extra_add_selected)
         eb.addWidget(self._extra_add_cb)
 
-        ae_lay.addWidget(self._art_editor_box)
+        self._art_stack.addWidget(self._art_editor_box)
+        ae_lay.addWidget(self._art_stack)
         lay.addWidget(art_card)
 
-        # Buffs / Consumables Card (compact)
+        # Buffs / Consumables Card
         buff_card, bf_lay = self._make_card()
-        bf_hdr = QHBoxLayout()
-        bf_title = QLabel("Усиления")
-        bf_title.setStyleSheet("font-size: 14px; font-weight: 800; color: #ffffff;")
-        bf_hdr.addWidget(bf_title)
-        bf_hdr.addStretch(1)
-
-        pick_buff_btn = QPushButton("+ Выбрать усиления")
-        pick_buff_btn.setStyleSheet("background-color: #1d4ed8; border-color: #3b82f6; color: #ffffff; font-weight: 700; padding: 5px 10px; border-radius: 6px;")
+        bf_hdr = SectionHeader("Усиления", "Временные бонусы от еды, напитков и медицины")
+        pick_buff_btn = QPushButton("+ Выбрать")
+        pick_buff_btn.setObjectName("primaryBtn")
+        pick_buff_btn.setCursor(Qt.PointingHandCursor)
+        pick_buff_btn.setToolTip("Открыть список медикаментов, еды и напитков")
         pick_buff_btn.clicked.connect(self._open_buff_picker)
-        bf_hdr.addWidget(pick_buff_btn)
+        bf_hdr.add_action(pick_buff_btn)
 
         self._clr_buffs_btn = QPushButton("Сбросить")
+        self._clr_buffs_btn.setObjectName("ghostBtn")
+        self._clr_buffs_btn.setCursor(Qt.PointingHandCursor)
+        self._clr_buffs_btn.setToolTip("Убрать все активные усиления")
         self._clr_buffs_btn.clicked.connect(self._clear_buffs)
-        bf_hdr.addWidget(self._clr_buffs_btn)
-        bf_lay.addLayout(bf_hdr)
+        bf_hdr.add_action(self._clr_buffs_btn)
+        bf_lay.addWidget(bf_hdr)
 
-        self._buffs_empty_lbl = QLabel("Нет активных усилений")
-        self._buffs_empty_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #cbd5e1;")
+        self._buffs_empty_lbl = QLabel("Нет активных усилений — нажмите «+ Выбрать», чтобы добавить баффы")
+        self._buffs_empty_lbl.setWordWrap(True)
+        self._buffs_empty_lbl.setStyleSheet(f"font-size: 12px; color: {c['text_muted']}; padding: 4px 0;")
         bf_lay.addWidget(self._buffs_empty_lbl)
 
         self._buff_chips_host = QWidget()
@@ -1141,6 +1485,7 @@ class QtBuildCalculatorPage(QWidget):
         return scroll
 
     def _build_right_column(self) -> QWidget:
+        c = UI_COLORS
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -1150,42 +1495,95 @@ class QtBuildCalculatorPage(QWidget):
         lay.setSpacing(10)
 
         # Price Summary Card
-        price_card, pc_lay = self._make_card("Стоимость сборки (артефакты)")
+        price_card, pc_lay = self._make_card(
+            "Стоимость сборки",
+            "Расчёт по минимальному выкупу артефактов на аукционе",
+        )
         self._total_price_big = QLabel("—")
-        self._total_price_big.setStyleSheet("font-size: 20px; font-weight: 800; color: #fbbf24;")
+        self._total_price_big.setStyleSheet(f"font-size: 22px; font-weight: 800; color: {c['amber_soft']};")
         pc_lay.addWidget(self._total_price_big)
 
-        self._price_sub_lbl = QLabel("Нажмите «Обновить цены» для расчёта по мин. выкупу на аукционе.")
-        self._price_sub_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #f1f5f9;")
+        self._price_sub_lbl = QLabel("Нажмите «💰 Обновить цены», чтобы узнать актуальную стоимость артефактов.")
+        self._price_sub_lbl.setStyleSheet(f"font-size: 12px; color: {c['text_secondary']};")
         self._price_sub_lbl.setWordWrap(True)
         pc_lay.addWidget(self._price_sub_lbl)
 
         self._price_breakdown_lay = QVBoxLayout()
-        self._price_breakdown_lay.setSpacing(4)
+        self._price_breakdown_lay.setSpacing(5)
         pc_lay.addLayout(self._price_breakdown_lay)
         lay.addWidget(price_card)
 
-        # Result Stats Card
-        res_card, rc_lay = self._make_card("Результат")
+        # Result Stats Card with quick-glance KPI strip
+        res_card, rc_lay = self._make_card(
+            "Итог сборки",
+            "Все бонусы от контейнера, брони, артефактов и усилений",
+        )
+
+        # Quick-glance summary strip (EHP / Speed / Safety)
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(6)
+        self._sum_ehp_val = self._make_mini_kpi(
+            kpi_row,
+            "Привед. ХП",
+            c["amber_soft"],
+            format_rich_tooltip("Приведённое здоровье (EHP)", "Сколько урона персонаж выдержит с учётом пулестойкости и живучести."),
+        )
+        self._sum_spd_val = self._make_mini_kpi(
+            kpi_row,
+            "Скорость",
+            c["green_soft"],
+            format_rich_tooltip("Скорость передвижения", "Базовая скорость — 100%. Выше 100% — бежите быстрее, ниже — медленнее."),
+        )
+        self._sum_safe_val = self._make_mini_kpi(
+            kpi_row,
+            "Заражения",
+            c["green_soft"],
+            format_rich_tooltip(
+                "Баланс заражений",
+                "Показывает, хватает ли защиты контейнера и естественного вывода, чтобы сборка не травила персонажа.",
+            ),
+        )
+        rc_lay.addLayout(kpi_row)
+
         self._stats_lay = QVBoxLayout()
-        self._stats_lay.setSpacing(6)
+        self._stats_lay.setSpacing(5)
         rc_lay.addLayout(self._stats_lay)
+        rc_lay.addStretch(1)
         lay.addWidget(res_card, 1)
 
         scroll.setWidget(host)
         return scroll
 
+    def _make_mini_kpi(self, parent_lay: QHBoxLayout, label: str, accent: str, tooltip: str) -> QLabel:
+        c = UI_COLORS
+        box = QFrame()
+        box.setStyleSheet(
+            f"QFrame {{ background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 8px; }}"
+        )
+        box.setToolTip(tooltip)
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(9, 7, 9, 7)
+        bl.setSpacing(2)
+        t = QLabel(label.upper())
+        t.setStyleSheet(f"font-size: 9px; font-weight: 700; color: {c['text_muted']}; letter-spacing: 0.5px; border: none;")
+        v = QLabel("—")
+        v.setStyleSheet(f"font-size: 14px; font-weight: 800; color: {accent}; border: none;")
+        bl.addWidget(t)
+        bl.addWidget(v)
+        parent_lay.addWidget(box, 1)
+        return v
+
     # ---------------- Build Tabs Management ----------------
 
     def _refresh_tabs(self) -> None:
-        while self._tabs_lay.count():
-            it = self._tabs_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        _clear_layout(self._tabs_lay)
         for idx, b in enumerate(self._builds):
             btn = QPushButton(b.name)
+            btn.setObjectName("pillBtn")
             btn.setCheckable(True)
             btn.setChecked(idx == self._current_build_idx)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"Переключиться на сборку «{b.name}»")
             btn.clicked.connect(lambda _c=False, i=idx: self._select_build(i))
             self._tabs_lay.addWidget(btn)
 
@@ -1205,6 +1603,7 @@ class QtBuildCalculatorPage(QWidget):
         self._selected_slot_idx = 0
         self._save_builds()
         self._refresh_all()
+        show_toast(self, f"Создана «{nb.name}»", kind="success")
 
     def _duplicate_build(self) -> None:
         if len(self._builds) >= 20:
@@ -1217,14 +1616,16 @@ class QtBuildCalculatorPage(QWidget):
         self._current_build_idx = len(self._builds) - 1
         self._save_builds()
         self._refresh_all()
+        show_toast(self, f"Создана копия «{clone.name}»", kind="info")
 
     def _rename_build(self) -> None:
         cur = self.current_build
-        name, ok = QInputDialog.getText(self, "Переименовать сборку", "Название:", text=cur.name)
+        name, ok = QInputDialog.getText(self, "Переименовать сборку", "Новое название:", text=cur.name)
         if ok and name.strip():
             cur.name = name.strip()[:40]
             self._save_builds()
             self._refresh_tabs()
+            show_toast(self, f"Сборка переименована в «{cur.name}»", kind="info")
 
     def _delete_build(self) -> None:
         if len(self._builds) <= 1:
@@ -1235,6 +1636,7 @@ class QtBuildCalculatorPage(QWidget):
         self._current_build_idx = max(0, self._current_build_idx - 1)
         self._save_builds()
         self._refresh_all()
+        show_toast(self, f"Сборка «{b.name}» удалена", kind="info")
 
     def _clear_build(self) -> None:
         b = self.current_build
@@ -1247,6 +1649,7 @@ class QtBuildCalculatorPage(QWidget):
         self._selected_slot_idx = 0
         self._save_builds()
         self._refresh_all()
+        show_toast(self, "Сборка очищена", kind="info")
 
     # ---------------- Refresh UI ----------------
 
@@ -1260,6 +1663,7 @@ class QtBuildCalculatorPage(QWidget):
         self._refresh_stats_panel()
 
     def _refresh_container_and_slots(self) -> None:
+        c = UI_COLORS
         b = self.current_build
         cont = self.catalog.get_container(b.container_id)
         capacity = cont.capacity if cont is not None else 6
@@ -1267,89 +1671,119 @@ class QtBuildCalculatorPage(QWidget):
             b.slots.append(None)
 
         if cont is not None:
+            cat_key = "backpacks" if cont.is_backpack else "containers"
+            cont_col = _item_color_hex(cat_key, cont.color)
             self._cont_name.setText(cont.name_ru)
+            self._cont_name.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {cont_col};")
             self._cont_meta.setText(
                 f"Ячеек: {cont.capacity}  •  Защита: {cont.inner_protection:.1f}%  •  Эфф.: {cont.effectiveness:.0f}%"
             )
             pix = self.icon_loader.get_pixmap(cont.item_id, 46)
-            self._cont_icon.setPixmap(pix or make_fallback_pixmap(46, get_rarity_hex(cont.color)))
+            self._cont_icon.setPixmap(pix or make_fallback_pixmap(46, cont_col))
         else:
             self._cont_name.setText("Контейнер не выбран")
-            self._cont_meta.setText("По умолчанию: 6 ячеек, 100% эфф., 0% защита")
-            self._cont_icon.setPixmap(make_fallback_pixmap(46, "#64748b"))
+            self._cont_name.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {c['amber_soft']};")
+            self._cont_meta.setText("По умолчанию: 6 ячеек · 100% эфф. · 0% защита")
+            self._cont_icon.setPixmap(make_fallback_pixmap(46, c["text_muted"]))
 
-        while self._slots_lay.count():
-            it = self._slots_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        _clear_layout(self._slots_lay)
 
         summary = self._prices_by_build.get(b.id)
         for idx in range(capacity):
             slot = b.slots[idx]
             is_sel = idx == self._selected_slot_idx
-            border_col = "#38bdf8" if is_sel else "#242e42"
             frame = QFrame()
-            frame.setStyleSheet(
-                f"QFrame {{ background-color: #141a26; border: 1px solid {border_col}; border-radius: 8px; }}"
-                "QLabel { border: none; background: transparent; }"
-            )
+            frame.setObjectName("slotRow")
+            if slot is None:
+                border_col = c["blue_soft"] if is_sel else c["border"]
+                bg_col = c["bg_selected"] if is_sel else c["bg_input"]
+                frame.setStyleSheet(
+                    f"QFrame#slotRow {{ background-color: {bg_col}; border: 1px dashed {border_col}; border-radius: 9px; }}"
+                    f"QFrame#slotRow:hover {{ background-color: {c['bg_surface_alt']}; border-color: {c['border_strong']}; }}"
+                )
+            else:
+                q_hex = QUALITY_UI_HEX.get(slot.quality, c["text_secondary"])
+                border_col = c["blue_soft"] if is_sel else c["border"]
+                bg_col = c["bg_selected"] if is_sel else c["bg_surface_alt"]
+                frame.setStyleSheet(
+                    f"QFrame#slotRow {{ background-color: {bg_col}; border: 1px solid {border_col}; "
+                    f"border-left: 3px solid {q_hex}; border-radius: 9px; }}"
+                    f"QFrame#slotRow:hover {{ border-color: {c['border_strong']}; }}"
+                )
+
             fl = QHBoxLayout(frame)
-            fl.setContentsMargins(8, 6, 8, 6)
+            fl.setContentsMargins(10, 7, 8, 7)
             fl.setSpacing(8)
 
             if slot is None:
-                btn = QPushButton(f"+ Пустая ячейка #{idx + 1}")
-                btn.setStyleSheet("text-align: left; border: none; background: transparent; color: #64748b; font-weight: 600;")
+                btn = QPushButton(f"+ Ячейка #{idx + 1} — нажмите, чтобы добавить артефакт")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setStyleSheet(
+                    f"QPushButton {{ text-align: left; border: none; background: transparent; "
+                    f"color: {c['text_secondary'] if is_sel else c['text_muted']}; font-weight: 600; padding: 4px 2px; }}"
+                    f"QPushButton:hover {{ color: {c['text_primary']}; }}"
+                )
                 btn.clicked.connect(lambda _c=False, i=idx: self._pick_artifact_for_slot(i))
                 fl.addWidget(btn, 1)
             else:
                 art = self.catalog.get_artifact(slot.item_id)
                 art_name = art.name_ru if art is not None else slot.item_id
-                q_hex = QUALITY_UI_HEX.get(slot.quality, "#cbd5e1")
+                q_hex = QUALITY_UI_HEX.get(slot.quality, c["text_primary"])
                 ic = QLabel()
-                ic.setFixedSize(32, 32)
-                pix = self.icon_loader.get_pixmap(slot.item_id, 32)
-                ic.setPixmap(pix or make_fallback_pixmap(32, q_hex))
+                ic.setFixedSize(34, 34)
+                pix = self.icon_loader.get_pixmap(slot.item_id, 34)
+                ic.setPixmap(pix or make_fallback_pixmap(34, q_hex))
                 fl.addWidget(ic)
 
                 info_btn = QPushButton(
                     f"{art_name}\n{QUALITY_FULL_NAMES.get(slot.quality, '')}  +{slot.upgrade}  •  {slot.percent:.1f}%"
                 )
-                info_btn.setStyleSheet(f"text-align: left; border: none; background: transparent; color: {q_hex}; font-weight: 600; font-size: 12px;")
+                info_btn.setCursor(Qt.PointingHandCursor)
+                info_btn.setToolTip("Нажмите, чтобы настроить заточку, качество и доп. свойства")
+                info_btn.setStyleSheet(
+                    f"QPushButton {{ text-align: left; border: none; background: transparent; "
+                    f"color: {q_hex}; font-weight: 700; font-size: 12px; padding: 0; }}"
+                )
                 info_btn.clicked.connect(lambda _c=False, i=idx: self._select_slot(i))
                 fl.addWidget(info_btn, 1)
 
                 q = summary.quotes.get(idx) if summary is not None else None
                 if q is not None:
                     if q.min_buyout is not None:
-                        p_txt = fmt_rub(q.min_buyout)
-                        p_col = "#fbbf24"
+                        p_txt = f"{fmt_rub(q.min_buyout)} ₽"
+                        p_col = c["amber_soft"]
                     else:
                         p_txt = "Нет лотов"
-                        p_col = "#ef4444"
+                        p_col = c["red_soft"]
                 else:
                     p_txt = "—"
-                    p_col = "#64748b"
+                    p_col = c["text_muted"]
                 p_lbl = QLabel(p_txt)
                 p_lbl.setStyleSheet(f"color: {p_col}; font-weight: 700; font-size: 11px;")
                 fl.addWidget(p_lbl)
 
                 mkt_b = QPushButton("📈")
-                mkt_b.setFixedSize(26, 26)
-                mkt_b.setToolTip("Открыть в разделе «Рынок и история»")
+                mkt_b.setObjectName("ghostBtn")
+                mkt_b.setFixedSize(28, 28)
+                mkt_b.setCursor(Qt.PointingHandCursor)
+                mkt_b.setToolTip("Открыть этот артефакт в разделе «Рынок и история»")
                 mkt_b.clicked.connect(
                     lambda _c=False, iid=slot.item_id, t=(slot.quality, slot.upgrade): self.on_open_in_market(iid, t)
                 )
                 fl.addWidget(mkt_b)
 
                 rem_b = QPushButton("✕")
-                rem_b.setFixedSize(26, 26)
+                rem_b.setObjectName("ghostBtn")
+                rem_b.setFixedSize(28, 28)
+                rem_b.setCursor(Qt.PointingHandCursor)
+                rem_b.setToolTip("Убрать артефакт из ячейки")
                 rem_b.clicked.connect(lambda _c=False, i=idx: self._clear_slot(i))
                 fl.addWidget(rem_b)
 
             self._slots_lay.addWidget(frame)
 
     def _refresh_armor_card(self) -> None:
+        c = UI_COLORS
         b = self.current_build
         arm = self.catalog.get_armor(b.armor_id)
         self._updating_editor = True
@@ -1358,33 +1792,38 @@ class QtBuildCalculatorPage(QWidget):
         finally:
             self._updating_editor = False
         if arm is not None:
+            arm_col = _item_color_hex("armor", arm.color)
             self._armor_name.setText(arm.name_ru)
-            self._armor_name.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {get_rarity_hex(arm.color)};")
+            self._armor_name.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {arm_col};")
             br = arm.stats.get("bullet_dmg_factor", 0.0) * (1.0 + 0.022 * b.armor_upgrade)
             spd = arm.stats.get("speed_modifier", 0.0)
             self._armor_meta.setText(f"Пулестойкость: {br:.1f}  •  Скорость: {spd:+.1f}%")
             pix = self.icon_loader.get_pixmap(arm.item_id, 46)
-            self._armor_icon.setPixmap(pix or make_fallback_pixmap(46, get_rarity_hex(arm.color)))
+            self._armor_icon.setPixmap(pix or make_fallback_pixmap(46, arm_col))
         else:
             self._armor_name.setText("Броня не выбрана")
-            self._armor_name.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0;")
-            self._armor_meta.setText("—")
-            self._armor_icon.setPixmap(make_fallback_pixmap(46, "#64748b"))
+            self._armor_name.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {c['text_primary']};")
+            self._armor_meta.setText("Добавьте броню для расчёта EHP и скорости")
+            self._armor_icon.setPixmap(make_fallback_pixmap(46, c["text_muted"]))
 
     def _refresh_artifact_editor(self) -> None:
+        c = UI_COLORS
         b = self.current_build
         idx = self._selected_slot_idx
         slot = b.slots[idx] if (0 <= idx < len(b.slots)) else None
         if slot is None:
-            self._art_empty_lbl.setVisible(True)
-            self._art_editor_box.setVisible(False)
+            self._art_empty_card.set_content(
+                title=f"Ячейка #{idx + 1} пуста",
+                description="Добавьте артефакт в эту ячейку, чтобы настроить заточку, качество и увидеть его вклад в сборку.",
+                action_text=f"+ Выбрать артефакт для ячейки #{idx + 1}",
+            )
+            self._art_stack.setCurrentIndex(0)
             return
 
-        self._art_empty_lbl.setVisible(False)
-        self._art_editor_box.setVisible(True)
+        self._art_stack.setCurrentIndex(1)
         art = self.catalog.get_artifact(slot.item_id)
-        q_hex = QUALITY_UI_HEX.get(slot.quality, "#cbd5e1")
-        self._art_title.setText(f"{art.name_ru if art else slot.item_id} (ячейка #{idx + 1})")
+        q_hex = QUALITY_UI_HEX.get(slot.quality, c["text_primary"])
+        self._art_title.setText(f"{art.name_ru if art else slot.item_id}  ·  ячейка #{idx + 1}")
         self._art_title.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {q_hex};")
         pix = self.icon_loader.get_pixmap(slot.item_id, 40)
         self._art_icon.setPixmap(pix or make_fallback_pixmap(40, q_hex))
@@ -1393,13 +1832,19 @@ class QtBuildCalculatorPage(QWidget):
         q = summary.quotes.get(idx) if summary is not None else None
         if q is not None:
             if q.min_buyout is not None:
-                self._art_price_lbl.setText(f"Мин. выкуп: {fmt_rub(q.min_buyout)} (лотов: {q.lots_count})")
+                self._art_price_lbl.setText(f"Мин. выкуп: {fmt_rub(q.min_buyout)} ₽ (лотов: {q.lots_count})")
+                self._art_price_lbl.setStyleSheet(f"font-size: 11px; color: {c['amber_soft']}; font-weight: 700;")
             elif q.fallback_any_upgrade_min is not None:
-                self._art_price_lbl.setText(f"Нет лотов +{slot.upgrade} (другие заточки от {fmt_rub(q.fallback_any_upgrade_min)})")
+                self._art_price_lbl.setText(
+                    f"Нет лотов +{slot.upgrade} (другие заточки от {fmt_rub(q.fallback_any_upgrade_min)} ₽)"
+                )
+                self._art_price_lbl.setStyleSheet(f"font-size: 11px; color: {c['text_secondary']}; font-weight: 600;")
             else:
                 self._art_price_lbl.setText("Нет активных лотов этого тира на аукционе")
+                self._art_price_lbl.setStyleSheet(f"font-size: 11px; color: {c['red_soft']}; font-weight: 600;")
         else:
-            self._art_price_lbl.setText("Цена на аукционе: не обновлена")
+            self._art_price_lbl.setText("Цена на аукционе: нажмите «💰 Обновить цены»")
+            self._art_price_lbl.setStyleSheet(f"font-size: 11px; color: {c['text_muted']};")
 
         self._updating_editor = True
         try:
@@ -1408,17 +1853,14 @@ class QtBuildCalculatorPage(QWidget):
                 qb.setChecked(slot.upgrade == lv)
             self._pct_spin.setValue(slot.percent)
             self._rarity_name_lbl.setText(QUALITY_FULL_NAMES.get(slot.quality, ""))
-            self._rarity_name_lbl.setStyleSheet(f"font-weight: 800; color: {q_hex};")
+            self._rarity_name_lbl.setStyleSheet(f"font-weight: 700; color: {q_hex};")
             for qlt, rb in self._rarity_btns.items():
                 rb.setChecked(qlt == slot.quality)
         finally:
             self._updating_editor = False
 
         # Two-column artifact stats preview
-        while self._art_stats_lay.count():
-            it = self._art_stats_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        _clear_layout(self._art_stats_lay)
 
         if art is not None:
             cont = self.catalog.get_container(b.container_id)
@@ -1428,14 +1870,14 @@ class QtBuildCalculatorPage(QWidget):
             for k, v in contrib.items():
                 m = get_stat_meta(k)
                 is_good = (v >= 0 and m.higher_is_better) or (v <= 0 and not m.higher_is_better)
-                v_col = "#4ade80" if is_good else "#f87171"
+                v_col = c["green_soft"] if is_good else c["red_soft"]
                 row_w = QWidget()
                 rl = QHBoxLayout(row_w)
-                rl.setContentsMargins(0, 1, 0, 1)
+                rl.setContentsMargins(2, 2, 2, 2)
                 nl = QLabel(m.name_ru)
-                nl.setStyleSheet("font-size: 12px; font-weight: 700; color: #ffffff;")
+                nl.setStyleSheet(f"font-size: 12px; color: {c['text_secondary']};")
                 vl = QLabel(_fmt_stat_val(v, m.unit, signed=True))
-                vl.setStyleSheet(f"font-size: 12px; font-weight: 800; color: {v_col};")
+                vl.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {v_col};")
                 vl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 rl.addWidget(nl, 1)
                 rl.addWidget(vl)
@@ -1444,12 +1886,9 @@ class QtBuildCalculatorPage(QWidget):
         # Extra stats chips & non-repeating dropdown
         unlocked = slot.upgrade // 5
         active_extras = slot.extra_stats[:unlocked]
-        self._ext_hdr.setText(f"Дополнительные свойства ({len(active_extras)}/{unlocked}):")
+        self._ext_hdr.setText(f"Дополнительные свойства ({len(active_extras)}/{unlocked})")
 
-        while self._extra_chips_lay.count():
-            it = self._extra_chips_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        _clear_layout(self._extra_chips_lay)
 
         chosen_keys: set[str] = set()
         for es in active_extras:
@@ -1459,16 +1898,20 @@ class QtBuildCalculatorPage(QWidget):
             m = get_stat_meta(es.stat_key)
             chip = QFrame()
             chip.setStyleSheet(
-                "QFrame { background-color: #161d2b; border: 1px solid #2d3a52; border-radius: 5px; }"
-                "QLabel { border: none; background: transparent; color: #ffffff; font-weight: 700; font-size: 11px; }"
+                f"QFrame {{ background-color: {c['bg_surface_alt']}; border: 1px solid {c['border_strong']}; border-radius: 7px; }}"
+                f"QLabel {{ border: none; background: transparent; color: {c['text_primary']}; font-weight: 600; font-size: 11px; }}"
             )
             cl = QHBoxLayout(chip)
-            cl.setContentsMargins(6, 2, 4, 2)
-            cl.setSpacing(4)
+            cl.setContentsMargins(8, 3, 5, 3)
+            cl.setSpacing(5)
             cl.addWidget(QLabel(m.name_ru))
             rem = QPushButton("✕")
             rem.setFixedSize(16, 16)
-            rem.setStyleSheet("border: none; background: transparent; color: #f87171; font-weight: 800; padding: 0;")
+            rem.setCursor(Qt.PointingHandCursor)
+            rem.setToolTip(f"Удалить доп. свойство «{m.name_ru}»")
+            rem.setStyleSheet(
+                f"QPushButton {{ border: none; background: transparent; color: {c['red_soft']}; font-weight: 700; padding: 0; }}"
+            )
             rem.clicked.connect(lambda _c=False, sk=es.stat_key: self._remove_extra_stat(sk))
             cl.addWidget(rem)
             self._extra_chips_lay.addWidget(chip)
@@ -1479,13 +1922,13 @@ class QtBuildCalculatorPage(QWidget):
         try:
             self._extra_add_cb.clear()
             if unlocked == 0:
-                self._extra_add_cb.addItem("Откроется на +5, +10, +15", "")
+                self._extra_add_cb.addItem("Откроется на +5, +10 и +15", "")
                 self._extra_add_cb.setEnabled(False)
             elif len(chosen_keys) >= unlocked:
-                self._extra_add_cb.addItem("Все доступные свойства выбраны", "")
+                self._extra_add_cb.addItem("Все доступные доп. свойства выбраны", "")
                 self._extra_add_cb.setEnabled(False)
             elif art is not None:
-                self._extra_add_cb.addItem("Выберите свойство...", "")
+                self._extra_add_cb.addItem("+ Добавить дополнительное свойство...", "")
                 opts = get_artifact_extra_stat_options(art, slot.percent, slot.upgrade)
                 avail = [o for o in opts if o.stat_key not in chosen_keys]
                 for opt in avail:
@@ -1500,10 +1943,8 @@ class QtBuildCalculatorPage(QWidget):
             self._updating_editor = False
 
     def _refresh_buffs_chips(self) -> None:
-        while self._buff_chips_lay.count():
-            it = self._buff_chips_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        c = UI_COLORS
+        _clear_layout(self._buff_chips_lay)
 
         b = self.current_build
         has_buffs = False
@@ -1514,27 +1955,31 @@ class QtBuildCalculatorPage(QWidget):
             has_buffs = True
             chip = QFrame()
             chip.setStyleSheet(
-                "QFrame { background-color: #162235; border: 1px solid #38bdf8; border-radius: 6px; }"
-                "QLabel { border: none; background: transparent; color: #ffffff; font-weight: 700; font-size: 12px; }"
+                f"QFrame {{ background-color: {c['blue_bg']}; border: 1px solid {c['blue_border']}; border-radius: 8px; }}"
+                f"QLabel {{ border: none; background: transparent; color: {c['text_primary']}; font-weight: 600; font-size: 11px; }}"
             )
             cl = QHBoxLayout(chip)
-            cl.setContentsMargins(6, 3, 4, 3)
-            cl.setSpacing(5)
+            cl.setContentsMargins(7, 4, 5, 4)
+            cl.setSpacing(6)
             ic = QLabel()
             ic.setFixedSize(20, 20)
             pix = self.icon_loader.get_pixmap(bf.item_id, 20)
-            ic.setPixmap(pix or make_fallback_pixmap(20, get_rarity_hex(bf.color)))
+            ic.setPixmap(pix or make_fallback_pixmap(20, _item_color_hex("medicine", bf.color)))
             cl.addWidget(ic)
             lbl = QLabel(bf.name_ru)
-            stat_tip = ", ".join(
-                f"{get_stat_meta(k).name_ru}: {_fmt_stat_val(v, get_stat_meta(k).unit, signed=True)}"
+            stat_tip = "\n".join(
+                f"• {get_stat_meta(k).name_ru}: {_fmt_stat_val(v, get_stat_meta(k).unit, signed=True)}"
                 for k, v in bf.stats.items()
             )
-            chip.setToolTip(f"{bf.name_ru}\n{stat_tip}")
+            chip.setToolTip(format_rich_tooltip(bf.name_ru, stat_tip))
             cl.addWidget(lbl)
             rem = QPushButton("✕")
             rem.setFixedSize(18, 18)
-            rem.setStyleSheet("border: none; background: transparent; color: #f87171; font-weight: 800; padding: 0;")
+            rem.setCursor(Qt.PointingHandCursor)
+            rem.setToolTip(f"Убрать усиление «{bf.name_ru}»")
+            rem.setStyleSheet(
+                f"QPushButton {{ border: none; background: transparent; color: {c['red_soft']}; font-weight: 700; padding: 0; }}"
+            )
             rem.clicked.connect(lambda _c=False, id_rem=bf.item_id: self._remove_buff(id_rem))
             cl.addWidget(rem)
             self._buff_chips_lay.addWidget(chip)
@@ -1544,40 +1989,43 @@ class QtBuildCalculatorPage(QWidget):
         self._clr_buffs_btn.setEnabled(has_buffs)
 
     def _refresh_price_panel(self) -> None:
+        c = UI_COLORS
         b = self.current_build
         summary = self._prices_by_build.get(b.id)
-        while self._price_breakdown_lay.count():
-            it = self._price_breakdown_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        _clear_layout(self._price_breakdown_lay)
 
         if summary is None:
             self._top_price_lbl.setText("Цена сборки: —")
             self._total_price_big.setText("—")
-            self._price_sub_lbl.setText("Нажмите «Обновить цены» для расчёта по мин. выкупу на аукционе.")
+            self._price_sub_lbl.setText("Нажмите «💰 Обновить цены», чтобы узнать минимальный выкуп всех артефактов.")
             return
 
-        total_txt = fmt_rub(summary.total_buyout) if summary.priced_count > 0 else "0 ₽"
+        total_txt = f"{fmt_rub(summary.total_buyout)} ₽" if summary.priced_count > 0 else "0 ₽"
         self._top_price_lbl.setText(f"Цена сборки: {total_txt}")
         self._total_price_big.setText(total_txt)
         if summary.missing_slots:
             self._price_sub_lbl.setText(
-                f"Оценено артефактов: {summary.priced_count}/{summary.total_artifacts} "
-                f"(нет лотов на аукционе для {len(summary.missing_slots)} яч.)"
+                f"Оценено: {summary.priced_count} из {summary.total_artifacts} артефактов "
+                f"(нет активных лотов для {len(summary.missing_slots)} яч.)"
             )
         else:
-            self._price_sub_lbl.setText(f"Оценено артефактов: {summary.priced_count}/{summary.total_artifacts} ({self.config.region.upper()})")
+            self._price_sub_lbl.setText(
+                f"Оценено: {summary.priced_count} из {summary.total_artifacts} артефактов ({self.config.region.upper()})"
+            )
 
         for idx, quote in sorted(summary.quotes.items()):
             art = self.catalog.get_artifact(quote.item_id)
             name = art.name_ru if art else quote.item_id
+            price_part = f"{fmt_rub(quote.min_buyout)} ₽" if quote.min_buyout is not None else "нет лотов"
             row_btn = QPushButton(
-                f"#{idx + 1} {name} ({QUALITY_FULL_NAMES.get(quote.tier[0], '')} +{quote.tier[1]}): "
-                + (fmt_rub(quote.min_buyout) if quote.min_buyout is not None else "нет лотов")
+                f"#{idx + 1}  {name} ({QUALITY_FULL_NAMES.get(quote.tier[0], '')} +{quote.tier[1]})  —  {price_part}"
             )
+            row_btn.setCursor(Qt.PointingHandCursor)
+            row_btn.setToolTip("Нажмите, чтобы открыть этот артефакт во вкладке «Рынок и история»")
             row_btn.setStyleSheet(
-                "text-align: left; background-color: #151b28; border: 1px solid #222b3d; "
-                "border-radius: 6px; padding: 5px 8px; font-size: 11px; color: #e2e8f0;"
+                f"QPushButton {{ text-align: left; background-color: {c['bg_input']}; border: 1px solid {c['border']}; "
+                f"border-radius: 7px; padding: 6px 10px; font-size: 11px; color: {c['text_primary']}; }}"
+                f"QPushButton:hover {{ background-color: {c['bg_hover']}; border-color: {c['border_strong']}; }}"
             )
             row_btn.clicked.connect(
                 lambda _c=False, iid=quote.item_id, t=quote.tier: self.on_open_in_market(iid, t)
@@ -1585,35 +2033,80 @@ class QtBuildCalculatorPage(QWidget):
             self._price_breakdown_lay.addWidget(row_btn)
 
     def _refresh_stats_panel(self) -> None:
-        while self._stats_lay.count():
-            it = self._stats_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        c = UI_COLORS
+        _clear_layout(self._stats_lay)
 
         res = calculate_build_stats(self.current_build, self.catalog)
 
+        # Update quick-glance KPI strip
+        self._sum_ehp_val.setText(f"{res.ehp:.1f}")
+        spd_col = c["green_soft"] if res.move_speed >= 100.0 else c["red_soft"]
+        self._sum_spd_val.setText(f"{res.move_speed:.1f}%")
+        self._sum_spd_val.setStyleSheet(f"font-size: 14px; font-weight: 800; color: {spd_col}; border: none;")
+
+        inf_keys = [
+            k
+            for k in (
+                "psycho_accumulation",
+                "thermal_accumulation",
+                "radiation_accumulation",
+                "biological_accumulation",
+                "frost_accumulation",
+            )
+            if abs(res.stats.get(k, 0.0)) > 1e-4
+        ]
+        over_limit = [k for k in inf_keys if res.stats.get(k, 0.0) > NATURAL_WITHDRAWAL.get(k, 0.0) + 1e-6]
+        if over_limit:
+            self._sum_safe_val.setText(f"⚠ +{len(over_limit)} опасно")
+            self._sum_safe_val.setStyleSheet(f"font-size: 13px; font-weight: 800; color: {c['red_soft']}; border: none;")
+        else:
+            self._sum_safe_val.setText("✅ Безопасно")
+            self._sum_safe_val.setStyleSheet(f"font-size: 13px; font-weight: 800; color: {c['green_soft']}; border: none;")
+
+        row_counter = [0]
+
         def _add_group_hdr(title: str) -> None:
+            row_counter[0] = 0
             lbl = QLabel(title)
-            lbl.setStyleSheet("font-size: 11px; font-weight: 800; color: #cbd5e1; letter-spacing: 0.7px; margin-top: 6px;")
+            lbl.setStyleSheet(
+                f"font-size: 10px; font-weight: 800; color: {c['text_muted']}; "
+                "letter-spacing: 0.8px; margin-top: 8px; padding-bottom: 2px;"
+            )
             self._stats_lay.addWidget(lbl)
 
-        def _add_row(name: str, val_str: str, color: str = "#ffffff") -> None:
-            w = QWidget()
+        def _add_row(name: str, val_str: str, color: str = "", tooltip: str = "") -> None:
+            val_col = color or c["text_primary"]
+            w = QFrame()
+            bg = c["bg_input"] if row_counter[0] % 2 == 1 else "transparent"
+            row_counter[0] += 1
+            w.setStyleSheet(f"QFrame {{ background-color: {bg}; border-radius: 5px; border: none; }}")
+            if tooltip:
+                w.setToolTip(tooltip)
             rl = QHBoxLayout(w)
-            rl.setContentsMargins(0, 1, 0, 1)
+            rl.setContentsMargins(7, 3, 7, 3)
             nl = QLabel(name)
-            nl.setStyleSheet("font-size: 12px; font-weight: 700; color: #ffffff;")
+            nl.setStyleSheet(f"font-size: 12px; color: {c['text_secondary']};")
             vl = QLabel(val_str)
-            vl.setStyleSheet(f"font-size: 12px; font-weight: 800; color: {color};")
+            vl.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {val_col};")
             vl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             rl.addWidget(nl, 1)
             rl.addWidget(vl)
             self._stats_lay.addWidget(w)
 
         _add_group_hdr("ВЫЖИВАЕМОСТЬ")
-        _add_row("Приведённое здоровье", f"{res.ehp:.2f}", "#f59e0b")
-        _add_row("Лечение в секунду", f"{res.heal_per_sec:.2f}%", "#fbbf24")
-        _add_row("Общая стойкость", f"{res.stopping_protection:.2f}%", "#fbbf24")
+        _add_row(
+            "Приведённое здоровье (EHP)",
+            f"{res.ehp:.2f}",
+            c["amber_soft"],
+            "Эффективное здоровье с учётом брони и живучести.",
+        )
+        _add_row(
+            "Лечение в секунду",
+            f"{res.heal_per_sec:.2f}%",
+            c["amber_soft"],
+            "Суммарная скорость восстановления здоровья в секунду.",
+        )
+        _add_row("Общая стойкость", f"{res.stopping_protection:.2f}%", c["amber_soft"])
         surv_keys = (
             "bleeding_accumulation",
             "periodic_healing",
@@ -1626,15 +2119,15 @@ class QtBuildCalculatorPage(QWidget):
             if abs(val) > 1e-4:
                 m = get_stat_meta(k)
                 is_good = (val >= 0 and m.higher_is_better) or (val <= 0 and not m.higher_is_better)
-                _add_row(m.name_ru, _fmt_stat_val(val, m.unit), "#4ade80" if is_good else "#f87171")
+                _add_row(m.name_ru, _fmt_stat_val(val, m.unit), c["green_soft"] if is_good else c["red_soft"])
 
         _add_group_hdr("ПОДВИЖНОСТЬ")
-        _add_row("Скорость передвижения", f"{res.move_speed:.2f}%", "#4ade80" if res.move_speed >= 100.0 else "#f87171")
+        _add_row("Скорость передвижения", f"{res.move_speed:.2f}%", spd_col)
         for k in ("sprint_speed_modifier", "stamina_bonus", "stamina_regeneration_bonus", "max_weight_bonus"):
             val = res.stats.get(k, 0.0)
             if abs(val) > 1e-4:
                 m = get_stat_meta(k)
-                _add_row(m.name_ru, _fmt_stat_val(val, m.unit), "#4ade80" if val >= 0 else "#f87171")
+                _add_row(m.name_ru, _fmt_stat_val(val, m.unit), c["green_soft"] if val >= 0 else c["red_soft"])
 
         prot_order = (
             "bullet_dmg_factor",
@@ -1656,30 +2149,35 @@ class QtBuildCalculatorPage(QWidget):
             for k in shown_prot:
                 m = get_stat_meta(k)
                 val = res.stats[k]
-                _add_row(m.name_ru, _fmt_stat_val(val, m.unit), "#4ade80" if val >= 0 else "#f87171")
+                _add_row(m.name_ru, _fmt_stat_val(val, m.unit), c["green_soft"] if val >= 0 else c["red_soft"])
 
-        inf_keys = [
-            k for k in ("psycho_accumulation", "thermal_accumulation", "radiation_accumulation", "biological_accumulation", "frost_accumulation")
-            if abs(res.stats.get(k, 0.0)) > 1e-4
-        ]
         if inf_keys:
             _add_group_hdr("НАКОПЛЕНИЕ ЗАРАЖЕНИЙ")
             for k in inf_keys:
                 val = res.stats[k]
                 m = get_stat_meta(k)
                 wdr = NATURAL_WITHDRAWAL.get(k, 0.0)
-                col = "#f87171" if val > wdr + 1e-6 else "#4ade80"
-                _add_row(m.name_ru, _fmt_stat_val(val, ""), col)
+                is_bad = val > wdr + 1e-6
+                col = c["red_soft"] if is_bad else c["green_soft"]
+                tip = (
+                    f"Порог естественного вывода: {wdr:.2f}. "
+                    + ("Превышен — сборка будет накапливать заражение!" if is_bad else "В пределах нормы — выводится само.")
+                )
+                _add_row(m.name_ru, _fmt_stat_val(val, "") + (" ⚠" if is_bad else ""), col, tip)
 
         handled = set(surv_keys) | set(prot_order) | set(inf_keys) | {
-            "speed_modifier", "sprint_speed_modifier", "stamina_bonus", "stamina_regeneration_bonus", "max_weight_bonus"
+            "speed_modifier",
+            "sprint_speed_modifier",
+            "stamina_bonus",
+            "stamina_regeneration_bonus",
+            "max_weight_bonus",
         }
         other_keys = [k for k, v in sorted(res.stats.items()) if abs(v) > 1e-4 and k not in handled]
         if other_keys:
             _add_group_hdr("ДРУГОЕ")
             for k in other_keys:
                 m = get_stat_meta(k, res.stat_names_ru.get(k, k))
-                _add_row(m.name_ru, _fmt_stat_val(res.stats[k], m.unit), "#4ade80")
+                _add_row(m.name_ru, _fmt_stat_val(res.stats[k], m.unit), c["green_soft"])
 
     # ---------------- Interactions ----------------
 
@@ -1764,7 +2262,10 @@ class QtBuildCalculatorPage(QWidget):
         slot.percent = float(pct)
         self._prices_by_build.pop(self.current_build.id, None)
         self._save_builds()
-        self._refresh_all()
+        self._refresh_container_and_slots()
+        self._refresh_artifact_editor()
+        self._refresh_price_panel()
+        self._refresh_stats_panel()
 
     def _on_rarity_btn_clicked(self, qlt: int) -> None:
         if self._updating_editor:
@@ -1776,7 +2277,10 @@ class QtBuildCalculatorPage(QWidget):
         slot.percent = clamp_percent_to_quality(slot.percent, slot.quality)
         self._prices_by_build.pop(self.current_build.id, None)
         self._save_builds()
-        self._refresh_all()
+        self._refresh_container_and_slots()
+        self._refresh_artifact_editor()
+        self._refresh_price_panel()
+        self._refresh_stats_panel()
 
     def _on_percent_spin_changed(self, val: float) -> None:
         if self._updating_editor:
@@ -1788,7 +2292,9 @@ class QtBuildCalculatorPage(QWidget):
         slot.quality = quality_for_percent(slot.percent)
         self._prices_by_build.pop(self.current_build.id, None)
         self._save_builds()
-        self._refresh_all()
+        self._refresh_artifact_editor()
+        self._refresh_stats_panel()
+        self._refresh_price_panel()
 
     def _on_upgrade_changed(self, val: int) -> None:
         if self._updating_editor:
@@ -1887,10 +2393,12 @@ class QtBuildCalculatorPage(QWidget):
     def _fetch_prices_for_build(self, build: BuildConfig) -> None:
         if self.config.mode == "prod" and not self.on_ensure_credentials():
             return
+        gen = self._prices_gen
         build_snapshot = BuildConfig.from_dict(build.to_dict())
         region = self.config.region
+        self._inflight_price_fetches += 1
         self._fetch_prices_btn.setEnabled(False)
-        self._fetch_prices_btn.setText("⏳ Загрузка...")
+        self._fetch_prices_btn.setText("⏳ Загрузка цен...")
         self.on_status(f"Загрузка цен аукциона для сборки «{build_snapshot.name}»...")
 
         def _worker() -> None:
@@ -1902,28 +2410,46 @@ class QtBuildCalculatorPage(QWidget):
                     region,
                     stop_event=self._stop_event,
                 )
-                self._prices_ready_sig.emit(build_snapshot.id, summary)
+                try:
+                    self._prices_ready_sig.emit(gen, build_snapshot.id, summary)
+                except RuntimeError:
+                    pass
             except Exception as exc:
-                self._prices_error_sig.emit(build_snapshot.id, str(exc))
+                try:
+                    self._prices_error_sig.emit(gen, build_snapshot.id, str(exc))
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, name="BuildPriceFetch", daemon=True).start()
 
-    def _on_prices_ready(self, build_id: str, summary_obj: object) -> None:
-        self._fetch_prices_btn.setEnabled(True)
-        self._fetch_prices_btn.setText("💰 Обновить цены")
+    def _on_prices_ready(self, gen: int, build_id: str, summary_obj: object) -> None:
+        if gen != self._prices_gen:
+            return
+        self._inflight_price_fetches = max(0, self._inflight_price_fetches - 1)
+        if self._inflight_price_fetches == 0:
+            self._fetch_prices_btn.setEnabled(True)
+            self._fetch_prices_btn.setText("💰 Обновить цены")
         if isinstance(summary_obj, BuildPriceSummary):
             self._prices_by_build[build_id] = summary_obj
-            self.on_status(
-                f"Цены сборки обновлены: {fmt_rub(summary_obj.total_buyout)} "
+            msg = (
+                f"Цены сборки обновлены: {fmt_rub(summary_obj.total_buyout)} ₽ "
                 f"({summary_obj.priced_count}/{summary_obj.total_artifacts} арт.)"
             )
+            self.on_status(msg)
+            show_toast(self, msg, kind="success")
         self._refresh_container_and_slots()
         self._refresh_artifact_editor()
         self._refresh_price_panel()
+        fade_in_widget(self._total_price_big, duration_ms=UI_ANIM_MS["fast"], start_opacity=0.65)
         if self._compare_dlg is not None and self._compare_dlg.isVisible():
             self._compare_dlg.refresh()
 
-    def _on_prices_error(self, _build_id: str, err: str) -> None:
-        self._fetch_prices_btn.setEnabled(True)
-        self._fetch_prices_btn.setText("💰 Обновить цены")
+    def _on_prices_error(self, gen: int, _build_id: str, err: str) -> None:
+        if gen != self._prices_gen:
+            return
+        self._inflight_price_fetches = max(0, self._inflight_price_fetches - 1)
+        if self._inflight_price_fetches == 0:
+            self._fetch_prices_btn.setEnabled(True)
+            self._fetch_prices_btn.setText("💰 Обновить цены")
         self.on_status(f"Ошибка загрузки цен сборки: {err}")
+        show_toast(self, f"Ошибка загрузки цен: {err}", kind="error")

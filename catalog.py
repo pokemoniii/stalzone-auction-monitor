@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -363,11 +364,14 @@ def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
         if not item_id or item_id in seen_ids or item_id in KNOWN_NON_AUCTION_IDS:
             continue
 
-        status_state = entry.get("status", {}).get("state", "NONE")
+        status_obj = entry.get("status")
+        status_state = status_obj.get("state", "NONE") if isinstance(status_obj, dict) else "NONE"
         if status_state in UNTRADABLE_STATES:
             continue
 
-        lines = entry.get("name", {}).get("lines", {})
+        name_obj = entry.get("name")
+        lines_obj = name_obj.get("lines") if isinstance(name_obj, dict) else None
+        lines = lines_obj if isinstance(lines_obj, dict) else {}
         name_ru = (lines.get("ru") or lines.get("en") or item_id).strip()
         name_en = (lines.get("en") or name_ru).strip()
         if not name_ru:
@@ -415,6 +419,9 @@ class ItemCatalog:
         self._excluded_ids: set[str] = set(excluded_ids or ())
         self.items: list[ItemInfo] = []
         self.by_id: dict[str, ItemInfo] = {}
+        self._by_category: dict[str, list[ItemInfo]] = {}
+        self._search_index: list[tuple[ItemInfo, str, str, str, tuple[str, ...]]] = []
+        self._cat_counts: list[tuple[str, str, int]] = []
         self._rebuild_filtered()
 
     def _rebuild_filtered(self) -> None:
@@ -422,7 +429,18 @@ class ItemCatalog:
             self.items = list(self.all_items)
         else:
             self.items = [it for it in self.all_items if it.item_id not in self._excluded_ids]
-        self.by_id = {it.item_id: it for it in self.items}
+        by_id: dict[str, ItemInfo] = {}
+        by_cat: dict[str, list[ItemInfo]] = {}
+        search_idx: list[tuple[ItemInfo, str, str, str, tuple[str, ...]]] = []
+        for it in self.items:
+            by_id[it.item_id] = it
+            by_cat.setdefault(it.category, []).append(it)
+            aliases_l = tuple(a.lower() for a in it.search_aliases) if it.search_aliases else ()
+            search_idx.append((it, it.name_ru.lower(), it.name_en.lower(), it.item_id.lower(), aliases_l))
+        self.by_id = by_id
+        self._by_category = by_cat
+        self._search_index = search_idx
+        self._cat_counts = [(k, CATEGORY_RU[k], len(by_cat.get(k, ()))) for k in CATEGORY_ORDER]
 
     def apply_exclusions(self, excluded_ids: set[str]) -> None:
         with self._lock:
@@ -464,14 +482,27 @@ class ItemCatalog:
                     resp.raise_for_status()
                     raw_entries = resp.json()
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(json.dumps(raw_entries, ensure_ascii=False), encoding="utf-8")
+                    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                    try:
+                        tmp_path.write_text(json.dumps(raw_entries, ensure_ascii=False), encoding="utf-8")
+                        os.replace(tmp_path, path)
+                    except Exception:
+                        try:
+                            if tmp_path.exists():
+                                tmp_path.unlink()
+                        except OSError:
+                            pass
+                        raise
                     break
                 except Exception as exc:
                     last_err = exc
             if raw_entries is None:
                 if path.exists():
-                    raw_entries = json.loads(path.read_text(encoding="utf-8"))
-                else:
+                    try:
+                        raw_entries = json.loads(path.read_text(encoding="utf-8"))
+                    except Exception:
+                        raw_entries = None
+                if raw_entries is None:
                     bundled = resolve_local_asset_path("assets/loot_bundle/listing_ru.json")
                     if bundled is not None:
                         raw_entries = json.loads(bundled.read_text(encoding="utf-8"))
@@ -489,25 +520,29 @@ class ItemCatalog:
     def search(self, query: str, limit: int = 80) -> list[ItemInfo]:
         q = query.strip().lower()
         with self._lock:
-            snapshot = list(self.items)
-        if not q:
-            return snapshot[:limit]
+            if not q:
+                return list(self.items[:limit])
+            search_idx = self._search_index
 
         prefix_hits: list[ItemInfo] = []
         sub_hits: list[ItemInfo] = []
-        for it in snapshot:
-            ru_l = it.name_ru.lower()
-            en_l = it.name_en.lower()
-            id_l = it.item_id.lower()
+        for it, ru_l, en_l, id_l, aliases_l in search_idx:
             if (
                 ru_l.startswith(q)
                 or en_l.startswith(q)
                 or id_l == q
-                or any(a.lower().startswith(q) for a in it.search_aliases)
+                or (aliases_l and any(a.startswith(q) for a in aliases_l))
             ):
                 prefix_hits.append(it)
-            elif item_matches_query(it, q):
+            elif (
+                q in ru_l
+                or q in en_l
+                or q in id_l
+                or (aliases_l and any(q in a for a in aliases_l))
+            ):
                 sub_hits.append(it)
+        if len(prefix_hits) >= limit:
+            return prefix_hits[:limit]
         return (prefix_hits + sub_hits)[:limit]
 
     def items_by_categories(
@@ -516,20 +551,42 @@ class ItemCatalog:
         category_selected_items: dict[str, list[str]] | dict[str, set[str]] | None = None,
     ) -> list[ItemInfo]:
         cat_set = set(categories)
+        if not cat_set:
+            return []
         overrides: dict[str, set[str]] = {}
         if category_selected_items:
             for cat_k, item_ids in category_selected_items.items():
                 if cat_k in cat_set and item_ids is not None:
                     overrides[cat_k] = set(item_ids)
         with self._lock:
+            if len(cat_set) == 1:
+                only_cat = next(iter(cat_set))
+                cat_list = self._by_category.get(only_cat, ())
+                allowed = overrides.get(only_cat)
+                if allowed is None:
+                    return list(cat_list)
+                return [it for it in cat_list if it.item_id in allowed]
             result: list[ItemInfo] = []
-            for it in self.items:
-                if it.category not in cat_set:
+            seen_cats: set[str] = set()
+            for cat_k in CATEGORY_ORDER:
+                if cat_k not in cat_set:
                     continue
-                allowed = overrides.get(it.category)
-                if allowed is not None and it.item_id not in allowed:
+                seen_cats.add(cat_k)
+                cat_list = self._by_category.get(cat_k, ())
+                allowed = overrides.get(cat_k)
+                if allowed is None:
+                    result.extend(cat_list)
+                else:
+                    result.extend(it for it in cat_list if it.item_id in allowed)
+            for cat_k in cat_set:
+                if cat_k in seen_cats:
                     continue
-                result.append(it)
+                cat_list = self._by_category.get(cat_k, ())
+                allowed = overrides.get(cat_k)
+                if allowed is None:
+                    result.extend(cat_list)
+                else:
+                    result.extend(it for it in cat_list if it.item_id in allowed)
             return result
 
     def category_tree(self) -> list[tuple[str, str, list[tuple[str, str, list[ItemInfo]]]]]:
@@ -583,9 +640,5 @@ class ItemCatalog:
         return tree
 
     def category_counts(self) -> list[tuple[str, str, int]]:
-        counts = {k: 0 for k in CATEGORY_ORDER}
         with self._lock:
-            snapshot = list(self.items)
-        for it in snapshot:
-            counts[it.category] = counts.get(it.category, 0) + 1
-        return [(k, CATEGORY_RU[k], counts.get(k, 0)) for k in CATEGORY_ORDER]
+            return list(self._cat_counts)

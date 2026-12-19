@@ -2,6 +2,8 @@
 
 from collections import deque
 from email.utils import parsedate_to_datetime
+import json
+import queue
 import threading
 import time
 from urllib.parse import quote
@@ -30,9 +32,9 @@ DEMO_APP_TOKEN = (
 )
 
 SPEED_PRESETS = {
-    "careful": {"label": "Осторожно", "workers": 10, "burst": 8, "initial_rps": 3.8, "max_rps": 4.8},
-    "fast": {"label": "Быстро", "workers": 18, "burst": 16, "initial_rps": 6.0, "max_rps": 6.4},
-    "auto_max": {"label": "Авто-макс", "workers": 24, "burst": 24, "initial_rps": 6.5, "max_rps": 6.65},
+    "careful": {"label": "Осторожно", "workers": 12, "burst": 10, "initial_rps": 2.8, "max_rps": 4.0},
+    "fast": {"label": "Быстро", "workers": 22, "burst": 16, "initial_rps": 5.5, "max_rps": 6.45},
+    "auto_max": {"label": "Авто-макс", "workers": 28, "burst": 20, "initial_rps": 6.55, "max_rps": 6.66},
 }
 
 
@@ -67,6 +69,7 @@ class AdaptiveRateLimiter:
         burst: int = 40,
     ) -> None:
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self.min_rps = min_rps
         self.max_rps = max(min_rps, max_rps)
         self.target_rps = min(self.max_rps, max(min_rps, initial_rps))
@@ -79,6 +82,10 @@ class AdaptiveRateLimiter:
         self._header_cap_rps: float | None = None
         self._first_req_ts: float | None = None
         self._latest_reset_ms: int | None = None
+        self._window_first_rem: int | None = None
+        self._window_min_rem: int | None = None
+        self._window_resp_count: int = 0
+        self._units_per_req: float = 1.0
         self.last_remaining: int | None = None
         self.last_limit: int | None = None
 
@@ -90,6 +97,10 @@ class AdaptiveRateLimiter:
             self.tokens = min(self.tokens, self.burst)
             self._header_cap_rps = None
             self._latest_reset_ms = None
+            self._window_first_rem = None
+            self._window_min_rem = None
+            self._window_resp_count = 0
+            self._cond.notify_all()
 
     def acquire(self, stop_event: threading.Event | None = None) -> None:
         while True:
@@ -104,6 +115,10 @@ class AdaptiveRateLimiter:
                     if self._cooldown_until > 0.0:
                         self._cooldown_until = 0.0
                         self._header_cap_rps = None
+                        # Grant 1 immediate probe token on cooldown expiry without accumulating burst
+                        if self.tokens < 1.0:
+                            self.tokens = 1.0
+                            self._last_refill = now
                     eff_rps = (
                         self.target_rps
                         if self._header_cap_rps is None
@@ -128,19 +143,21 @@ class AdaptiveRateLimiter:
                         return
                     wait_sec = (1.0 - self.tokens) / eff_rps
 
-            wait_sec = max(0.008, min(wait_sec, 0.4))
-            if stop_event is not None:
-                if stop_event.wait(wait_sec):
-                    return
-            else:
-                time.sleep(wait_sec)
+                wait_sec = max(0.012, min(wait_sec, 0.12))
+                if stop_event is None:
+                    self._cond.wait(wait_sec)
+                    continue
+
+            if stop_event.wait(wait_sec):
+                return
 
     def on_success(self) -> None:
         with self._lock:
             self._success_streak += 1
             if self._success_streak >= 4:
                 self._success_streak = 0
-                self.target_rps = min(self.max_rps, self.target_rps * 1.18)
+                if self.target_rps < self.max_rps:
+                    self.target_rps = min(self.max_rps, self.target_rps * 1.22)
 
     def on_rate_limit(self, retry_after: float | None = None) -> None:
         with self._lock:
@@ -150,7 +167,7 @@ class AdaptiveRateLimiter:
             self.tokens = 0.0
             if not already_cooling:
                 self.target_rps = max(self.min_rps, self.target_rps * 0.5)
-            delay = max(1.0, min(65.0, float(retry_after))) if retry_after else 1.5
+            delay = max(0.05, min(65.0, float(retry_after))) if retry_after else 1.5
             self._cooldown_until = max(self._cooldown_until, now + delay)
 
     def on_headers(
@@ -161,13 +178,19 @@ class AdaptiveRateLimiter:
         server_time: float | None = None,
     ) -> None:
         with self._lock:
+            window_reset = False
             if reset_ms is not None:
                 if self._latest_reset_ms is not None and reset_ms < self._latest_reset_ms - 1000:
                     return
                 if self._latest_reset_ms is None or reset_ms > self._latest_reset_ms + 1000:
+                    if self._latest_reset_ms is not None:
+                        window_reset = True
                     self._latest_reset_ms = reset_ms
                     self._header_cap_rps = None
                     self._cooldown_until = 0.0
+                    self._window_first_rem = None
+                    self._window_min_rem = None
+                    self._window_resp_count = 0
 
             prev_rem = self.last_remaining
             if remaining is not None:
@@ -176,8 +199,41 @@ class AdaptiveRateLimiter:
                 self.last_limit = limit
 
             if prev_rem is not None and remaining is not None and remaining > prev_rem + 20:
+                window_reset = True
                 self._header_cap_rps = None
                 self._cooldown_until = 0.0
+                self._window_first_rem = None
+                self._window_min_rem = None
+                self._window_resp_count = 0
+
+            if remaining is not None:
+                if self._window_first_rem is None:
+                    self._window_first_rem = remaining
+                    self._window_min_rem = remaining
+                    self._window_resp_count = 1
+                else:
+                    self._window_resp_count += 1
+                    if remaining > self._window_first_rem:
+                        self._window_first_rem = remaining
+                    if self._window_min_rem is None or remaining < self._window_min_rem:
+                        self._window_min_rem = remaining
+                    if self._window_resp_count >= 3 and self._window_min_rem is not None:
+                        consumed = self._window_first_rem - self._window_min_rem
+                        if consumed > 0:
+                            est_cost = consumed / float(self._window_resp_count - 1)
+                            if 1.7 <= est_cost <= 2.3:
+                                self._units_per_req = 2.0
+                            elif est_cost >= 1.4:
+                                self._units_per_req = min(4.0, round(est_cost, 1))
+                            else:
+                                self._units_per_req = 1.0
+
+            if window_reset:
+                if self.target_rps < self.max_rps:
+                    self.target_rps = min(self.max_rps, (self.target_rps + self.max_rps) * 0.5)
+                self.tokens = min(self.burst, max(self.tokens, min(4.0, self.target_rps)))
+                self._last_refill = time.monotonic()
+                self._cond.notify_all()
 
             time_to_reset: float | None = None
             if reset_ms is not None:
@@ -187,15 +243,20 @@ class AdaptiveRateLimiter:
                     time_to_reset = dt
 
             if remaining is not None:
-                if remaining <= 10:
-                    delay = max(0.5, min(65.0, time_to_reset)) if time_to_reset is not None else 2.0
+                cost = max(1.0, self._units_per_req)
+                stop_rem = max(10, int(round(6.0 * cost)))
+                if remaining <= stop_rem:
+                    delay = max(0.4, min(65.0, time_to_reset)) if time_to_reset is not None else 1.8
                     self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
                     self.tokens = 0.0
                 elif time_to_reset is not None and time_to_reset > 0.5:
                     eff_limit = limit or self.last_limit or 400
-                    if remaining <= max(30, int(eff_limit * 0.20)):
-                        safe_rem = max(1.0, float(remaining - 6))
-                        self._header_cap_rps = max(self.min_rps, min(self.max_rps, safe_rem / time_to_reset))
+                    reserve_units = min(10, max(5, int(eff_limit * 0.025))) * cost
+                    safe_rem_reqs = max(1.0, float(remaining - reserve_units) / cost)
+                    sustainable_rps = safe_rem_reqs / time_to_reset
+                    low_quota = remaining <= max(28, int(eff_limit * 0.25))
+                    if low_quota or sustainable_rps < (self.target_rps * 0.92):
+                        self._header_cap_rps = max(self.min_rps, min(self.max_rps, sustainable_rps))
                     else:
                         self._header_cap_rps = None
 
@@ -219,8 +280,21 @@ class AdaptiveRateLimiter:
             return len(self._req_timestamps) / denom
 
 
+class _InflightRequest:
+    """Single-flight synchronization slot for coalescing simultaneous identical GET calls."""
+
+    __slots__ = ("done", "result", "ok")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: dict | list | None = None
+        self.ok = False
+
+
 class StalzoneApiClient:
-    """Thread-safe STALZONE API client with Keep-Alive connection pooling."""
+    """Thread-safe STALZONE API client with LIFO Keep-Alive session pool & in-flight dedup."""
+
+    _SESSION_POOL_MAX = 48
 
     def __init__(
         self,
@@ -246,23 +320,86 @@ class StalzoneApiClient:
         )
 
         self._custom_session: requests.Session | None = None
-        self._thread_local = threading.local()
+        self._session_pool: queue.LifoQueue[requests.Session] = queue.LifoQueue(maxsize=self._SESSION_POOL_MAX)
         self._sessions_lock = threading.Lock()
         self._all_sessions: list[requests.Session] = []
+        self._closed = False
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[tuple, _InflightRequest] = {}
+        self.coalesced_requests: int = 0
+        self._auth_hdr_token: str = ""
+        self._auth_hdr_dict: dict[str, str] = {}
+        self._clock_lock = threading.Lock()
+        self._clock_offset_sec: float = 0.0
+        self._clock_offset_mono: float = 0.0
+        self._recent_404_lock = threading.Lock()
+        self._recent_404: dict[tuple[str, str, str], float] = {}
+
+    def _create_session(self) -> requests.Session:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=48)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers.update(
+            {
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate",
+                "Connection": "keep-alive",
+            }
+        )
+        with self._sessions_lock:
+            self._all_sessions.append(sess)
+        return sess
+
+    def _checkout_session(self) -> tuple[requests.Session, bool]:
+        """Return (session, should_return_to_pool)."""
+        if self._custom_session is not None:
+            return self._custom_session, False
+        try:
+            return self._session_pool.get_nowait(), True
+        except queue.Empty:
+            return self._create_session(), True
+
+    def _checkin_session(self, sess: requests.Session, pooled: bool) -> None:
+        if not pooled:
+            return
+        if self._closed:
+            try:
+                sess.close()
+            except Exception:
+                pass
+            return
+        try:
+            self._session_pool.put_nowait(sess)
+        except queue.Full:
+            with self._sessions_lock:
+                try:
+                    self._all_sessions.remove(sess)
+                except ValueError:
+                    pass
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def _get_session(self) -> requests.Session:
         if self._custom_session is not None:
             return self._custom_session
-        sess = getattr(self._thread_local, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
-            sess.mount("https://", adapter)
-            sess.mount("http://", adapter)
-            self._thread_local.session = sess
-            with self._sessions_lock:
-                self._all_sessions.append(sess)
-        return sess
+        try:
+            sess = self._session_pool.get_nowait()
+            # Keep it reusable by putting it right back for direct callers
+            try:
+                self._session_pool.put_nowait(sess)
+            except queue.Full:
+                pass
+            return sess
+        except queue.Empty:
+            sess = self._create_session()
+            try:
+                self._session_pool.put_nowait(sess)
+            except queue.Full:
+                pass
+            return sess
 
     @property
     def session(self) -> requests.Session:
@@ -273,6 +410,12 @@ class StalzoneApiClient:
         self._custom_session = value
 
     def close(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                self._session_pool.get_nowait()
+            except queue.Empty:
+                break
         with self._sessions_lock:
             sessions = list(self._all_sessions)
             self._all_sessions.clear()
@@ -331,8 +474,9 @@ class StalzoneApiClient:
                     "Не заданы Client ID / Client Secret (или Bearer Token) для Prod API."
                 )
 
+            sess, pooled = self._checkout_session()
             try:
-                resp = self._get_session().post(
+                resp = sess.post(
                     OAUTH_TOKEN_URL,
                     data={
                         "grant_type": "client_credentials",
@@ -352,6 +496,8 @@ class StalzoneApiClient:
                 raise ApiError(f"Сетевая ошибка OAuth: {exc}") from exc
             except ValueError as exc:
                 raise ApiError(f"Некорректный ответ OAuth: {exc}") from exc
+            finally:
+                self._checkin_session(sess, pooled)
             token = payload.get("access_token", "")
             if not token:
                 raise ApiAuthError("Сервер OAuth не вернул access_token.")
@@ -360,16 +506,89 @@ class StalzoneApiClient:
             self._token_expires_at = now + max(60, expires_in - 60)
             return token
 
+    @staticmethod
+    def _decode_json(resp: object) -> dict:
+        content = getattr(resp, "content", None)
+        if isinstance(content, (bytes, bytearray)) and content:
+            return json.loads(content)
+        return resp.json()  # type: ignore[attr-defined]
+
     def _request_json(
         self,
         path: str,
         params: dict | None = None,
         stop_event: threading.Event | None = None,
-        timeout: float | tuple[float, float] = (4.0, 8.0),
+        timeout: float | tuple[float, float] = (5.0, 18.0),
         *,
         raise_on_404: bool = False,
         not_found_msg: str = "Ресурс не найден (404).",
         check_private_403: bool = False,
+        dedup: bool = False,
+        mark_404: bool = False,
+        expect_dict: bool = True,
+    ) -> dict:
+        dedup_key: tuple | None = None
+        slot: _InflightRequest | None = None
+        is_leader = False
+        if dedup:
+            param_sig = tuple(sorted((str(k), str(v)) for k, v in params.items())) if params else ()
+            dedup_key = (self.mode, path, param_sig)
+            with self._inflight_lock:
+                existing = self._inflight.get(dedup_key)
+                if existing is None:
+                    slot = _InflightRequest()
+                    self._inflight[dedup_key] = slot
+                    is_leader = True
+                else:
+                    slot = existing
+
+            if not is_leader and slot is not None:
+                while not slot.done.wait(0.05):
+                    if stop_event is not None and stop_event.is_set():
+                        return {}
+                if slot.ok and slot.result is not None:
+                    with self._inflight_lock:
+                        self.coalesced_requests += 1
+                    return dict(slot.result) if isinstance(slot.result, dict) else slot.result
+                # Leader failed or was cancelled; fall through without dedup slot
+                dedup_key = None
+                slot = None
+
+        try:
+            result = self._execute_request_json(
+                path,
+                params=params,
+                stop_event=stop_event,
+                timeout=timeout,
+                raise_on_404=raise_on_404,
+                not_found_msg=not_found_msg,
+                check_private_403=check_private_403,
+                mark_404=mark_404,
+                expect_dict=expect_dict,
+            )
+            if is_leader and slot is not None and not (stop_event is not None and stop_event.is_set()):
+                slot.result = result
+                slot.ok = True
+            return result
+        finally:
+            if is_leader and slot is not None and dedup_key is not None:
+                with self._inflight_lock:
+                    if self._inflight.get(dedup_key) is slot:
+                        del self._inflight[dedup_key]
+                slot.done.set()
+
+    def _execute_request_json(
+        self,
+        path: str,
+        params: dict | None = None,
+        stop_event: threading.Event | None = None,
+        timeout: float | tuple[float, float] = (5.0, 18.0),
+        *,
+        raise_on_404: bool = False,
+        not_found_msg: str = "Ресурс не найден (404).",
+        check_private_403: bool = False,
+        mark_404: bool = False,
+        expect_dict: bool = True,
     ) -> dict:
         for attempt in range(3):
             if stop_event is not None and stop_event.is_set():
@@ -378,12 +597,18 @@ class StalzoneApiClient:
             if stop_event is not None and stop_event.is_set():
                 return {}
 
+            sess, pooled = self._checkout_session()
             try:
                 token = self._get_token()
+                with self._auth_lock:
+                    if token != self._auth_hdr_token:
+                        self._auth_hdr_dict = {"Authorization": f"Bearer {token}"}
+                        self._auth_hdr_token = token
+                    req_headers = self._auth_hdr_dict
                 url = f"{self.base_url}{path}"
-                resp = self._get_session().get(
+                resp = sess.get(
                     url,
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers=req_headers,
                     params=params,
                     timeout=timeout,
                 )
@@ -393,7 +618,7 @@ class StalzoneApiClient:
                 if stop_event is not None and stop_event.is_set():
                     return {}
                 if attempt < 2:
-                    delay = 0.35 * (attempt + 1)
+                    delay = 0.25 * (attempt + 1)
                     if stop_event is not None:
                         if stop_event.wait(delay):
                             return {}
@@ -403,11 +628,13 @@ class StalzoneApiClient:
                 if isinstance(exc, ApiError):
                     raise
                 raise ApiError(f"Сетевая ошибка API: {exc}") from exc
+            finally:
+                self._checkin_session(sess, pooled)
 
-            rem_hdr = resp.headers.get("X-RateLimit-Remaining")
-            lim_hdr = resp.headers.get("X-RateLimit-Limit")
-            rst_hdr = resp.headers.get("X-RateLimit-Reset")
-            date_hdr = resp.headers.get("Date")
+            hdrs = resp.headers
+            rem_hdr = hdrs.get("X-RateLimit-Remaining")
+            lim_hdr = hdrs.get("X-RateLimit-Limit")
+            rst_hdr = hdrs.get("X-RateLimit-Reset")
             try:
                 rem_val = int(rem_hdr) if rem_hdr is not None else None
             except ValueError:
@@ -421,19 +648,42 @@ class StalzoneApiClient:
             except ValueError:
                 rst_val = None
             server_ts: float | None = None
-            if date_hdr:
-                try:
-                    server_ts = parsedate_to_datetime(date_hdr).timestamp()
-                except Exception:
-                    server_ts = None
-            self.limiter.on_headers(rem_val, rst_val, lim_val, server_time=server_ts)
+            if rst_val is not None and rem_val is not None:
+                now_mono = time.monotonic()
+                eff_lim = lim_val or self.limiter.last_limit or 400
+                with self._clock_lock:
+                    last_offset_mono = self._clock_offset_mono
+                    last_offset_sec = self._clock_offset_sec
+                need_date = (
+                    last_offset_mono == 0.0
+                    or (now_mono - last_offset_mono) >= 15.0
+                    or rem_val <= max(35, int(eff_lim * 0.25))
+                )
+                if need_date:
+                    date_hdr = hdrs.get("Date")
+                    if date_hdr:
+                        try:
+                            parsed_srv = parsedate_to_datetime(date_hdr).timestamp()
+                            new_offset = parsed_srv - time.time()
+                            with self._clock_lock:
+                                self._clock_offset_sec = new_offset
+                                self._clock_offset_mono = now_mono
+                                last_offset_sec = new_offset
+                                last_offset_mono = now_mono
+                            server_ts = parsed_srv
+                        except Exception:
+                            server_ts = None
+                if server_ts is None and last_offset_mono > 0.0:
+                    server_ts = time.time() + last_offset_sec
+            if rem_val is not None or rst_val is not None or lim_val is not None:
+                self.limiter.on_headers(rem_val, rst_val, lim_val, server_time=server_ts)
 
             if resp.status_code == 200:
                 try:
-                    data = resp.json()
+                    data = self._decode_json(resp)
                 except ValueError as exc:
                     if attempt < 2:
-                        delay = 0.35 * (attempt + 1)
+                        delay = 0.25 * (attempt + 1)
                         if stop_event is not None:
                             if stop_event.wait(delay):
                                 return {}
@@ -441,11 +691,13 @@ class StalzoneApiClient:
                             time.sleep(delay)
                         continue
                     raise ApiError(f"Некорректный JSON от API: {exc}") from exc
+                if expect_dict and not isinstance(data, dict):
+                    raise ApiError(f"Некорректный формат ответа API (ожидался dict, получено {type(data).__name__}).")
                 self.limiter.on_success()
                 return data
 
             if resp.status_code == 429:
-                ra = resp.headers.get("Retry-After")
+                ra = hdrs.get("Retry-After")
                 try:
                     ra_val = float(ra) if ra else None
                 except ValueError:
@@ -482,10 +734,17 @@ class StalzoneApiClient:
                 self.limiter.on_success()
                 if raise_on_404:
                     raise ApiNotFoundError(not_found_msg)
+                if mark_404:
+                    now_m = time.monotonic()
+                    with self._recent_404_lock:
+                        self._recent_404[(self.mode, path, "")] = now_m
+                        if len(self._recent_404) > 512:
+                            cutoff = now_m - 30.0
+                            self._recent_404 = {k: v for k, v in self._recent_404.items() if v >= cutoff}
                 return {}
 
             if resp.status_code >= 500 and attempt < 2:
-                delay = 0.5 * (attempt + 1)
+                delay = 0.4 * (attempt + 1)
                 if stop_event is not None:
                     if stop_event.wait(delay):
                         return {}
@@ -496,6 +755,16 @@ class StalzoneApiClient:
             raise ApiError(f"HTTP {resp.status_code}: {resp.text[:180]}")
 
         return {}
+
+    def was_recent_404(self, region: str, item_id: str, max_age_sec: float = 15.0) -> bool:
+        """Return True if a get_lots() call for this item returned HTTP 404 very recently."""
+        reg = region.strip().lower()
+        key = (self.mode, f"/{reg}/auction/{item_id}/lots", "")
+        with self._recent_404_lock:
+            ts = self._recent_404.get(key)
+        if ts is None:
+            return False
+        return (time.monotonic() - ts) <= max_age_sec
 
     def get_lots(
         self,
@@ -513,6 +782,8 @@ class StalzoneApiClient:
             f"/{reg}/auction/{item_id}/lots",
             params=params,
             stop_event=stop_event,
+            dedup=True,
+            mark_404=True,
         )
 
     def get_history(
@@ -527,12 +798,13 @@ class StalzoneApiClient:
         params: dict = {"limit": limit, "additional": "true"}
         if offset > 0:
             params["offset"] = offset
-        timeout: tuple[float, float] = (4.0, 18.0) if offset >= 20000 else (4.0, 8.0)
+        timeout: tuple[float, float] = (5.0, 25.0) if offset >= 20000 else (5.0, 18.0)
         return self._request_json(
             f"/{reg}/auction/{item_id}/history",
             params=params,
             stop_event=stop_event,
             timeout=timeout,
+            dedup=True,
         )
 
     def get_character_profile(
@@ -588,6 +860,7 @@ class StalzoneApiClient:
             stop_event=stop_event,
             raise_on_404=True,
             not_found_msg=f"Состав клана «{cid}» не найден в регионе {reg.upper()}.",
+            expect_dict=False,
         )
 
     def test_connection(self, region: str = "ru") -> tuple[bool, str]:

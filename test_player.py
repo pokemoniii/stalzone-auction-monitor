@@ -482,3 +482,24 @@ def test_clan_history_tracking_tenure_and_members() -> None:
         p4 = parse_player_profile({"username": "Nomad", "alliance": "stalker"}, region="ru")
         h4 = record_player_clan_snapshot(hist_path, p4)
         assert len(h4) == 4 and h4[0].event_type == "left"
+
+
+def test_player_zero_division_safety() -> None:
+    prof = parse_player_profile(
+        {
+            "username": "ZeroHero",
+            "uuid": "u-zero",
+            "stats": [
+                {"id": "pla-tim", "type": "DURATION", "value": 0},
+                {"id": "kil", "type": "INTEGER", "value": 10},
+                {"id": "dea", "type": "INTEGER", "value": 0},
+                {"id": "sho-fir", "type": "INTEGER", "value": 0},
+                {"id": "sho-hit", "type": "INTEGER", "value": 0},
+                {"id": "sho-hea", "type": "INTEGER", "value": 0},
+            ],
+        },
+        region="ru",
+    )
+    assert prof.kd_ratio is None or prof.kd_ratio == 10.0
+    assert prof.accuracy_pct is None
+    assert prof.headshot_pct is None

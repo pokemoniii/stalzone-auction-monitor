@@ -221,7 +221,10 @@ def compute_auction_unit_price(
             if not isinstance(h_entry, dict):
                 continue
             pr = h_entry.get("price")
-            if pr is None or float(pr) <= 0:
+            try:
+                if pr is None or float(pr) <= 0:
+                    continue
+            except (TypeError, ValueError):
                 continue
             if filter_tier and _tier_key(h_entry.get("additional")) != target_tier:
                 continue
@@ -231,8 +234,10 @@ def compute_auction_unit_price(
 
     if category == "artefact":
         sales_24h = int(by_tier_24h.get(target_tier, 0))
+    elif ptn > 0:
+        sales_24h = int(sum(cnt for (_q, p), cnt in by_tier_24h.items() if p == target_tier[1]))
     else:
-        sales_24h = int(by_tier_24h.get(target_tier, total_24h)) if ptn > 0 else int(total_24h)
+        sales_24h = int(total_24h)
 
     gross_unit: float | None = None
     source = ""
@@ -442,16 +447,27 @@ def fetch_entries_prices(
         return iid, hist, lots_list
 
     if missing_auc:
-        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="loot-auc") as pool:
+        pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="loot-auc")
+        cancelled = False
+        try:
             futs = [pool.submit(_fetch_auc_one, iid) for iid in missing_auc]
             for fut in as_completed(futs):
                 if stop_event is not None and stop_event.is_set():
+                    cancelled = True
                     break
-                iid, hist, lots_list = fut.result()
+                try:
+                    iid, hist, lots_list = fut.result()
+                except Exception:
+                    done_steps += 1
+                    if progress_cb is not None:
+                        progress_cb(done_steps, total_steps)
+                    continue
                 market_data[iid] = (hist, lots_list)
                 done_steps += 1
                 if progress_cb is not None:
                     progress_cb(done_steps, total_steps)
+        finally:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
 
     for e in entries:
         if e.is_unrecognized or not e.item_id:

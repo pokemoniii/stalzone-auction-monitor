@@ -32,7 +32,7 @@ from analyzer import (
     make_lot_key,
     merge_history_prices,
 )
-from api_client import AdaptiveRateLimiter, ApiAuthError, StalzoneApiClient
+from api_client import AdaptiveRateLimiter, StalzoneApiClient
 from catalog import (
     RARITY_HEX_COLORS,
     ItemCatalog,
@@ -55,9 +55,6 @@ from ui_helpers import (
     sort_deals,
 )
 from updater import (
-    APP_VERSION,
-    ReleaseInfo,
-    UpdateCheckResult,
     apply_windows_exe_update,
     build_windows_updater_ps1,
     build_windows_updater_script,
@@ -1585,8 +1582,6 @@ def test_chart_clustering_and_zoom() -> None:
 
 
 def test_updater_and_dialog_smoke() -> None:
-    import tkinter as tk
-
     # Version parsing & comparison
     assert parse_version("v1.1.0") == (1, 1, 0)
     assert parse_version("1.10.2-beta") == (1, 10, 2)
@@ -2413,16 +2408,17 @@ def test_qt_app_and_icon_loader_smoke() -> None:
             for i in range(7)
         ]
         win.populate_deals(deals)
-        assert any(isinstance(w, DealCardWidget) for w in win._deal_widgets)
-        assert any(isinstance(w, EarlierDealRowWidget) for w in win._deal_widgets)
+        rows = win._deals_model._rows
+        assert any(r.kind == "featured" for r in rows)
+        assert any(r.kind == "earlier" for r in rows)
         assert len(win._visible_deals) == 7
 
-        # Clicking a deal card must update selection without rebuilding widget objects
-        old_widgets = list(win._deal_widgets)
+        # Clicking a deal card must update selection without rebuilding model rows
+        old_rows_id = id(win._deals_model._rows)
         win._on_deal_clicked(deals[1])
         assert not win._ob_panel.isHidden()
-        assert win._deal_widgets == old_widgets
-        assert any(w.selected and w.deal.lot_key == deals[1].lot_key for w in win._deal_widgets)
+        assert id(win._deals_model._rows) == old_rows_id
+        assert win._deals_model._selected_lot_key == deals[1].lot_key
 
         # Verify DiskCache history_version and summary cache invalidation
         v0 = cache.history_version
@@ -2440,7 +2436,8 @@ def test_qt_app_and_icon_loader_smoke() -> None:
         assert not win._side_panel.isHidden()
         assert win._cat_tree.topLevelItemCount() == len(cat.category_counts()) and len(win._cat_nodes) >= 2
         assert win._cat_tree.objectName() == "catTree"
-        assert "#0a0d15" in win._cat_tree.viewport().styleSheet()
+        vp_ss = win._cat_tree.viewport().styleSheet()
+        assert "#0e0f12" in vp_ss or "#0a0d15" in vp_ss
 
         win.switch_page("market")
         assert win._active_page == "market"
@@ -2565,10 +2562,26 @@ def test_qt_responsive_layout_no_overlap() -> None:
             for upg_btn in win._upg_preset_btns.values():
                 assert upg_btn.width() >= 30, f"Upgrade button crushed: {upg_btn.width()}"
 
-            cards = [w for w in win._deal_widgets if isinstance(w, DealCardWidget)]
-            rows = [w for w in win._deal_widgets if isinstance(w, EarlierDealRowWidget)]
-            assert cards and all(c._stacked and c.height() == DealCardWidget.STACKED_HEIGHT for c in cards)
-            assert rows and all(r._stacked and r.height() == EarlierDealRowWidget.STACKED_HEIGHT for r in rows)
+            from PySide6.QtWidgets import QStyleOptionViewItem
+
+            opt = QStyleOptionViewItem()
+            opt.rect = win._deals_view.viewport().rect()
+            feat_rows = [
+                i for i, r in enumerate(win._deals_model._rows) if r.kind == "featured"
+            ]
+            earlier_rows = [
+                i for i, r in enumerate(win._deals_model._rows) if r.kind == "earlier"
+            ]
+            assert feat_rows and all(
+                win._deals_delegate.sizeHint(opt, win._deals_model.index(i, 0)).height()
+                == DealCardWidget.STACKED_HEIGHT + win._deals_delegate.FEAT_GAP
+                for i in feat_rows
+            )
+            assert earlier_rows and all(
+                win._deals_delegate.sizeHint(opt, win._deals_model.index(i, 0)).height()
+                == EarlierDealRowWidget.STACKED_HEIGHT + win._deals_delegate.ROW_GAP
+                for i in earlier_rows
+            )
             pix = win.grab()
             assert not pix.isNull()
 
@@ -2576,10 +2589,20 @@ def test_qt_responsive_layout_no_overlap() -> None:
         win._drawer_btn.click()
         win.resize(1420, 860)
         app.processEvents()
-        cards = [w for w in win._deal_widgets if isinstance(w, DealCardWidget)]
-        rows = [w for w in win._deal_widgets if isinstance(w, EarlierDealRowWidget)]
-        assert cards and all((not c._stacked) and c.height() == DealCardWidget.WIDE_HEIGHT for c in cards)
-        assert rows and all((not r._stacked) and r.height() == EarlierDealRowWidget.WIDE_HEIGHT for r in rows)
+        opt_wide = QStyleOptionViewItem()
+        opt_wide.rect = win._deals_view.viewport().rect()
+        feat_rows = [i for i, r in enumerate(win._deals_model._rows) if r.kind == "featured"]
+        earlier_rows = [i for i, r in enumerate(win._deals_model._rows) if r.kind == "earlier"]
+        assert feat_rows and all(
+            win._deals_delegate.sizeHint(opt_wide, win._deals_model.index(i, 0)).height()
+            == DealCardWidget.WIDE_HEIGHT + win._deals_delegate.FEAT_GAP
+            for i in feat_rows
+        )
+        assert earlier_rows and all(
+            win._deals_delegate.sizeHint(opt_wide, win._deals_model.index(i, 0)).height()
+            == EarlierDealRowWidget.WIDE_HEIGHT + win._deals_delegate.ROW_GAP
+            for i in earlier_rows
+        )
         win.close()
     print("[qt responsive layout no overlap] OK")
 
@@ -3280,6 +3303,540 @@ def test_audit_regressions_backend_and_qt_market() -> None:
     print("[audit regressions backend & qt_market] OK")
 
 
+def test_api_client_session_pool_and_inflight_dedup() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1. LIFO session pool reuses warm sessions across short-lived threads without unbounded growth
+    client_pool = StalzoneApiClient(mode="demo", speed="auto_max")
+    try:
+        checked_ids: list[int] = []
+        for _ in range(10):
+            s, pooled = client_pool._checkout_session()
+            assert pooled is True
+            checked_ids.append(id(s))
+            client_pool._checkin_session(s, pooled)
+        assert len(set(checked_ids)) == 1, f"LIFO pool should reuse the warmest session, saw {len(set(checked_ids))}"
+        assert len(client_pool._all_sessions) == 1
+    finally:
+        client_pool.close()
+
+    # 2. In-flight single-flight deduplication coalesces simultaneous identical GET calls
+    class _SlowMockResp:
+        status_code = 200
+        headers: dict = {}
+        content = b'{"total": 2, "lots": [{"amount": 1, "buyoutPrice": 12000}]}'
+
+        def json(self) -> dict:
+            return {"total": 2, "lots": [{"amount": 1, "buyoutPrice": 12000}]}
+
+    class _SlowSession:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.lock = threading.Lock()
+
+        def get(self, _url: str, headers=None, params=None, timeout=None):
+            with self.lock:
+                self.calls += 1
+            time.sleep(0.08)
+            return _SlowMockResp()
+
+    client = StalzoneApiClient(mode="demo", speed="auto_max")
+    slow_sess = _SlowSession()
+    client.session = slow_sess  # type: ignore[assignment]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(client.get_lots, "ru", "40vn", 200) for _ in range(4)]
+        results = [f.result() for f in futs]
+    assert all(r["total"] == 2 for r in results)
+    assert slow_sess.calls == 1, f"Expected 1 coalesced HTTP call, got {slow_sess.calls}"
+    assert client.coalesced_requests == 3
+
+    # Sequential call after completion is NOT served from inflight cache
+    res_seq = client.get_lots("ru", "40vn", limit=200)
+    assert res_seq["total"] == 2
+    assert slow_sess.calls == 2
+
+    # 3. Rate limiter: short Retry-After respected and window-reset boosts recovery
+    lim = AdaptiveRateLimiter(initial_rps=6.0, max_rps=6.6, min_rps=1.0, burst=12)
+    t0 = time.perf_counter()
+    lim.on_rate_limit(retry_after=0.05)
+    lim.acquire()
+    dt_ra = time.perf_counter() - t0
+    assert dt_ra < 0.35, f"Short Retry-After should not force 1s stall, took {dt_ra:.3f}s"
+
+    now_srv = 1700000000.0
+    lim.on_headers(remaining=15, reset_ms=int((now_srv + 20.0) * 1000), limit=400, server_time=now_srv)
+    rps_before = lim.target_rps
+    lim.on_headers(remaining=398, reset_ms=int((now_srv + 60.0) * 1000), limit=400, server_time=now_srv)
+    assert lim.target_rps > rps_before, "Window reset should accelerate target_rps recovery"
+    print("[api_client session pool & inflight dedup] OK")
+
+
+def test_deal_quality_expired_crash_wash_trade_rolls_and_reason() -> None:
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    recent_iso = (now - timedelta(hours=3)).isoformat()
+    old_iso = (now - timedelta(days=25)).isoformat()
+    future_end = (now + timedelta(hours=4)).isoformat()
+    past_end = (now - timedelta(minutes=5)).isoformat()
+
+    item = ItemInfo("q1", "Ресурс", "Res", "misc", "Ресурсы и крафт", "DEFAULT", "NONE")
+
+    # 1. Expired lots are excluded from deals AND from active ceiling
+    hist = [{"amount": 1, "price": 100000, "time": recent_iso}] * 10
+    lots_with_expired = [
+        {"amount": 1, "buyoutPrice": 50000, "startTime": "s1", "endTime": past_end},  # expired!
+        {"amount": 1, "buyoutPrice": 50000, "startTime": "s2", "endTime": past_end},  # expired!
+        {"amount": 1, "buyoutPrice": 50000, "startTime": "s3", "endTime": past_end},  # expired!
+        {"amount": 1, "buyoutPrice": 75000, "startTime": "s4", "endTime": future_end},  # active snipe
+        {"amount": 1, "buyoutPrice": 100000, "startTime": "s5", "endTime": future_end},
+        {"amount": 1, "buyoutPrice": 102000, "startTime": "s6", "endTime": future_end},
+    ]
+    deals_exp = evaluate_lots(item, lots_with_expired, hist, commission_pct=5.0, min_profit_pct=5.0, now_utc=now)
+    assert len(deals_exp) == 1
+    d0 = deals_exp[0]
+    assert d0.buyout_price == 75000
+    assert d0.order_book_count == 3  # expired lots must NOT inflate order book count
+    assert d0.second_ask_unit == 100000.0
+    assert d0.spread_to_second_pct is not None and round(d0.spread_to_second_pct, 1) == 33.3
+    assert "Снайп" in d0.deal_reason
+
+    # 2. Large-sample wash-trade pump (12 entries, 7 by one buyer at 5x price) is rejected
+    big_wash = (
+        [{"amount": 1, "price": 500000, "time": recent_iso, "additional": {"buyer": "PumpBot"}}] * 7
+        + [{"amount": 1, "price": 100000, "time": recent_iso, "additional": {"buyer": f"Real{i}"}} for i in range(5)]
+    )
+    st_wash = compute_market_stats(big_wash, now_utc=now)
+    assert st_wash[(0, 0)]["p50"] == 100000.0, f"Wash trade pump leaked into median: {st_wash}"
+    assert evaluate_lots(item, [{"amount": 1, "buyoutPrice": 120000, "endTime": future_end}], big_wash, now_utc=now) == []
+
+    # 3. Recent price crash guard: 10 old @100k + 2 tightly clustered 72h @55k -> cap fair value at ~55k
+    crash_hist = (
+        [{"amount": 1, "price": 100000, "time": old_iso}] * 10
+        + [{"amount": 1, "price": 54000, "time": recent_iso}, {"amount": 1, "price": 56000, "time": recent_iso}]
+    )
+    # 60k lot would look +58% profitable vs stale 100k, but crash cap blocks this trap!
+    assert evaluate_lots(item, [{"amount": 1, "buyoutPrice": 60000, "endTime": future_end}], crash_hist, commission_pct=5.0, min_profit_pct=8.0, now_utc=now) == []
+    # Genuine snipe at 40k below crashed 56k still caught and flagged
+    crash_snipe = evaluate_lots(item, [{"amount": 1, "buyoutPrice": 40000, "endTime": future_end}], crash_hist, commission_pct=5.0, min_profit_pct=8.0, now_utc=now)
+    assert len(crash_snipe) == 1
+    assert crash_snipe[0].market_unit <= 56000.0
+    assert crash_snipe[0].volatile is True
+    assert "падение цены" in crash_snipe[0].deal_reason
+
+    # 4. Tiered artefact low-roll conservatism: roll <10% -> p25, 10..24% -> p35
+    art = ItemInfo("a_roll", "Осколок", "Shard", "artefact", "Артефакты", "RANK_MASTER", "NONE")
+    art_hist = [{"amount": 1, "price": p, "time": recent_iso, "additional": {"qlt": 2}} for p in (100000, 110000, 120000, 130000, 140000)]
+    d_bottom = evaluate_lots(art, [{"amount": 1, "buyoutPrice": 80000, "endTime": future_end, "additional": {"qlt": 2, "stats_random": -1.6}}], art_hist, min_profit_pct=5.0, now_utc=now)
+    d_low = evaluate_lots(art, [{"amount": 1, "buyoutPrice": 80000, "endTime": future_end, "additional": {"qlt": 2, "stats_random": -1.0}}], art_hist, min_profit_pct=5.0, now_utc=now)
+    assert len(d_bottom) == 1 and len(d_low) == 1
+    assert d_bottom[0].market_unit < d_low[0].market_unit  # p25 (110k) < p35 (114k)
+
+    # 5. Mega-stack on slow item lowers reliability & flags reason
+    slow_hist = [{"amount": 1, "price": 10000, "time": recent_iso}] * 4
+    d_single = evaluate_lots(item, [{"amount": 1, "buyoutPrice": 7000, "endTime": future_end}], slow_hist, min_profit_pct=5.0, now_utc=now)[0]
+    d_mega = evaluate_lots(item, [{"amount": 100, "buyoutPrice": 700000, "endTime": future_end}], slow_hist, min_profit_pct=5.0, now_utc=now)[0]
+    assert d_mega.reliability_score < d_single.reliability_score
+    assert "крупный стак" in d_mega.deal_reason
+    print("[deal quality guards & reason] OK")
+
+
+def test_monitor_smart_skip_stagnation_and_metrics_benchmark() -> None:
+    now_dt = datetime.now(timezone.utc)
+    recent_iso = (now_dt - timedelta(hours=2)).isoformat()
+    old_iso = (now_dt - timedelta(days=2)).isoformat()
+    end_iso = (now_dt + timedelta(hours=4)).isoformat()
+
+    # Deterministic CPU speed check: cached eval bundle & indexed catalog
+    hist_200 = [
+        {"amount": 1, "price": 100000 + (i % 7) * 1500, "time": (now_dt - timedelta(hours=i * 0.5)).isoformat(), "additional": {"qlt": i % 4}}
+        for i in range(200)
+    ]
+    lots_40 = [
+        {"amount": 1, "buyoutPrice": 95000 + i * 500, "startTime": "s", "endTime": end_iso, "additional": {"qlt": i % 4, "stats_random": 0.2}}
+        for i in range(40)
+    ]
+    art_bench = ItemInfo("b_art", "Осколок", "Shard", "artefact", "Артефакты", "RANK_MASTER", "NONE")
+    with tempfile.TemporaryDirectory() as tmp:
+        c_bench = DiskCache(Path(tmp) / "hb.json", Path(tmp) / "db.json")
+        c_bench.set_history("b_art", hist_200, mode="prod", region="ru")
+        t0 = time.perf_counter()
+        for _ in range(150):
+            evaluate_lots(art_bench, lots_40, hist_200, now_utc=now_dt)
+        dt_uncached = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        for _ in range(150):
+            hp, bundle = c_bench.get_eval_history_bundle("b_art", mode="prod", region="ru")
+            evaluate_lots(art_bench, lots_40, hp, now_utc=now_dt, _precomputed_hist=bundle)
+        dt_cached = time.perf_counter() - t0
+        assert dt_cached < dt_uncached * 0.65, f"Cached bundle should be much faster: {dt_cached:.4f}s vs {dt_uncached:.4f}s"
+
+        cat_3k = ItemCatalog(
+            [
+                ItemInfo(f"id{i}", f"Предмет {i}", f"Item {i}", ["artefact", "weapon", "misc"][i % 3], "Cat", "DEFAULT", "NONE")
+                for i in range(1500)
+            ]
+        )
+        t0 = time.perf_counter()
+        for _ in range(100):
+            assert len(cat_3k.items_by_categories(["artefact"])) == 500
+            assert len(cat_3k.search("предмет 12")) > 0
+        dt_cat = time.perf_counter() - t0
+        assert dt_cat < 0.8, f"Indexed catalog lookup too slow: {dt_cat:.4f}s"
+
+        # End-to-end AuctionMonitor smart skip, 72h stale fastpath, priority ordering, stagnation demotion & metrics
+        items = [
+            ItemInfo("wpn_low", "СтволНовичок", "LowWpn", "weapon", "Оружие", "RANK_NEWBIE", "NONE"),
+            ItemInfo("wpn_hi", "СтволМастер", "HiWpn", "weapon", "Оружие", "RANK_MASTER", "NONE"),
+            ItemInfo("cheap_cached", "Мелочь", "Cheap", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+            ItemInfo("stag_hot", "Застой", "Stag", "misc", "Ресурсы и крафт", "DEFAULT", "NONE"),
+            ItemInfo("snipe_hot", "СнайпАрт", "Snipe", "artefact", "Артефакты", "RANK_MASTER", "NONE"),
+        ]
+        cat = ItemCatalog(items)
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json", history_ttl_sec=60)
+        ts_36h = time.time() - 36 * 3600
+        for it in items:
+            cache.mark_tradable(it.item_id, region="ru")
+        cache.set_history("wpn_low", [{"amount": 1, "price": 100000, "time": recent_iso}] * 5, mode="prod", region="ru", now=ts_36h)
+        cache.set_history("wpn_hi", [{"amount": 1, "price": 150000, "time": recent_iso}] * 5, mode="prod", region="ru", now=ts_36h)
+        cache.set_history("cheap_cached", [{"amount": 1, "price": 500, "time": old_iso}] * 5, mode="prod", region="ru", now=ts_36h)
+        cache.set_history("stag_hot", [{"amount": 1, "price": 100000, "time": old_iso}] * 5, mode="prod", region="ru", now=ts_36h)
+        cache.set_history(
+            "snipe_hot",
+            [{"amount": 1, "price": 200000, "time": recent_iso, "additional": {"qlt": 4}}] * 12,
+            mode="prod",
+            region="ru",
+            now=ts_36h,
+        )
+
+        class _SmartBenchApi:
+            def __init__(self) -> None:
+                self.limiter = _MockLimiter()
+                self.lots_calls: list[str] = []
+                self.hist_calls: list[str] = []
+
+            def configure(self, **_kw) -> None:
+                pass
+
+            def get_lots(self, region: str, item_id: str, limit: int = 200, offset: int = 0, stop_event=None) -> dict:
+                self.lots_calls.append(item_id)
+                if item_id == "stag_hot":
+                    return {"total": 16, "lots": [{"amount": 1, "buyoutPrice": 100000, "startTime": f"s{i}", "endTime": end_iso} for i in range(16)]}
+                if item_id == "snipe_hot":
+                    return {"total": 4, "lots": [
+                        {"amount": 1, "buyoutPrice": 120000, "startTime": "s0", "endTime": end_iso, "additional": {"qlt": 4}},
+                        {"amount": 1, "buyoutPrice": 200000, "startTime": "s1", "endTime": end_iso, "additional": {"qlt": 4}},
+                        {"amount": 1, "buyoutPrice": 205000, "startTime": "s2", "endTime": end_iso, "additional": {"qlt": 4}},
+                        {"amount": 1, "buyoutPrice": 210000, "startTime": "s3", "endTime": end_iso, "additional": {"qlt": 4}},
+                    ]}
+                return {"total": 5, "lots": [{"amount": 1, "buyoutPrice": 150000, "startTime": "s", "endTime": end_iso}] * 5}
+
+            def get_history(self, region: str, item_id: str, limit: int = 200, offset: int = 0, stop_event=None) -> dict:
+                self.hist_calls.append(item_id)
+                if item_id == "snipe_hot":
+                    return {"total": 12, "prices": [{"amount": 1, "price": 200000, "time": recent_iso, "additional": {"qlt": 4}}] * 12}
+                return {"total": 5, "prices": [{"amount": 1, "price": 150000, "time": recent_iso}] * 5}
+
+        api = _SmartBenchApi()
+        ev_q: queue.Queue = queue.Queue()
+        mon = AuctionMonitor(cat, api, cache, ev_q)  # type: ignore[arg-type]
+        cfg = MonitorConfig(
+            mode="prod",
+            region="ru",
+            selected_categories=["artefact", "weapon", "misc"],
+            allowed_qualities=[3, 4, 5],
+            min_profit_pct=8.0,
+            min_profit_total=20000.0,
+            cycle_delay_sec=1,
+        )
+
+        # Verify Cycle-1 queue skips filtered-out gear AND cached cheap item, and puts liquid high-value snipe_hot FIRST
+        q1, sd, sc, sch = mon._build_scan_queue(cfg, cycle_num=1)
+        q1_ids = [it.item_id for it, _ in q1]
+        assert "wpn_low" not in q1_ids, "Excluded-rarity gear should be fast-skipped"
+        assert "cheap_cached" not in q1_ids, "Cached cheap item should be fast-skipped on Cycle 1"
+        assert sch == 1
+        assert mon._last_queue_filtered == 1
+        assert q1_ids[0] == "snipe_hot", f"Most liquid/high-value item should be scanned first, got {q1_ids}"
+
+        # Run 3 cycles of stagnation on stag_hot -> demotes from tier 0 to tier 1 after 2 unchanged scans
+        for _ in range(3):
+            mon._scan_one_item(cat.by_id["stag_hot"], is_watchlist=False, config=cfg)
+        assert mon._item_tier["stag_hot"] == 1, f"Stagnant unchanging item should demote to tier 1, got {mon._item_tier}"
+        assert api.hist_calls.count("stag_hot") == 0, "36h stale history fastpath should skip /history when no deals"
+
+        # Run 1 full live cycle to verify progress[10] & monitor.scan_metrics
+        mon.start(cfg)
+        progress_metrics = None
+        cycles_done = 0
+        deadline = time.time() + 4.0
+        while time.time() < deadline and cycles_done < 1:
+            try:
+                ev = ev_q.get(timeout=0.5)
+                if ev[0] == "progress" and len(ev) > 10 and isinstance(ev[10], dict):
+                    progress_metrics = ev[10]
+                elif ev[0] == "status" and "завершён" in ev[1]:
+                    cycles_done += 1
+            except queue.Empty:
+                pass
+        mon.stop()
+        time.sleep(0.15)
+
+        assert cycles_done >= 1
+        assert progress_metrics is not None
+        assert progress_metrics["skipped_filtered"] == 1
+        assert progress_metrics["skipped_cheap"] == 1
+        assert progress_metrics["skipped_total"] >= 2
+        assert progress_metrics["items_per_sec"] > 0.0
+        assert "wpn_low" not in api.lots_calls
+        assert "cheap_cached" not in api.lots_calls
+        assert api.hist_calls.count("snipe_hot") == 1  # confirmed candidate deal against fresh history
+        assert api.hist_calls.count("wpn_hi") == 0  # skipped via 72h stale fastpath
+    print("[monitor smart skip, stagnation & benchmark] OK")
+
+
+def test_scan_speed_optimizations_and_virtualized_feed_perf() -> None:
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from qt_gui import QtMonitorWindow
+
+    # 1. AdaptiveRateLimiter proactively paces on a 200/min endpoint before hitting remaining <= 10
+    lim = AdaptiveRateLimiter(initial_rps=6.55, max_rps=6.66, min_rps=1.0, burst=20)
+    now_srv = 1700000000.0
+    lim.on_headers(remaining=180, reset_ms=int((now_srv + 55.0) * 1000), limit=200, server_time=now_srv)
+    assert lim.cooldown_remaining == 0.0
+    assert lim._header_cap_rps is not None and 2.5 < lim._header_cap_rps < 3.5
+
+    # 1b. AdaptiveRateLimiter auto-detects 2-unit/request cost (e.g. eapi.stalzone.net 400 units = 200 req/min)
+    lim_cost = AdaptiveRateLimiter(initial_rps=6.55, max_rps=6.66, min_rps=1.0, burst=20)
+    rst_ms = int((now_srv + 60.0) * 1000)
+    for rem_v in (398, 394, 396, 392):  # slightly out-of-order concurrent arrivals
+        lim_cost.on_headers(remaining=rem_v, reset_ms=rst_ms, limit=400, server_time=now_srv)
+    assert lim_cost._units_per_req == 2.0, f"Expected 2.0 units/req, got {lim_cost._units_per_req}"
+    assert lim_cost._header_cap_rps is not None and 2.8 < lim_cost._header_cap_rps < 3.4
+    assert lim_cost.cooldown_remaining == 0.0
+
+    # Verify high-latency concurrency presets and session pool sizing
+    from api_client import SPEED_PRESETS
+    assert SPEED_PRESETS["auto_max"]["workers"] >= 24
+    assert StalzoneApiClient._SESSION_POOL_MAX >= 48
+
+    # 2. Stale-history fastpath skips /history confirmation fetch when candidate deals are excluded by upgrade filter
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog(
+            [
+                ItemInfo("art_upg", "АртефактТест", "ArtTest", "artefact", "Артефакты", "DEFAULT", "NONE"),
+            ]
+        )
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json", history_ttl_sec=60)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        stale_ts = time.time() - 3600.0  # older than 60s TTL, within 7d stale fastpath
+        cache.set_history(
+            "art_upg",
+            [
+                {"amount": 1, "price": 1000000, "time": now_iso, "additional": {"qlt": 3, "ptn": 5}},
+                {"amount": 1, "price": 1000000, "time": now_iso, "additional": {"qlt": 3, "ptn": 5}},
+                {"amount": 1, "price": 1000000, "time": now_iso, "additional": {"qlt": 3, "ptn": 5}},
+                {"amount": 1, "price": 1000000, "time": now_iso, "additional": {"qlt": 3, "ptn": 5}},
+            ],
+            mode="demo",
+            region="ru",
+            now=stale_ts,
+        )
+
+        class _FilterFastpathApi(_MockApi):
+            def __init__(self) -> None:
+                super().__init__()
+                self.hist_calls = 0
+
+            def get_lots(self, region: str, item_id: str, limit: int = 200, offset: int = 0, stop_event=None) -> dict:
+                # Only a +5 deal (which is excluded when allowed_upgrades=[0, 15])
+                return {
+                    "total": 1,
+                    "lots": [
+                        {
+                            "amount": 1,
+                            "buyoutPrice": 600000,
+                            "startTime": now_iso,
+                            "endTime": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat(),
+                            "additional": {"qlt": 3, "ptn": 5},
+                        }
+                    ],
+                }
+
+            def get_history(self, region: str, item_id: str, limit: int = 200, offset: int = 0, stop_event=None) -> dict:
+                self.hist_calls += 1
+                return {"prices": [], "total": 0}
+
+        api = _FilterFastpathApi()
+        mon = AuctionMonitor(cat, api, cache, queue.Queue())  # type: ignore[arg-type]
+        cfg_filtered = MonitorConfig(
+            mode="demo",
+            region="ru",
+            selected_categories=["artefact"],
+            allowed_upgrades=[0, 15],
+            min_profit_pct=8.0,
+        )
+        mon._scan_one_item(cat.by_id["art_upg"], False, cfg_filtered)
+        assert api.hist_calls == 0, f"Filtered-out +5 deal should not trigger /history confirmation, got {api.hist_calls}"
+
+        # 3. Per-item DiskCache priority hints cache only recomputes changed items
+        for i in range(40):
+            cache.set_history(
+                f"it_{i}",
+                [{"amount": 1, "price": 100000 + i, "time": now_iso}] * 10,
+                mode="demo",
+                region="ru",
+            )
+        h1 = cache.get_item_priority_hints(mode="demo", region="ru")
+        assert len(h1) >= 40
+        cache.set_history(
+            "it_0",
+            [{"amount": 1, "price": 999999, "time": now_iso}] * 10,
+            mode="demo",
+            region="ru",
+        )
+        h2 = cache.get_item_priority_hints(mode="demo", region="ru")
+        assert h2["it_0"][1] == 999999.0 and h2["it_1"][1] == h1["it_1"][1]
+
+        # 4. Virtualized feed renders and updates 500 deals smoothly without UI freeze
+        app = QApplication.instance() or QApplication([])
+        win = QtMonitorWindow(
+            MonitorConfig(mode="demo", region="ru", min_profit_total=0, min_reliability=0),
+            Path(tmp) / "cfg.json",
+            cat,
+            api,  # type: ignore[arg-type]
+            cache,
+            credentials_path=Path(tmp) / "cred.json",
+            check_updates_on_start=False,
+        )
+        win.show()
+        app.processEvents()
+        big_deals = [
+            DealResult(
+                f"art_upg|1|{500000 + i}||",
+                "art_upg",
+                "АртефактТест",
+                "АртефактТест [Редк.]",
+                "Артефакты",
+                1,
+                500000 + i,
+                500000.0 + i,
+                900000.0,
+                "рынок",
+                355000.0 - i,
+                355000.0 - i,
+                70.0,
+                "12ч 00м",
+                False,
+                category="artefact",
+                tier=(3, 0),
+                sales_72h=15,
+                order_book_count=6,
+                reliability_score=82,
+                reliability_label="Смело",
+                discount_pct=44.0,
+            )
+            for i in range(500)
+        ]
+        t0 = time.perf_counter()
+        win.populate_deals(big_deals, throttle=False)
+        app.processEvents()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert len(win._visible_deals) == 500
+        assert dt_ms < 500.0, f"500-deal virtualized render took too long: {dt_ms:.1f}ms"
+        win.close()
+    print("[scan speed optimizations & virtualized feed perf] OK")
+
+
+def test_phase3_core_regressions() -> None:
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    recent_iso = (now - timedelta(hours=1)).isoformat()
+    end_iso = (now + timedelta(hours=2)).isoformat()
+
+    # 1. Malformed numeric API fields (None / bad strings) must not crash analyzer
+    item = ItemInfo("m1", "Ресурс", "Res", "misc", "Ресурсы и крафт", "DEFAULT", "NONE")
+    dirty_hist = [
+        {"amount": "bad", "price": None, "time": recent_iso},
+        {"amount": None, "price": "not_num", "time": recent_iso},
+        *[{"amount": 1, "price": 100000, "time": recent_iso} for _ in range(5)],
+    ]
+    dirty_lots = [
+        {"amount": "oops", "buyoutPrice": None, "endTime": end_iso},
+        {"amount": 1, "buyoutPrice": 70000, "endTime": end_iso},
+    ]
+    deals = evaluate_lots(item, dirty_lots, dirty_hist, commission_pct=5.0, min_profit_pct=5.0, now_utc=now)
+    assert len(deals) == 1 and deals[0].buyout_price == 70000
+
+    # 2. HTTP 404 tracking in api_client does not mark item dead in monitor
+    client = StalzoneApiClient(mode="demo", speed="careful")
+    client.session = _FakeSession([_FakeResp(404), _FakeResp(404)])  # type: ignore[assignment]
+    res404 = client.get_lots("ru", "miss_404")
+    assert res404 == {}
+    assert client.was_recent_404("ru", "miss_404") is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cat = ItemCatalog([ItemInfo("miss_404", "404", "404", "misc", "Ресурсы и крафт", "DEFAULT", "NONE")])
+        cache = DiskCache(Path(tmp) / "h.json", Path(tmp) / "d.json")
+        mon = AuctionMonitor(cat, client, cache, queue.Queue())
+        cfg = MonitorConfig(mode="demo", region="ru", selected_categories=["misc"])
+        assert mon._scan_one_item(cat.by_id["miss_404"], is_watchlist=False, config=cfg) == []
+        assert cache.is_dead("miss_404", mode="demo", region="ru") is False
+
+        # 3. MonitorConfig.load() clamping for out-of-range / invalid values
+        cfg_p = Path(tmp) / "cfg.json"
+        cred_p = Path(tmp) / "cred.json"
+        cfg_p.write_text(
+            json.dumps(
+                {
+                    "commission_pct": 999,
+                    "min_profit_pct": -50,
+                    "min_profit_total": -100,
+                    "cycle_delay_sec": 0,
+                    "watchlist": {"a1": "bad", "a2": 5000, "": 100},
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = MonitorConfig.load(cfg_p, credentials_path=cred_p)
+        assert 0.0 <= loaded.commission_pct <= 50.0
+        assert loaded.min_profit_pct >= 0.0
+        assert loaded.min_profit_total >= 0.0
+        assert loaded.cycle_delay_sec >= 1
+        assert "" not in loaded.watchlist
+
+        # 4. eval_cache swap sensitivity past index 8
+        live_now = datetime.now(timezone.utc)
+        live_recent_iso = (live_now - timedelta(hours=1)).isoformat()
+        live_end_iso = (live_now + timedelta(hours=2)).isoformat()
+        cache.set_history("m1", [{"amount": 1, "price": 100000, "time": live_recent_iso}] * 5, mode="demo", region="ru")
+        mon2 = AuctionMonitor(ItemCatalog([item]), _MockApi(), cache, queue.Queue())  # type: ignore[arg-type]
+        lots_a = [
+            {"amount": 1, "buyoutPrice": 100000 + i * 100, "startTime": f"s{i}", "endTime": live_end_iso}
+            for i in range(10)
+        ]
+        lots_b = list(lots_a)
+        lots_b[8] = {"amount": 1, "buyoutPrice": 50000, "startTime": "s8", "endTime": live_end_iso}
+        lots_b[9] = {"amount": 1, "buyoutPrice": 151700, "startTime": "s9", "endTime": live_end_iso}
+        assert sum(lt["buyoutPrice"] for lt in lots_a) == sum(lt["buyoutPrice"] for lt in lots_b)
+
+        class _SwapApi(_MockApi):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lots = lots_a
+
+            def get_lots(self, region: str, item_id: str, limit: int = 200, offset: int = 0, stop_event=None) -> dict:
+                return {"total": len(self.lots), "lots": self.lots}
+
+        swap_api = _SwapApi()
+        mon2.api = swap_api  # type: ignore[assignment]
+        cfg2 = MonitorConfig(mode="demo", region="ru", selected_categories=["misc"], min_profit_pct=8.0)
+        assert mon2._scan_one_item(item, is_watchlist=False, config=cfg2) == []
+        swap_api.lots = lots_b
+        swapped_deals = mon2._scan_one_item(item, is_watchlist=False, config=cfg2)
+        assert len(swapped_deals) == 1 and swapped_deals[0].buyout_price == 50000
+    print("[phase3 core regressions] OK")
+
+
 def main() -> None:
     test_catalog_parsing_and_search()
     test_analyzer_math_tiers_and_ceiling()
@@ -3325,6 +3882,11 @@ def main() -> None:
     test_qt_market_redesign_catalog_lots_history_and_analytics()
     test_season_pass_builtin_items_and_aliases()
     test_audit_regressions_backend_and_qt_market()
+    test_api_client_session_pool_and_inflight_dedup()
+    test_deal_quality_expired_crash_wash_trade_rolls_and_reason()
+    test_monitor_smart_skip_stagnation_and_metrics_benchmark()
+    test_scan_speed_optimizations_and_virtualized_feed_perf()
+    test_phase3_core_regressions()
     print("ALL TESTS PASSED")
 
 

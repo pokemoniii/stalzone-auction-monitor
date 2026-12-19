@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import queue
 import tempfile
 from unittest.mock import patch
 
@@ -934,6 +933,24 @@ def test_multires_8x7_grid_no_harmonic_merging() -> None:
     print("[multires 8x7 grid] OK")
 
 
+def test_upgraded_non_artefact_sales_24h_fallback() -> None:
+    now_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    # History only has +0 sales, querying +10 upgraded weapon must return sales_24h == 0 (not total_24h)
+    hist_plus0 = [{"amount": 1, "price": 500000, "time": now_iso, "additional": {"ptn": 0}} for _ in range(6)]
+    lots_plus10 = [{"amount": 1, "buyoutPrice": 600000, "additional": {"ptn": 10}}]
+    _gross, _src, s24, _s72 = compute_auction_unit_price(
+        "w1",
+        "weapon",
+        0,
+        10,
+        hist_plus0,
+        lots_plus10,
+        commission_pct=5.0,
+    )
+    assert s24 == 0, f"Expected 0 sales_24h for unseen +10 upgrade tier, got {s24}"
+    print("[upgraded non-artefact sales_24h fallback] OK")
+
+
 if __name__ == "__main__":
     test_loot_catalog_and_vendor_cache()
     test_loot_valuator_and_report()
@@ -946,4 +963,5 @@ if __name__ == "__main__":
     test_unicode_bundle_and_recognition_robustness()
     test_buyout_table_prices()
     test_multires_8x7_grid_no_harmonic_merging()
+    test_upgraded_non_artefact_sales_24h_fallback()
     print("ALL LOOT TESTS PASSED")

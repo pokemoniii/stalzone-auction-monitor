@@ -24,9 +24,7 @@ from buyout_engine import (
     format_chat_spam_message,
     format_deal_offer_message,
     load_buyout_lists,
-    make_default_buyout_lists,
     parse_bulk_item_lines,
-    recalculate_list_with_market_data,
     save_buyout_lists,
     summarize_buyout_list,
 )
@@ -425,6 +423,16 @@ def test_qt_main_window_buyout_tab_integration() -> None:
         app.processEvents()
 
 
+def test_bulk_text_parser_leading_quantity() -> None:
+    cat = _make_catalog()
+    parsed, unmatched = parse_bulk_item_lines("200 Аммиак\n1. Аммиак 50\n2) Кисель искл +15", cat)
+    assert not unmatched
+    assert len(parsed) == 3
+    assert parsed[0].item_id == "40vn" and parsed[0].amount == 200
+    assert parsed[1].item_id == "40vn" and parsed[1].amount == 50
+    assert parsed[2].item_id == "zyv9" and parsed[2].qlt == 4 and parsed[2].ptn == 15
+
+
 def main() -> None:
     tests = [
         test_floor_rounding_and_chat_price,
@@ -432,6 +440,7 @@ def main() -> None:
         test_artefact_and_protoartefact_tier_filtering,
         test_discount_modes_commission_and_overrides,
         test_bulk_text_parser,
+        test_bulk_text_parser_leading_quantity,
         test_chat_and_offer_formatters_and_persistence,
         test_fetch_buyout_prices_with_mock_api,
         test_qt_buyout_page_smoke,

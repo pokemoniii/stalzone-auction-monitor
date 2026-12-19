@@ -424,10 +424,44 @@ def test_qt_builds_page_smoke() -> None:
     print("[test_qt_builds_page_smoke] OK")
 
 
+def test_corrupted_build_isolation_and_color_hex() -> None:
+    import json
+    from qt_builds import _item_color_hex
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "builds.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "builds": [
+                        {"id": "good1", "name": "Рабочая", "container_id": "g35n", "slots": []},
+                        {"id": "bad1", "name": "Битая", "slots": "not_a_list", "armor_upgrade": "oops"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        loaded = load_builds(p)
+        assert any(b.id == "good1" for b in loaded), f"Expected good build preserved, got {loaded}"
+
+    for cat_key, color_key in (
+        ("armor", "RANK_MASTER"),
+        ("containers", "RANK_LEGEND"),
+        ("artefact", "DEFAULT"),
+        ("supply", "RANK_VETERAN"),
+        ("unknown", None),
+    ):
+        hx = _item_color_hex(cat_key, color_key)
+        assert isinstance(hx, str) and hx.startswith("#") and len(hx) in (4, 7)
+    print("[test_corrupted_build_isolation_and_color_hex] OK")
+
+
 if __name__ == "__main__":
     test_build_catalog_parsing_and_cache()
     test_build_engine_math_and_comparison()
     test_artifact_pricing_min_buyout()
     test_builds_persistence()
     test_qt_builds_page_smoke()
+    test_corrupted_build_isolation_and_color_hex()
     print("ALL BUILD TESTS PASSED")

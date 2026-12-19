@@ -15,7 +15,7 @@ from typing import Callable
 
 import requests
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 GITHUB_REPO = "pokemoniii/stalzone-auction-monitor"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
@@ -162,7 +162,10 @@ def check_for_updates(
             raise RuntimeError("Релизы не найдены на GitHub (HTTP 404).")
         if resp.status_code != 200:
             raise RuntimeError(f"Ошибка GitHub API: HTTP {resp.status_code}")
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Некорректный JSON-ответ от GitHub API: {exc}") from exc
     finally:
         if own_session:
             sess.close()
@@ -339,6 +342,24 @@ def cleanup_stale_update_files(current_exe: Path | None = None) -> list[Path]:
             removed.append(cand)
         except OSError:
             continue
+    try:
+        temp_root = Path(tempfile.gettempdir())
+        for entry in temp_root.iterdir():
+            name = entry.name
+            if entry.is_dir() and name.startswith("stalzone_update_"):
+                try:
+                    shutil.rmtree(entry)
+                    removed.append(entry)
+                except OSError:
+                    continue
+            elif entry.is_file() and name.startswith("stalzone_updater_") and entry.suffix.lower() in (".ps1", ".bat"):
+                try:
+                    entry.unlink()
+                    removed.append(entry)
+                except OSError:
+                    continue
+    except OSError:
+        pass
     return removed
 
 
@@ -433,7 +454,7 @@ def _try_swap_exe_in_place(
     )
 
     if same_drive:
-        backup_dir = stage_dir if stage_dir is not None else Path(tempfile.gettempdir())
+        backup_dir = stage_dir if stage_dir is not None else current_exe.parent
         backup_dir.mkdir(parents=True, exist_ok=True)
         old_backup = backup_dir / f"{current_exe.stem}.old_{pid}{current_exe.suffix}"
         try:

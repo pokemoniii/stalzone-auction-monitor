@@ -7,12 +7,14 @@ import threading
 import uuid
 from typing import Callable
 
-from PySide6.QtCore import QBuffer, QIODevice, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
+    QDragLeaveEvent,
     QDropEvent,
     QFont,
+    QIcon,
     QImage,
     QPainter,
     QPen,
@@ -24,7 +26,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -49,7 +50,6 @@ from PySide6.QtWidgets import (
 from analyzer import ALL_QUALITIES, QUALITY_NAMES, DiskCache
 from api_client import StalzoneApiClient
 from catalog import get_rarity_hex, resolve_local_asset_path
-from ui_helpers import fmt_rub
 from icon_loader import ItemIconLoader, make_fallback_pixmap
 from loot_catalog import (
     CORE_LOOT_CATEGORIES,
@@ -81,6 +81,19 @@ from loot_valuator import (
 )
 from monitor import MonitorConfig
 from qt_market import FlowLayout
+from ui_helpers import (
+    UI_ANIM_MS,
+    UI_COLORS,
+    AnimatedStackedWidget,
+    EmptyStateCard,
+    InfoBanner,
+    SectionHeader,
+    fade_in_widget,
+    fmt_rub,
+    format_rich_tooltip,
+    make_pill_style,
+    show_toast,
+)
 
 try:
     import cv2
@@ -92,10 +105,10 @@ except ImportError:  # pragma: no cover
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 _CHANNEL_COLORS = {
-    SELL_AUCTION: "#22c55e",
-    SELL_FENCE: "#f59e0b",
-    SELL_PERSONAL: "#94a3b8",
-    SELL_UNKNOWN: "#64748b",
+    SELL_AUCTION: UI_COLORS["green_soft"],
+    SELL_FENCE: UI_COLORS["amber_soft"],
+    SELL_PERSONAL: UI_COLORS["text_secondary"],
+    SELL_UNKNOWN: UI_COLORS["text_muted"],
 }
 
 
@@ -135,6 +148,7 @@ class LootImageCanvas(QWidget):
         self._show_overlay: bool = True
         self._roi: tuple[int, int, int, int] | None = None
 
+        self._drag_over = False
         self._dragging = False
         self._drag_start = QPoint()
         self._drag_end = QPoint()
@@ -192,11 +206,20 @@ class LootImageCanvas(QWidget):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in _IMAGE_EXTS:
+                    self._drag_over = True
+                    self.update()
                     event.acceptProposedAction()
                     return
         event.ignore()
 
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802
+        self._drag_over = False
+        self.update()
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        self._drag_over = False
+        self.update()
         for url in event.mimeData().urls():
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
@@ -248,31 +271,51 @@ class LootImageCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
+        c = UI_COLORS
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
 
         rect = self.rect()
-        p.fillRect(rect, QColor("#090d16"))
+        p.fillRect(rect, QColor(c["bg_input"]))
 
         if self._pixmap is None or self._pixmap.isNull():
-            pen = QPen(QColor("#2b3650"), 1.5, Qt.DashLine)
-            p.setPen(pen)
-            p.drawRoundedRect(rect.adjusted(14, 14, -14, -14), 10, 10)
-            p.setPen(QColor("#94a3b8"))
-            f = QFont("Segoe UI", 11, QFont.DemiBold)
-            p.setFont(f)
+            box = rect.adjusted(14, 14, -14, -14)
+            if self._drag_over:
+                p.setBrush(QColor(59, 130, 246, 26))
+                p.setPen(QPen(QColor(c["blue_soft"]), 2.0, Qt.DashLine))
+            else:
+                p.setBrush(QColor(c["bg_surface"]))
+                p.setPen(QPen(QColor(c["border_strong"]), 1.5, Qt.DashLine))
+            p.drawRoundedRect(box, 12, 12)
+
+            cx = rect.center().x()
+            cy = rect.center().y()
+
+            # Circular icon badge
+            badge_r = 26
+            p.setBrush(QColor(c["bg_surface_alt"]))
+            p.setPen(QPen(QColor(c["blue_soft"] if self._drag_over else c["border_strong"]), 1.2))
+            p.drawEllipse(QPoint(cx, cy - 58), badge_r, badge_r)
+            p.setPen(QColor(c["text_primary"]))
+            p.setFont(QFont("Segoe UI Emoji", 18))
+            p.drawText(QRect(cx - badge_r, cy - 58 - badge_r, badge_r * 2, badge_r * 2), Qt.AlignCenter, "📷")
+
+            p.setPen(QColor(c["text_primary"]))
+            p.setFont(QFont("Segoe UI", 12, QFont.Bold))
             p.drawText(
-                rect.adjusted(24, 0, -24, -16),
-                Qt.AlignCenter | Qt.TextWordWrap,
-                "Перетащите скриншот лута сюда\nили нажмите Ctrl+V, чтобы вставить из буфера обмена",
+                rect.adjusted(28, cy - 22, -28, 0),
+                Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap,
+                "Отпустите файл для распознавания"
+                if self._drag_over
+                else "Перетащите скриншот сюда или нажмите Ctrl+V",
             )
-            p.setPen(QColor("#64748b"))
-            p.setFont(QFont("Segoe UI", 9))
+            p.setPen(QColor(c["text_secondary"]))
+            p.setFont(QFont("Segoe UI", 10))
             p.drawText(
-                rect.adjusted(24, 38, -24, 0),
-                Qt.AlignCenter | Qt.TextWordWrap,
-                "Поддерживается инвентарь, рюкзак, схрон или выделенная область экрана",
+                rect.adjusted(32, cy + 16, -32, 0),
+                Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap,
+                "Подойдёт скриншот рюкзака, инвентаря, схрона или всего экрана\n(Win+Shift+S → Ctrl+V)",
             )
             p.end()
             return
@@ -287,8 +330,8 @@ class LootImageCanvas(QWidget):
         if self._roi is not None:
             rx, ry, rw, rh = self._roi
             roi_r = QRectF(dr.x() + rx * sx, dr.y() + ry * sy, rw * sx, rh * sy)
-            p.setPen(QPen(QColor("#38bdf8"), 2.0, Qt.DashLine))
-            p.setBrush(QColor(56, 189, 248, 22))
+            p.setPen(QPen(QColor(c["blue_soft"]), 2.0, Qt.DashLine))
+            p.setBrush(QColor(59, 130, 246, 22))
             p.drawRect(roi_r)
 
         if self._show_overlay:
@@ -300,25 +343,30 @@ class LootImageCanvas(QWidget):
                 cx, cy, cw, ch = e.cell_rect
                 sr = QRectF(dr.x() + cx * sx, dr.y() + cy * sy, cw * sx, ch * sy)
                 is_sel = e.entry_id == self._selected_entry_id
-                col_hex = "#38bdf8" if is_sel else _CHANNEL_COLORS.get(e.sell_channel, "#64748b")
+                col_hex = c["blue_soft"] if is_sel else _CHANNEL_COLORS.get(e.sell_channel, c["text_muted"])
                 col = QColor(col_hex)
                 fill = QColor(col)
-                fill.setAlpha(48 if is_sel else 24)
-                p.setPen(QPen(col, 2.4 if is_sel else 1.5))
+                fill.setAlpha(52 if is_sel else 24)
+                p.setPen(QPen(col, 2.5 if is_sel else 1.5))
                 p.setBrush(fill)
                 p.drawRect(sr)
 
                 if e.amount > 1:
                     txt = f"×{e.amount}"
-                    p.fillRect(QRectF(sr.right() - 28, sr.bottom() - 15, 27, 14), QColor(8, 10, 16, 200))
-                    p.setPen(QColor("#f8fafc"))
-                    p.drawText(QRectF(sr.right() - 28, sr.bottom() - 15, 26, 14), Qt.AlignRight | Qt.AlignVCenter, txt)
+                    p.fillRect(QRectF(sr.right() - 30, sr.bottom() - 16, 29, 15), QColor(11, 15, 24, 215))
+                    p.setPen(QColor(c["text_primary"]))
+                    p.drawText(QRectF(sr.right() - 30, sr.bottom() - 16, 27, 15), Qt.AlignRight | Qt.AlignVCenter, txt)
 
         if self._dragging:
             sel_r = QRect(self._drag_start, self._drag_end).normalized()
-            p.setPen(QPen(QColor("#38bdf8"), 1.8, Qt.DashLine))
-            p.setBrush(QColor(56, 189, 248, 30))
+            p.setPen(QPen(QColor(c["blue_soft"]), 1.8, Qt.DashLine))
+            p.setBrush(QColor(59, 130, 246, 30))
             p.drawRect(sel_r)
+
+        if self._drag_over:
+            p.setPen(QPen(QColor(c["blue_soft"]), 2.5))
+            p.setBrush(QColor(59, 130, 246, 26))
+            p.drawRoundedRect(rect.adjusted(6, 6, -6, -6), 10, 10)
 
         p.end()
 
@@ -339,25 +387,33 @@ class ItemPickerDialog(QDialog):
         self.icon_loader = icon_loader
         self.selected_item_id: str | None = None
         self.setWindowTitle("Выбор предмета")
-        self.resize(520, 560)
+        self.resize(560, 580)
 
+        c = UI_COLORS
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        lay.addWidget(
+            SectionHeader(
+                "Выбор предмета из каталога",
+                "Двойной клик по строке сразу добавит или заменит предмет",
+            )
+        )
 
         if candidates:
-            cand_lbl = QLabel("Похожие по иконке (Топ-5):")
-            cand_lbl.setStyleSheet("font-weight: 700; color: #94a3b8;")
+            cand_lbl = QLabel("Похожие по иконке (Топ-5 совпадений):")
+            cand_lbl.setStyleSheet(f"font-weight: 700; font-size: 11px; color: {c['amber_soft']};")
             lay.addWidget(cand_lbl)
 
             self._cand_list = QListWidget()
-            self._cand_list.setMaximumHeight(150)
-            self._cand_list.setIconSize(QSize(24, 24))
+            self._cand_list.setMaximumHeight(160)
+            self._cand_list.setIconSize(QSize(26, 26))
             for iid, score in candidates[:5]:
                 it = catalog.by_id.get(iid)
                 if it is None:
                     continue
-                tag = "Аукц." if it.is_auctionable else ("Личн." if it.is_personal else "Скупщ.")
+                tag = "Аукцион" if it.is_auctionable else ("Личный" if it.is_personal else "Скупщик")
                 lw = QListWidgetItem(f"{it.name_ru}  ({it.category_ru} · {tag} · {int(round(score * 100))}%)")
                 lw.setData(Qt.UserRole, iid)
                 ico = self._get_icon(it)
@@ -367,50 +423,72 @@ class ItemPickerDialog(QDialog):
             self._cand_list.itemDoubleClicked.connect(self._accept_list_item)
             lay.addWidget(self._cand_list)
 
-        search_lbl = QLabel("Поиск по каталогу STALCRAFT:")
-        search_lbl.setStyleSheet("font-weight: 700; color: #94a3b8;")
+        search_lbl = QLabel("Поиск по всему каталогу STALCRAFT:")
+        search_lbl.setStyleSheet(f"font-weight: 700; font-size: 11px; color: {c['text_secondary']};")
         lay.addWidget(search_lbl)
 
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(lambda: self._refresh_search(self._search_edit.text()))
+
         self._search_edit = QLineEdit(initial_query)
+        self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setPlaceholderText("Введите название предмета (например: Копыто, Осколок, Аммиак)...")
-        self._search_edit.textChanged.connect(self._refresh_search)
+        self._search_edit.textChanged.connect(lambda _t: self._search_timer.start())
         lay.addWidget(self._search_edit)
 
         self._search_list = QListWidget()
-        self._search_list.setIconSize(QSize(24, 24))
+        self._search_list.setIconSize(QSize(26, 26))
         self._search_list.itemDoubleClicked.connect(self._accept_list_item)
         lay.addWidget(self._search_list, 1)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.accepted.connect(self._on_ok)
-        btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        btn_row = QHBoxLayout()
+        self._match_lbl = QLabel("")
+        self._match_lbl.setStyleSheet(f"font-size: 11px; color: {c['text_muted']};")
+        btn_row.addWidget(self._match_lbl)
+        btn_row.addStretch(1)
+
+        cancel_btn = QPushButton("Отмена")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        ok_btn = QPushButton("✓ Выбрать")
+        ok_btn.setObjectName("primaryBtn")
+        ok_btn.setCursor(Qt.PointingHandCursor)
+        ok_btn.clicked.connect(self._on_ok)
+        btn_row.addWidget(ok_btn)
+        lay.addLayout(btn_row)
 
         self._refresh_search(initial_query)
         self._search_edit.setFocus()
 
     def _get_icon(self, it: LootItemInfo):
-        ico = self.icon_loader.get_icon(it.item_id, 24, fetch_if_missing=True)
+        ico = self.icon_loader.get_icon(it.item_id, 26, fetch_if_missing=True)
         if ico is not None:
             return ico
-        col = get_rarity_hex(it.category, it.color) or "#64748b"
-        from PySide6.QtGui import QIcon
-
-        return QIcon(make_fallback_pixmap(24, col))
+        col = get_rarity_hex(it.category, it.color) or UI_COLORS["text_muted"]
+        return QIcon(make_fallback_pixmap(26, col))
 
     def _refresh_search(self, text: str) -> None:
-        self._search_list.clear()
-        hits = self.catalog.search(text, limit=80)
-        for it in hits:
-            tag = "Аукц." if it.is_auctionable else ("Личн." if it.is_personal else "Скупщ.")
-            lw = QListWidgetItem(f"{it.name_ru}  [{it.category_ru} · {tag}]")
-            lw.setData(Qt.UserRole, it.item_id)
-            ico = self._get_icon(it)
-            if ico is not None:
-                lw.setIcon(ico)
-            self._search_list.addItem(lw)
-        if self._search_list.count() > 0:
-            self._search_list.setCurrentRow(0)
+        self._search_list.setUpdatesEnabled(False)
+        try:
+            self._search_list.clear()
+            hits = self.catalog.search(text, limit=80)
+            for it in hits:
+                tag = "Аукцион" if it.is_auctionable else ("Личный" if it.is_personal else "Скупщик")
+                lw = QListWidgetItem(f"{it.name_ru}  [{it.category_ru} · {tag}]")
+                lw.setData(Qt.UserRole, it.item_id)
+                ico = self._get_icon(it)
+                if ico is not None:
+                    lw.setIcon(ico)
+                self._search_list.addItem(lw)
+            self._match_lbl.setText(f"Показано: {self._search_list.count()}")
+            if self._search_list.count() > 0:
+                self._search_list.setCurrentRow(0)
+        finally:
+            self._search_list.setUpdatesEnabled(True)
 
     def _accept_list_item(self, item: QListWidgetItem) -> None:
         iid = item.data(Qt.UserRole)
@@ -448,48 +526,93 @@ class LootSettingsDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self.setWindowTitle("Настройки оценки лута")
-        self.resize(480, 460)
+        self.resize(520, 520)
 
+        c = UI_COLORS
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(10)
+        lay.setSpacing(12)
 
-        # Engine selection
+        lay.addWidget(
+            SectionHeader(
+                "Настройки распознавания скриншотов",
+                "По умолчанию работает быстрое локальное распознавание по иконкам — бесплатно и без ключей",
+            )
+        )
+
+        # Recognition Card
+        rec_card = QFrame()
+        rec_card.setObjectName("cardFrame")
+        rl = QVBoxLayout(rec_card)
+        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setSpacing(8)
+
         eng_row = QHBoxLayout()
-        eng_row.addWidget(QLabel("Движок распознавания:"))
+        eng_lbl = QLabel("Способ распознавания:")
+        eng_lbl.setStyleSheet(f"color: {c['text_secondary']}; font-weight: 600;")
+        eng_row.addWidget(eng_lbl)
         self._engine_cb = QComboBox()
-        self._engine_cb.addItem("Локально (OpenCV по иконкам, без API)", "local")
-        self._engine_cb.addItem("AI Vision (Gemini / OpenAI API)", "vision")
+        self._engine_cb.addItem("Локально (по иконкам, бесплатно и быстро)", "local")
+        self._engine_cb.addItem("AI Vision (нейросеть Gemini / OpenAI)", "vision")
         self._engine_cb.setCurrentIndex(0 if config.loot_engine == "local" else 1)
+        self._engine_cb.setToolTip(
+            format_rich_tooltip(
+                "Движок распознавания",
+                "• Локально — сравнивает иконки со встроенной базой, не требует API-ключей.\n"
+                "• AI Vision — отправляет картинку в нейросеть (нужен ваш API-ключ).",
+            )
+        )
         eng_row.addWidget(self._engine_cb, 1)
-        lay.addLayout(eng_row)
+        rl.addLayout(eng_row)
 
-        # Confidence slider
         conf_row = QHBoxLayout()
-        conf_row.addWidget(QLabel("Порог совпадения иконок:"))
+        conf_lbl = QLabel("Точность совпадения:")
+        conf_lbl.setStyleSheet(f"color: {c['text_secondary']}; font-weight: 600;")
+        conf_row.addWidget(conf_lbl)
         self._conf_slider = QSlider(Qt.Horizontal)
         self._conf_slider.setRange(35, 90)
         self._conf_slider.setValue(int(round(config.loot_min_confidence * 100)))
+        self._conf_slider.setToolTip(
+            format_rich_tooltip(
+                "Порог совпадения иконок",
+                "Ниже (50–60%) — находит больше предметов, но может ошибаться.\n"
+                "Выше (68–80%) — меньше ложных срабатываний. Рекомендуется 68%.",
+            )
+        )
         self._conf_val_lbl = QLabel(f"{self._conf_slider.value()}%")
-        self._conf_val_lbl.setFixedWidth(40)
+        self._conf_val_lbl.setFixedWidth(42)
+        self._conf_val_lbl.setStyleSheet(f"color: {c['blue_soft']}; font-weight: 700;")
         self._conf_slider.valueChanged.connect(lambda v: self._conf_val_lbl.setText(f"{v}%"))
         conf_row.addWidget(self._conf_slider, 1)
         conf_row.addWidget(self._conf_val_lbl)
-        lay.addLayout(conf_row)
+        rl.addLayout(conf_row)
+        lay.addWidget(rec_card)
 
         # Icon pack box
         icon_frame = QFrame()
-        icon_frame.setObjectName("panelFrame")
+        icon_frame.setObjectName("cardFrame")
         il = QVBoxLayout(icon_frame)
-        il.setContentsMargins(10, 8, 10, 8)
-        il.setSpacing(6)
-        il.addWidget(QLabel(f"Локальная база иконок: загружено {icons_loaded_count} из {total_catalog_count} предметов"))
+        il.setContentsMargins(12, 10, 12, 10)
+        il.setSpacing(8)
+        il.addWidget(
+            SectionHeader(
+                "Локальная база иконок",
+                f"Загружено {icons_loaded_count} из {total_catalog_count} предметов",
+            )
+        )
         btn_row = QHBoxLayout()
-        dl_core = QPushButton("📥 Скачать иконки лута (~1000)")
+        btn_row.setSpacing(6)
+        dl_core = QPushButton("📥 Иконки лута (~1000)")
+        dl_core.setCursor(Qt.PointingHandCursor)
+        dl_core.setToolTip("Скачать иконки только для лута (хлам, ресурсы, артефакты) — быстрее")
         dl_core.clicked.connect(lambda: on_download_icons(CORE_LOOT_CATEGORIES))
-        dl_all = QPushButton("📥 Скачать все (2406)")
+        dl_all = QPushButton("📥 Все предметы")
+        dl_all.setCursor(Qt.PointingHandCursor)
+        dl_all.setToolTip("Скачать полную базу иконок всех предметов STALCRAFT")
         dl_all.clicked.connect(lambda: on_download_icons(()))
         rebuild_btn = QPushButton("↻ Пересобрать индекс")
+        rebuild_btn.setCursor(Qt.PointingHandCursor)
+        rebuild_btn.setToolTip("Перестроить индекс локального поиска по уже скачанным иконкам")
         rebuild_btn.clicked.connect(on_rebuild_index)
         btn_row.addWidget(dl_core)
         btn_row.addWidget(dl_all)
@@ -499,11 +622,16 @@ class LootSettingsDialog(QDialog):
 
         # Vision API box
         vis_frame = QFrame()
-        vis_frame.setObjectName("panelFrame")
+        vis_frame.setObjectName("cardFrame")
         vl = QVBoxLayout(vis_frame)
-        vl.setContentsMargins(10, 8, 10, 8)
-        vl.setSpacing(6)
-        vl.addWidget(QLabel("Параметры AI Vision (опционально):"))
+        vl.setContentsMargins(12, 10, 12, 10)
+        vl.setSpacing(8)
+        vl.addWidget(
+            SectionHeader(
+                "AI Vision (опционально)",
+                "Заполните только если выбрали режим AI Vision выше",
+            )
+        )
 
         p_row = QHBoxLayout()
         p_row.addWidget(QLabel("Провайдер:"))
@@ -538,10 +666,18 @@ class LootSettingsDialog(QDialog):
 
         lay.addWidget(vis_frame)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        btns.accepted.connect(self._on_save)
-        btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        btn_bot = QHBoxLayout()
+        btn_bot.addStretch(1)
+        cancel_btn = QPushButton("Отмена")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        btn_bot.addWidget(cancel_btn)
+        save_btn = QPushButton("✓ Сохранить")
+        save_btn.setObjectName("primaryBtn")
+        save_btn.setCursor(Qt.PointingHandCursor)
+        save_btn.clicked.connect(self._on_save)
+        btn_bot.addWidget(save_btn)
+        lay.addLayout(btn_bot)
 
     def _on_save(self) -> None:
         self.config.loot_engine = str(self._engine_cb.currentData() or "local")
@@ -561,6 +697,8 @@ class _LootSignals(QObject):
     icons_progress = Signal(int, int, int)
     icons_done = Signal(int, int)
     index_done = Signal(int)
+    wiki_items_ready = Signal(object, object)  # wiki_items, done_event
+    auto_dl_state = Signal(bool)
 
 
 class QtLootCalculatorPage(QWidget):
@@ -605,12 +743,16 @@ class QtLootCalculatorPage(QWidget):
         self._signals.icons_progress.connect(self._handle_icons_progress)
         self._signals.icons_done.connect(self._handle_icons_done)
         self._signals.index_done.connect(self._handle_index_done)
+        self._signals.wiki_items_ready.connect(self._handle_wiki_items_ready)
+        self._signals.auto_dl_state.connect(self._handle_auto_dl_state)
 
         self._stop_event = threading.Event()
         self._recog_gen = 0
         self._price_gen = 0
         self._icon_index: LootIconIndex | None = None
         self._index_lock = threading.Lock()
+        self._dl_lock = threading.Lock()
+        self._busy_tasks: set[str] = set()
         self._current_image: QImage | None = None
         self._current_roi: tuple[int, int, int, int] | None = None
         self._entries: list[LootEntry] = []
@@ -618,6 +760,12 @@ class QtLootCalculatorPage(QWidget):
         self._downloading_icons = False
         self._core_icons_checked = False
         self._bundled_icon_count: int | None = None
+        self._local_icon_count_cache: int | None = None
+
+        self._icon_refresh_timer = QTimer(self)
+        self._icon_refresh_timer.setSingleShot(True)
+        self._icon_refresh_timer.setInterval(180)
+        self._icon_refresh_timer.timeout.connect(self._refresh_table_icons_only)
 
         self.icon_loader.icon_ready.connect(self._on_icon_ready)
 
@@ -625,67 +773,123 @@ class QtLootCalculatorPage(QWidget):
         self._update_icon_pack_button()
 
     def _build_ui(self) -> None:
+        c = UI_COLORS
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Top toolbar
+        # 1. Top Toolbar with clear primary vs secondary hierarchy
         tbar = QFrame()
         tbar.setObjectName("filterBar")
-        t_flow = FlowLayout(tbar, margin=10, h_spacing=8, v_spacing=6)
+        t_flow = FlowLayout(tbar, margin=12, h_spacing=8, v_spacing=6)
 
-        open_btn = QPushButton("📂 Открыть скрин")
-        open_btn.clicked.connect(self._open_file_dialog)
-        t_flow.addWidget(open_btn)
-
-        paste_btn = QPushButton("📋 Вставить (Ctrl+V)")
+        paste_btn = QPushButton("📋 Вставить скрин (Ctrl+V)")
+        paste_btn.setObjectName("primaryBtn")
+        paste_btn.setCursor(Qt.PointingHandCursor)
+        paste_btn.setToolTip(
+            format_rich_tooltip(
+                "Вставить скриншот из буфера обмена",
+                "Сделайте скриншот рюкзака в игре (Win+Shift+S или PrtSc) и нажмите сюда или Ctrl+V.",
+            )
+        )
         paste_btn.clicked.connect(self.paste_from_clipboard)
         t_flow.addWidget(paste_btn)
 
+        open_btn = QPushButton("📂 Открыть файл")
+        open_btn.setObjectName("accentBtn")
+        open_btn.setCursor(Qt.PointingHandCursor)
+        open_btn.setToolTip("Выбрать сохранённый скриншот инвентаря или схрона с диска")
+        open_btn.clicked.connect(self._open_file_dialog)
+        t_flow.addWidget(open_btn)
+
         self._rescan_btn = QPushButton("🔄 Пересчитать")
         self._rescan_btn.setEnabled(False)
+        self._rescan_btn.setCursor(Qt.PointingHandCursor)
+        self._rescan_btn.setToolTip("Заново распознать предметы на загруженном скриншоте")
         self._rescan_btn.clicked.connect(self._start_recognition)
         t_flow.addWidget(self._rescan_btn)
 
-        add_btn = QPushButton("➕ Добавить предмет")
+        add_btn = QPushButton("➕ Добавить вручную")
+        add_btn.setCursor(Qt.PointingHandCursor)
+        add_btn.setToolTip("Добавить любой предмет из каталога без скриншота")
         add_btn.clicked.connect(self._add_manual_item_dialog)
         t_flow.addWidget(add_btn)
 
-        self._reset_roi_btn = QPushButton("✂ Сброс области")
+        self._reset_roi_btn = QPushButton("✂ Сбросить область")
         self._reset_roi_btn.setVisible(False)
+        self._reset_roi_btn.setCursor(Qt.PointingHandCursor)
+        self._reset_roi_btn.setToolTip("Убрать выделенную рамку и распознать весь скриншот целиком")
         self._reset_roi_btn.clicked.connect(self._clear_roi)
         t_flow.addWidget(self._reset_roi_btn)
 
         clear_btn = QPushButton("🗑 Очистить")
+        clear_btn.setObjectName("ghostBtn")
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setToolTip("Убрать скриншот и очистить список предметов")
         clear_btn.clicked.connect(self._clear_all)
         t_flow.addWidget(clear_btn)
 
         self._icon_pack_btn = QPushButton("📥 Иконки")
+        self._icon_pack_btn.setObjectName("pillBtn")
+        self._icon_pack_btn.setCursor(Qt.PointingHandCursor)
+        self._icon_pack_btn.setToolTip(
+            format_rich_tooltip(
+                "База иконок для распознавания",
+                "Нажмите, чтобы докачать недостающие иконки лута для точного локального распознавания.",
+            )
+        )
         self._icon_pack_btn.clicked.connect(lambda: self._start_icon_download(CORE_LOOT_CATEGORIES))
         t_flow.addWidget(self._icon_pack_btn)
 
         settings_btn = QPushButton("⚙ Настройки")
+        settings_btn.setObjectName("ghostBtn")
+        settings_btn.setCursor(Qt.PointingHandCursor)
+        settings_btn.setToolTip("Настроить порог совпадения иконок, базу или AI Vision")
         settings_btn.clicked.connect(self._open_settings)
         t_flow.addWidget(settings_btn)
 
         self._engine_badge = QLabel()
-        self._engine_badge.setStyleSheet("color: #7c879e; font-size: 11px; padding: 4px 6px;")
+        self._engine_badge.setStyleSheet(make_pill_style(c["blue_soft"], bg_alpha=0.12, border_alpha=0.32))
         self._refresh_engine_badge()
         t_flow.addWidget(self._engine_badge)
 
         root.addWidget(tbar)
 
+        # Body
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(14, 10, 14, 12)
+        body_lay.setSpacing(10)
+
+        # Beginner-friendly dismissible step banner
+        self._guide_banner = InfoBanner(
+            "Сделайте скриншот рюкзака (Win+Shift+S), нажмите Ctrl+V или перетащите картинку в окно слева — "
+            "программа сама распознает лут и покажет, что выгоднее продать на Аукционе, а что сдать Скупщику.",
+            kind="info",
+            title="Как оценить лут за 5 секунд",
+            dismissible=True,
+        )
+        body_lay.addWidget(self._guide_banner)
+
         # Main horizontal splitter
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
-        root.addWidget(split, 1)
+        split.setHandleWidth(8)
+        body_lay.addWidget(split, 1)
 
-        # Left: Screenshot Canvas
+        # Left: Screenshot Canvas Card
         left_panel = QFrame()
-        left_panel.setObjectName("panelFrame")
+        left_panel.setObjectName("cardFrame")
         ll = QVBoxLayout(left_panel)
-        ll.setContentsMargins(8, 8, 8, 8)
-        ll.setSpacing(6)
+        ll.setContentsMargins(12, 10, 12, 10)
+        ll.setSpacing(8)
+
+        ll.addWidget(
+            SectionHeader(
+                "Скриншот инвентаря",
+                "Клик по ячейке выделяет строку в таблице • Протяните мышкой рамку, чтобы вырезать рюкзак",
+            )
+        )
 
         self._canvas = LootImageCanvas()
         self._canvas.image_dropped.connect(self.load_image_file)
@@ -694,63 +898,98 @@ class QtLootCalculatorPage(QWidget):
         ll.addWidget(self._canvas, 1)
 
         c_foot = QHBoxLayout()
-        self._overlay_chk = QCheckBox("Показать разметку")
+        c_foot.setSpacing(8)
+        self._overlay_chk = QCheckBox("Подсветка ячеек")
         self._overlay_chk.setChecked(True)
+        self._overlay_chk.setToolTip(
+            format_rich_tooltip(
+                "Цветная разметка на скриншоте",
+                "Зелёная рамка — выгоднее на Аукцион, жёлтая — Скупщику, серая — личный/неизвестный предмет.",
+            )
+        )
         self._overlay_chk.toggled.connect(self._canvas.set_show_overlay)
         c_foot.addWidget(self._overlay_chk)
 
-        self._grid_info_lbl = QLabel("Выделите мышкой область рюкзака, если на скрине весь экран")
-        self._grid_info_lbl.setStyleSheet("color: #7c879e; font-size: 11px;")
+        self._grid_info_lbl = QLabel("Если на скрине весь экран — просто обведите мышкой область рюкзака")
+        self._grid_info_lbl.setStyleSheet(f"color: {c['text_muted']}; font-size: 11px;")
         self._grid_info_lbl.setWordWrap(True)
         c_foot.addWidget(self._grid_info_lbl, 1)
         ll.addLayout(c_foot)
 
         split.addWidget(left_panel)
 
-        # Right: KPIs, Table, Report
+        # Right: KPIs, Filters, Animated Table/Empty State, Summary Banner
         right_w = QWidget()
         rl = QVBoxLayout(right_w)
-        rl.setContentsMargins(8, 8, 8, 8)
-        rl.setSpacing(8)
+        rl.setContentsMargins(2, 0, 0, 0)
+        rl.setSpacing(10)
 
         # KPI Cards
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
-        self._kpi_total_val, self._kpi_total_sub = self._make_kpi_card(kpi_row, "ИТОГО ЛУТ", "#38bdf8")
-        self._kpi_auc_val, self._kpi_auc_sub = self._make_kpi_card(kpi_row, "🏛 НА АУКЦИОН", "#22c55e")
-        self._kpi_fence_val, self._kpi_fence_sub = self._make_kpi_card(kpi_row, "🏪 СКУПЩИКУ (NPC)", "#f59e0b")
-        self._kpi_meta_val, self._kpi_meta_sub = self._make_kpi_card(kpi_row, "⚖ ПОЗИЦИЙ / ВЕС", "#cbd5e1")
+        self._kpi_total_val, self._kpi_total_sub = self._make_kpi_card(
+            kpi_row,
+            "ИТОГО ЛУТ",
+            c["blue_soft"],
+            format_rich_tooltip("Общая стоимость вылазки", "Сумма лучшего способа продажи (Аукцион или Скупщик) по всем найденным позициям."),
+        )
+        self._kpi_auc_val, self._kpi_auc_sub = self._make_kpi_card(
+            kpi_row,
+            "🏛 НА АУКЦИОН",
+            c["green_soft"],
+            format_rich_tooltip("Чистая выручка на аукционе", "Уже за вычетом комиссии аукциона. Сюда попадают предметы, которые на аукционе дороже Скупщика."),
+        )
+        self._kpi_fence_val, self._kpi_fence_sub = self._make_kpi_card(
+            kpi_row,
+            "🏪 СКУПЩИКУ (NPC)",
+            c["amber_soft"],
+            format_rich_tooltip("Выручка у Скупщика", "Моментальная продажа NPC без комиссии. Сюда попадает хлам и невыгодные для аукциона лоты."),
+        )
+        self._kpi_meta_val, self._kpi_meta_sub = self._make_kpi_card(
+            kpi_row,
+            "⚖ ВЕС / ПРОЧЕЕ",
+            c["text_primary"],
+            format_rich_tooltip("Суммарный вес и прочие предметы", "Общий вес распознанного лута и количество персональных / нераспознанных позиций."),
+        )
         rl.addLayout(kpi_row)
 
         # Filter + Actions bar
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
         self._filter_btns: dict[str, QPushButton] = {}
-        for key, label in (
-            ("all", "Все"),
-            (SELL_AUCTION, "🏛 Аукцион"),
-            (SELL_FENCE, "🏪 Скупщик"),
-            ("other", "🔒 Прочее"),
+        for key, label, tip in (
+            ("all", "Все", "Показать весь найденный лут"),
+            (SELL_AUCTION, "🏛 Аукцион", "Только предметы, которые выгоднее выставить на аукцион"),
+            (SELL_FENCE, "🏪 Скупщик", "Только предметы, которые проще и выгоднее сдать Скупщику"),
+            ("other", "🔒 Прочее", "Личные предметы и позиции без цены"),
         ):
             b = QPushButton(label)
+            b.setObjectName("pillBtn")
             b.setCheckable(True)
             b.setChecked(key == "all")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(tip)
             b.clicked.connect(lambda _=False, k=key: self._set_channel_filter(k))
             self._filter_btns[key] = b
             act_row.addWidget(b)
 
-        self._show_unrec_chk = QCheckBox("Показывать нераспознанные")
+        self._show_unrec_chk = QCheckBox("Нераспознанные")
         self._show_unrec_chk.setChecked(True)
+        self._show_unrec_chk.setToolTip("Показывать предметы, которых нет в базе — их цену Скупщика можно вписать вручную")
         self._show_unrec_chk.toggled.connect(lambda _: self._render_table_and_summary())
         act_row.addWidget(self._show_unrec_chk)
 
         act_row.addStretch(1)
 
         self._refresh_prices_btn = QPushButton("↻ Обновить цены")
+        self._refresh_prices_btn.setCursor(Qt.PointingHandCursor)
+        self._refresh_prices_btn.setToolTip("Запросить свежие цены аукциона для всех предметов в таблице")
         self._refresh_prices_btn.clicked.connect(lambda: self._start_price_fetch(force_refresh=True))
         act_row.addWidget(self._refresh_prices_btn)
 
         self._copy_report_btn = QPushButton("📋 Копировать отчёт")
+        self._copy_report_btn.setCursor(Qt.PointingHandCursor)
+        self._copy_report_btn.setToolTip("Скопировать текстовую сводку (что на аукцион, что Скупщику) в буфер обмена")
         self._copy_report_btn.clicked.connect(self._copy_report)
         act_row.addWidget(self._copy_report_btn)
         rl.addLayout(act_row)
@@ -762,36 +1001,68 @@ class QtLootCalculatorPage(QWidget):
         self._busy_bar.setVisible(False)
         rl.addWidget(self._busy_bar)
 
+        # Smooth animated stack: Empty State Card (0) vs Loot Table (1)
+        self._table_stack = AnimatedStackedWidget(duration_ms=UI_ANIM_MS["fast"], start_opacity=0.86)
+
+        self._empty_card = EmptyStateCard(
+            "🎒",
+            "Список лута пока пуст",
+            "Вставьте скриншот рюкзака из буфера (Ctrl+V), перетащите файл на область слева или добавьте предметы вручную.",
+            action_text="📋 Вставить скрин (Ctrl+V)",
+            on_action=self.paste_from_clipboard,
+            secondary_text="➕ Добавить вручную",
+            on_secondary=self._add_manual_item_dialog,
+        )
+        self._table_stack.addWidget(self._empty_card)
+
         # Loot Table
         self._table = QTableWidget(0, 8)
-        self._table.setHorizontalHeaderLabels(
-            ["Предмет", "Вариант", "Кол-во", "Аукцион (чист.)", "Скупщик", "Куда продать", "Итого ₽", "Действия"]
-        )
+        self._table.setAlternatingRowColors(True)
+        headers = [
+            ("Предмет", "Название предмета и процент уверенности распознавания"),
+            ("Вариант", "Редкость и уровень заточки (для артефактов)"),
+            ("Кол-во", "Количество штук в стаке — можно поправить вручную"),
+            ("Аукцион (чист.)", "Рыночная цена за 1 шт. уже за вычетом комиссии аукциона"),
+            ("Скупщик", "Цена продажи NPC за 1 шт. (можно вписать вручную — запомнится навсегда)"),
+            ("Куда продать", "Рекомендация программы: Аукцион или Скупщик"),
+            ("Итого ₽", "Лучшая итоговая сумма за весь стак"),
+            ("Действия", "📈 Открыть в Рынке • ✎ Заменить предмет • ✕ Удалить строку"),
+        ]
+        self._table.setHorizontalHeaderLabels([h[0] for h in headers])
+        for col_i, (_, tip) in enumerate(headers):
+            hi = self._table.horizontalHeaderItem(col_i)
+            if hi is not None:
+                hi.setToolTip(tip)
+
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(34)
+        self._table.verticalHeader().setDefaultSectionSize(38)
         self._table.itemSelectionChanged.connect(self._on_table_selection_changed)
 
         hdr = self._table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.Fixed)
-        self._table.setColumnWidth(2, 74)
+        self._table.setColumnWidth(2, 78)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(7, QHeaderView.Fixed)
-        self._table.setColumnWidth(7, 102)
-        rl.addWidget(self._table, 1)
+        self._table.setColumnWidth(7, 108)
+        self._table_stack.addWidget(self._table)
+        self._table_stack.setCurrentIndex(0)
+        rl.addWidget(self._table_stack, 1)
 
         # Recommendation banner
         self._summary_banner = QLabel("Загрузите скриншот или добавьте предметы вручную для расчёта стоимости.")
         self._summary_banner.setObjectName("panelFrame")
         self._summary_banner.setStyleSheet(
-            "background-color: #0c101a; border: 1px solid #181f30; border-radius: 8px; padding: 8px 12px; color: #cbd5e1;"
+            f"background-color: {c['bg_surface']}; border: 1px solid {c['border']}; "
+            f"border-radius: 10px; "
+            f"padding: 10px 14px; color: {c['text_secondary']}; font-size: 12px;"
         )
         self._summary_banner.setWordWrap(True)
         rl.addWidget(self._summary_banner)
@@ -800,18 +1071,35 @@ class QtLootCalculatorPage(QWidget):
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 3)
 
-    def _make_kpi_card(self, parent_lay: QHBoxLayout, title: str, accent: str) -> tuple[QLabel, QLabel]:
+        root.addWidget(body, 1)
+
+    def _make_kpi_card(
+        self,
+        parent_lay: QHBoxLayout,
+        title: str,
+        accent: str,
+        tooltip: str = "",
+    ) -> tuple[QLabel, QLabel]:
+        c = UI_COLORS
         card = QFrame()
-        card.setObjectName("panelFrame")
+        card.setObjectName("cardFrame")
+        card.setStyleSheet(
+            f"QFrame#cardFrame {{ background-color: {c['bg_card']}; border: 1px solid {c['border']}; "
+            f"border-top: 2px solid {accent}; border-radius: 10px; }}"
+        )
+        if tooltip:
+            card.setToolTip(tooltip)
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(10, 8, 10, 8)
-        cl.setSpacing(2)
+        cl.setContentsMargins(12, 9, 12, 9)
+        cl.setSpacing(3)
         t_lbl = QLabel(title)
-        t_lbl.setStyleSheet("color: #7c879e; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;")
+        t_lbl.setStyleSheet(
+            f"color: {c['text_muted']}; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; border: none;"
+        )
         v_lbl = QLabel("0 ₽")
-        v_lbl.setStyleSheet(f"color: {accent}; font-size: 17px; font-weight: 800;")
+        v_lbl.setStyleSheet(f"color: {accent}; font-size: 18px; font-weight: 800; border: none;")
         s_lbl = QLabel("—")
-        s_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        s_lbl.setStyleSheet(f"color: {c['text_secondary']}; font-size: 11px; border: none;")
         cl.addWidget(t_lbl)
         cl.addWidget(v_lbl)
         cl.addWidget(s_lbl)
@@ -820,14 +1108,48 @@ class QtLootCalculatorPage(QWidget):
 
     def _refresh_engine_badge(self) -> None:
         if self.config.loot_engine == "vision":
-            self._engine_badge.setText(f"Режим: AI Vision ({self.config.loot_vision_model})")
+            self._engine_badge.setText(f"AI Vision · {self.config.loot_vision_model}")
+            self._engine_badge.setToolTip("Активно распознавание через AI Vision. Переключить можно в «⚙ Настройки».")
         else:
-            self._engine_badge.setText(f"Режим: Локально (порог {int(round(self.config.loot_min_confidence * 100))}%)")
+            self._engine_badge.setText(f"Локально · порог {int(round(self.config.loot_min_confidence * 100))}%")
+            self._engine_badge.setToolTip("Быстрое локальное распознавание по иконкам без API-ключей.")
+
+    def _set_busy(self, task: str, active: bool) -> None:
+        if active:
+            self._busy_tasks.add(task)
+        else:
+            self._busy_tasks.discard(task)
+        self._busy_bar.setVisible(bool(self._busy_tasks))
+
+    def _safe_emit(self, sig, *args) -> None:
+        try:
+            sig.emit(*args)
+        except RuntimeError:
+            pass
+
+    def _handle_wiki_items_ready(self, wiki_items: object, done_evt: object) -> None:
+        try:
+            if isinstance(wiki_items, list) and wiki_items:
+                self.loot_catalog.merge_items(wiki_items)
+                self.icon_loader.register_icon_paths(self.loot_catalog.icon_paths_map())
+        finally:
+            if isinstance(done_evt, threading.Event):
+                done_evt.set()
+
+    def _handle_auto_dl_state(self, active: bool) -> None:
+        self._set_busy("icons", active)
+        self._icon_pack_btn.setEnabled(not active)
+        if not active:
+            self._local_icon_count_cache = None
+            self._update_icon_pack_button()
 
     def _count_local_icons(self) -> int:
-        if not self.icons_dir.is_dir():
-            return 0
-        return sum(1 for _ in self.icons_dir.glob("*.png"))
+        if self._local_icon_count_cache is None:
+            if not self.icons_dir.is_dir():
+                self._local_icon_count_cache = 0
+            else:
+                self._local_icon_count_cache = sum(1 for _ in self.icons_dir.glob("*.png"))
+        return self._local_icon_count_cache
 
     def _get_bundled_icon_count(self) -> int:
         if self._bundled_icon_count is None:
@@ -885,6 +1207,8 @@ class QtLootCalculatorPage(QWidget):
 
     def paste_from_clipboard(self) -> bool:
         cb = QApplication.clipboard()
+        if cb is None:
+            return False
         img = cb.image()
         if img.isNull():
             mime = cb.mimeData()
@@ -893,7 +1217,9 @@ class QtLootCalculatorPage(QWidget):
                     if u.isLocalFile() and Path(u.toLocalFile()).suffix.lower() in _IMAGE_EXTS:
                         self.load_image_file(u.toLocalFile())
                         return True
-            self._on_status("В буфере обмена нет изображения. Скопируйте скриншот (Win+Shift+S / PrtSc) и нажмите Ctrl+V.")
+            msg = "В буфере обмена нет картинки. Сделайте скриншот (Win+Shift+S) и нажмите Ctrl+V."
+            self._on_status(msg)
+            show_toast(self, msg, kind="warning")
             return False
         self._set_screenshot(img, source_label="Буфер обмена")
         return True
@@ -929,9 +1255,12 @@ class QtLootCalculatorPage(QWidget):
         self._rescan_btn.setEnabled(False)
         self._canvas.set_image(None)
         self._canvas.set_entries([])
-        self._grid_info_lbl.setText("Выделите мышкой область рюкзака, если на скрине весь экран")
-        self._busy_bar.setVisible(False)
+        self._grid_info_lbl.setText("Если на скрине весь экран — просто обведите мышкой область рюкзака")
+        self._busy_tasks.discard("recog")
+        self._busy_tasks.discard("prices")
+        self._busy_bar.setVisible(bool(self._busy_tasks))
         self._render_table_and_summary()
+        show_toast(self, "Список лута очищен", kind="info")
 
     # --- Recognition ---
 
@@ -965,9 +1294,7 @@ class QtLootCalculatorPage(QWidget):
         img_copy = self._current_image.copy()
         roi = self._current_roi
         cfg = self.config.snapshot()
-        if cfg.loot_engine == "local" and HAS_CV2:
-            warm_digit_templates()
-        self._busy_bar.setVisible(True)
+        self._set_busy("recog", True)
 
         def _worker() -> None:
             try:
@@ -986,30 +1313,44 @@ class QtLootCalculatorPage(QWidget):
                 else:
                     if not HAS_CV2:
                         raise RuntimeError("Не установлены opencv-python / numpy для локального распознавания.")
+                    warm_digit_templates()
                     if not self.loot_catalog.has_category("trash"):
                         wiki_items = fetch_or_load_wiki_loot(self.icons_dir.parent / "stalzone_wiki_loot.json")
-                        if wiki_items:
-                            self.loot_catalog.merge_items(wiki_items)
-                            self.icon_loader.register_icon_paths(self.loot_catalog.icon_paths_map())
+                        if wiki_items and not self._stop_event.is_set():
+                            done_evt = threading.Event()
+                            self._safe_emit(self._signals.wiki_items_ready, wiki_items, done_evt)
+                            done_evt.wait(timeout=2.0)
                     idx = self._ensure_icon_index()
                     if idx.size == 0 and not self._core_icons_checked:
                         self._core_icons_checked = True
-                        dl, _tot = LootIconIndex.download_missing_icons(
-                            self.loot_catalog,
-                            self.icons_dir,
-                            categories=CORE_LOOT_CATEGORIES,
-                            progress_cb=lambda d, t, ok: self._signals.icons_progress.emit(d, t, ok),
-                            stop_event=self._stop_event,
-                        )
-                        if dl > 0 and not self._stop_event.is_set():
-                            idx = LootIconIndex.build_or_load(
-                                self.icons_dir,
-                                self.index_path,
-                                self.loot_catalog,
-                                force_rebuild=True,
-                            )
-                            with self._index_lock:
-                                self._icon_index = idx
+                        acquired = False
+                        with self._dl_lock:
+                            if not self._downloading_icons:
+                                self._downloading_icons = True
+                                acquired = True
+                        if acquired:
+                            self._safe_emit(self._signals.auto_dl_state, True)
+                            try:
+                                dl, _tot = LootIconIndex.download_missing_icons(
+                                    self.loot_catalog,
+                                    self.icons_dir,
+                                    categories=CORE_LOOT_CATEGORIES,
+                                    progress_cb=lambda d, t, ok: self._safe_emit(self._signals.icons_progress, d, t, ok),
+                                    stop_event=self._stop_event,
+                                )
+                                if dl > 0 and not self._stop_event.is_set():
+                                    idx = LootIconIndex.build_or_load(
+                                        self.icons_dir,
+                                        self.index_path,
+                                        self.loot_catalog,
+                                        force_rebuild=True,
+                                    )
+                                    with self._index_lock:
+                                        self._icon_index = idx
+                            finally:
+                                with self._dl_lock:
+                                    self._downloading_icons = False
+                                self._safe_emit(self._signals.auto_dl_state, False)
                     bgr = _qimage_to_bgr(img_copy)
                     slots, meta = recognize_screenshot_local(
                         bgr,
@@ -1019,17 +1360,17 @@ class QtLootCalculatorPage(QWidget):
                         min_confidence=cfg.loot_min_confidence,
                     )
                 if not self._stop_event.is_set():
-                    self._signals.recog_done.emit(gen, slots, meta)
+                    self._safe_emit(self._signals.recog_done, gen, slots, meta)
             except Exception as exc:
                 if not self._stop_event.is_set():
-                    self._signals.recog_error.emit(gen, str(exc))
+                    self._safe_emit(self._signals.recog_error, gen, str(exc))
 
         threading.Thread(target=_worker, daemon=True, name="loot-recog").start()
 
     def _handle_recog_done(self, gen: int, slots: list[DetectedLootSlot], meta: dict) -> None:
         if gen != self._recog_gen:
             return
-        self._busy_bar.setVisible(False)
+        self._set_busy("recog", False)
         if meta.get("empty_index"):
             self._grid_info_lbl.setText("База иконок пуста — нажмите «📥 Скачать базу иконок»")
             self._on_status("Для локального распознавания скачайте базу иконок (кнопка на панели).")
@@ -1104,14 +1445,14 @@ class QtLootCalculatorPage(QWidget):
         if new_entries:
             self._start_price_fetch(force_refresh=False)
         else:
-            self._on_status(
-                "Предметы не распознаны. Попробуйте выделить мышкой область рюкзака или скачать полную базу иконок."
-            )
+            msg = "Предметы не распознаны. Обведите мышкой область рюкзака на скрине слева."
+            self._on_status(msg)
+            show_toast(self, msg, kind="warning")
 
     def _handle_recog_error(self, gen: int, err: str) -> None:
         if gen != self._recog_gen:
             return
-        self._busy_bar.setVisible(False)
+        self._set_busy("recog", False)
         self._on_status(f"Ошибка распознавания: {err}")
         QMessageBox.warning(self, "Распознавание лута", err)
 
@@ -1124,7 +1465,7 @@ class QtLootCalculatorPage(QWidget):
         gen = self._price_gen
         for e in self._entries:
             e.price_loading = True
-        self._busy_bar.setVisible(True)
+        self._set_busy("prices", True)
         snapshot_entries = [LootEntry(**{k: getattr(e, k) for k in e.__dataclass_fields__}) for e in self._entries]
         mode = self.config.mode
         region = self.config.region
@@ -1154,17 +1495,17 @@ class QtLootCalculatorPage(QWidget):
                     force_refresh=force_refresh,
                 )
                 if not self._stop_event.is_set():
-                    self._signals.prices_done.emit(gen, updated)
+                    self._safe_emit(self._signals.prices_done, gen, updated)
             except Exception as exc:
                 if not self._stop_event.is_set():
-                    self._signals.prices_error.emit(gen, str(exc))
+                    self._safe_emit(self._signals.prices_error, gen, str(exc))
 
         threading.Thread(target=_worker, daemon=True, name="loot-prices").start()
 
     def _handle_prices_done(self, gen: int, updated: list[LootEntry]) -> None:
         if gen != self._price_gen:
             return
-        self._busy_bar.setVisible(False)
+        self._set_busy("prices", False)
         by_id = {u.entry_id: u for u in updated}
         for i, e in enumerate(self._entries):
             if e.entry_id in by_id:
@@ -1183,17 +1524,27 @@ class QtLootCalculatorPage(QWidget):
                 self._entries[i] = u
         self._render_table_and_summary()
         summary = summarize_loot(self._entries, self.config.commission_pct)
-        self._on_status(f"Оценка лута завершена: {fmt_rub(summary.total_value)} ₽ ({summary.total_positions} поз.)")
+        msg = f"Оценка лута готова: {fmt_rub(summary.total_value)} ₽ ({summary.total_positions} поз.)"
+        self._on_status(msg)
+        show_toast(self, msg, kind="success")
+        fade_in_widget(self._summary_banner, duration_ms=UI_ANIM_MS["fast"], start_opacity=0.72)
 
     def _handle_prices_error(self, gen: int, err: str) -> None:
         if gen != self._price_gen:
             return
-        self._busy_bar.setVisible(False)
+        self._set_busy("prices", False)
         for e in self._entries:
             e.price_loading = False
         self._render_table_and_summary()
+        c = UI_COLORS
+        self._summary_banner.setStyleSheet(
+            f"background-color: {c['red_bg']}; border: 1px solid {c['red_border']}; "
+            f"border-radius: 10px; "
+            f"padding: 10px 14px; color: {c['text_primary']}; font-size: 12px;"
+        )
         self._summary_banner.setText(f"⚠ Ошибка загрузки цен: {err}")
         self._on_status(f"Ошибка загрузки цен: {err}")
+        show_toast(self, f"Ошибка загрузки цен: {err}", kind="error")
 
     # --- Manual editing & Item Picker ---
 
@@ -1274,11 +1625,26 @@ class QtLootCalculatorPage(QWidget):
         entry.amount_uncertain = False
         evaluate_loot_entry(entry, commission_pct=self.config.commission_pct)
         self._update_summary_widgets()
-        self._canvas.set_entries(self._entries)
-        # Update total cell in place without rebuilding spinboxes
+        self._canvas.set_entries(self._filtered_entries())
+        # Update channel & total cells in place without rebuilding spinboxes
         for r in range(self._table.rowCount()):
             item0 = self._table.item(r, 0)
             if item0 is not None and item0.data(Qt.UserRole) == entry_id:
+                ch_item = self._table.item(r, 5)
+                if ch_item is not None:
+                    ch_txt = (
+                        "🏪 Вне базы"
+                        if (entry.is_unrecognized and entry.best_total <= 0)
+                        else SELL_LABELS.get(entry.sell_channel, "—")
+                    )
+                    ch_item.setText(ch_txt)
+                    ch_col = (
+                        UI_COLORS["amber"]
+                        if (entry.is_unrecognized and entry.best_total <= 0)
+                        else _CHANNEL_COLORS.get(entry.sell_channel, UI_COLORS["text_secondary"])
+                    )
+                    ch_item.setForeground(QColor(ch_col))
+                    ch_item.setToolTip(entry.sell_reason)
                 tot_item = self._table.item(r, 6)
                 if tot_item is not None:
                     tot_item.setText(f"{fmt_rub(entry.best_total)} ₽" if entry.best_total > 0 else "—")
@@ -1293,7 +1659,7 @@ class QtLootCalculatorPage(QWidget):
             self.vendor_cache.set_user_price(entry.item_id, new_price)
             if new_price is not None:
                 self._on_status(
-                    f"Сохранена цена Скупщика для «{entry.name_ru}»: {fmt_rub(new_price)} ₽ (запомнится для будущих скриншотов)"
+                    f"Сохранена цена Скупщика для «{entry.name_ru}»: {fmt_rub(new_price)} ₽ (запомнится навсегда)"
                 )
 
         updated_ids = {entry.entry_id}
@@ -1304,7 +1670,7 @@ class QtLootCalculatorPage(QWidget):
                 updated_ids.add(e.entry_id)
 
         self._update_summary_widgets()
-        self._canvas.set_entries(self._entries)
+        self._canvas.set_entries(self._filtered_entries())
         for r in range(self._table.rowCount()):
             item0 = self._table.item(r, 0)
             eid_row = item0.data(Qt.UserRole) if item0 is not None else None
@@ -1314,9 +1680,17 @@ class QtLootCalculatorPage(QWidget):
                     continue
                 ch_item = self._table.item(r, 5)
                 if ch_item is not None:
-                    ch_txt = "🏪 Вне базы" if (row_e.is_unrecognized and row_e.best_total <= 0) else SELL_LABELS.get(row_e.sell_channel, "—")
+                    ch_txt = (
+                        "🏪 Вне базы"
+                        if (row_e.is_unrecognized and row_e.best_total <= 0)
+                        else SELL_LABELS.get(row_e.sell_channel, "—")
+                    )
                     ch_item.setText(ch_txt)
-                    ch_col = "#d97706" if (row_e.is_unrecognized and row_e.best_total <= 0) else _CHANNEL_COLORS.get(row_e.sell_channel, "#94a3b8")
+                    ch_col = (
+                        UI_COLORS["amber"]
+                        if (row_e.is_unrecognized and row_e.best_total <= 0)
+                        else _CHANNEL_COLORS.get(row_e.sell_channel, UI_COLORS["text_secondary"])
+                    )
                     ch_item.setForeground(QColor(ch_col))
                     ch_item.setToolTip(row_e.sell_reason)
                 tot_item = self._table.item(r, 6)
@@ -1356,11 +1730,25 @@ class QtLootCalculatorPage(QWidget):
         return [e for e in base if e.sell_channel == self._channel_filter]
 
     def _render_table_and_summary(self) -> None:
-        self._canvas.set_entries(self._entries)
+        c = UI_COLORS
         shown = self._filtered_entries()
+        self._canvas.set_entries(shown)
+
+        # Switch smoothly between Empty State (no entries) and Table
+        self._table_stack.setCurrentIndex(1 if self._entries else 0)
 
         self._table.setUpdatesEnabled(False)
         try:
+            # Immediately detach existing cell widgets so deferred deleteLater() never ghosts at (0, 0)
+            for old_r in range(self._table.rowCount()):
+                for old_c in (1, 2, 4, 7):
+                    old_w = self._table.cellWidget(old_r, old_c)
+                    if old_w is not None:
+                        self._table.removeCellWidget(old_r, old_c)
+                        old_w.hide()
+                        old_w.setParent(None)
+                        old_w.deleteLater()
+            self._table.setRowCount(0)
             self._table.setRowCount(len(shown))
             for r_i, e in enumerate(shown):
                 # Col 0: Name + Icon
@@ -1373,27 +1761,25 @@ class QtLootCalculatorPage(QWidget):
                     else get_rarity_hex(e.category, e.color)
                 )
                 if e.is_unrecognized:
-                    name_item.setForeground(QColor("#94a3b8"))
-                    from PySide6.QtGui import QIcon
-
+                    name_item.setForeground(QColor(c["text_secondary"]))
                     crop_ico = None
                     if e.cell_rect is not None and self._current_image is not None and not self._current_image.isNull():
                         cx, cy, cw, ch = e.cell_rect
                         if cw > 4 and ch > 4:
                             crop_img = self._current_image.copy(cx, cy, cw, ch)
-                            crop_ico = QIcon(QPixmap.fromImage(crop_img).scaled(22, 22, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                    name_item.setIcon(crop_ico if crop_ico is not None else QIcon(make_fallback_pixmap(22, "#64748b")))
+                            crop_ico = QIcon(
+                                QPixmap.fromImage(crop_img).scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                            )
+                    name_item.setIcon(crop_ico if crop_ico is not None else QIcon(make_fallback_pixmap(24, c["text_muted"])))
                     name_item.setToolTip("Предмет отсутствует в открытой базе EXBO. Нажмите ✎ чтобы выбрать вручную.")
                 else:
                     if rarity_col:
                         name_item.setForeground(QColor(rarity_col))
-                    ico = self.icon_loader.get_icon(e.item_id, 22, fetch_if_missing=True)
+                    ico = self.icon_loader.get_icon(e.item_id, 24, fetch_if_missing=True)
                     if ico is not None:
                         name_item.setIcon(ico)
                     else:
-                        from PySide6.QtGui import QIcon
-
-                        name_item.setIcon(QIcon(make_fallback_pixmap(22, rarity_col or "#64748b")))
+                        name_item.setIcon(QIcon(make_fallback_pixmap(24, rarity_col or c["text_muted"])))
                     name_item.setToolTip(f"{e.name_ru} [{e.category_ru}] · ID: {e.item_id}")
                 self._table.setItem(r_i, 0, name_item)
 
@@ -1402,7 +1788,7 @@ class QtLootCalculatorPage(QWidget):
                     var_w = QWidget()
                     vl = QHBoxLayout(var_w)
                     vl.setContentsMargins(2, 2, 2, 2)
-                    vl.setSpacing(3)
+                    vl.setSpacing(4)
                     q_cb = QComboBox()
                     for q in ALL_QUALITIES:
                         q_cb.addItem(QUALITY_NAMES.get(q, str(q)), q)
@@ -1414,7 +1800,7 @@ class QtLootCalculatorPage(QWidget):
                     p_sb.setRange(0, 15)
                     p_sb.setPrefix("+")
                     p_sb.setValue(e.ptn)
-                    p_sb.setFixedWidth(52)
+                    p_sb.setFixedWidth(54)
                     p_sb.valueChanged.connect(lambda v, eid=e.entry_id: self._on_ptn_changed(eid, v))
                     vl.addWidget(q_cb)
                     vl.addWidget(p_sb)
@@ -1422,7 +1808,7 @@ class QtLootCalculatorPage(QWidget):
                 else:
                     var_item = QTableWidgetItem("—")
                     var_item.setTextAlignment(Qt.AlignCenter)
-                    var_item.setForeground(QColor("#64748b"))
+                    var_item.setForeground(QColor(c["text_muted"]))
                     self._table.setItem(r_i, 1, var_item)
 
                 # Col 2: Quantity
@@ -1430,8 +1816,8 @@ class QtLootCalculatorPage(QWidget):
                 qty_sb.setRange(1, 99999)
                 qty_sb.setValue(e.amount)
                 if e.amount_uncertain:
-                    qty_sb.setStyleSheet("border: 1px solid #f59e0b;")
-                    qty_sb.setToolTip("Количество распознано неуверенно — проверьте")
+                    qty_sb.setStyleSheet(f"border: 1px solid {c['amber']};")
+                    qty_sb.setToolTip("Количество распознано неуверенно — проверьте и при необходимости поправьте")
                 qty_sb.valueChanged.connect(lambda v, eid=e.entry_id: self._on_amount_changed(eid, v))
                 self._table.setCellWidget(r_i, 2, qty_sb)
 
@@ -1457,7 +1843,11 @@ class QtLootCalculatorPage(QWidget):
                     fnc_sb.setSpecialValueText("Ввести ₽")
                     fnc_sb.setSuffix(" ₽")
                     fnc_sb.setValue(int(round(e.vendor_unit)) if (e.vendor_unit and e.vendor_unit > 0) else 0)
-                    fnc_sb.setToolTip("Укажите цену Скупщика за 1 шт. из игры — программа запомнит её навсегда")
+                    fnc_sb.setToolTip(
+                        "Укажите цену Скупщика за 1 шт. из игры"
+                        if e.is_unrecognized
+                        else "Укажите цену Скупщика за 1 шт. из игры — программа запомнит её навсегда"
+                    )
                     fnc_sb.valueChanged.connect(lambda v, eid=e.entry_id: self._on_manual_vendor_price_changed(eid, v))
                     self._table.setCellWidget(r_i, 4, fnc_sb)
                 else:
@@ -1469,13 +1859,13 @@ class QtLootCalculatorPage(QWidget):
                 # Col 5: Sell channel
                 if e.price_loading:
                     ch_txt = "Загрузка..."
-                    ch_col = _CHANNEL_COLORS.get(e.sell_channel, "#94a3b8")
+                    ch_col = _CHANNEL_COLORS.get(e.sell_channel, c["text_secondary"])
                 elif e.is_unrecognized and e.best_total <= 0:
                     ch_txt = "🏪 Вне базы"
-                    ch_col = "#d97706"
+                    ch_col = c["amber"]
                 else:
                     ch_txt = SELL_LABELS.get(e.sell_channel, "—")
-                    ch_col = _CHANNEL_COLORS.get(e.sell_channel, "#94a3b8")
+                    ch_col = _CHANNEL_COLORS.get(e.sell_channel, c["text_secondary"])
                 ch_item = QTableWidgetItem(ch_txt)
                 ch_item.setTextAlignment(Qt.AlignCenter)
                 ch_item.setForeground(QColor(ch_col))
@@ -1486,17 +1876,19 @@ class QtLootCalculatorPage(QWidget):
                 tot_txt = f"{fmt_rub(e.best_total)} ₽" if e.best_total > 0 else "—"
                 tot_item = QTableWidgetItem(tot_txt)
                 tot_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                tot_item.setForeground(QColor("#eef2f9"))
+                tot_item.setForeground(QColor(c["text_primary"]))
                 self._table.setItem(r_i, 6, tot_item)
 
                 # Col 7: Actions
                 act_w = QWidget()
                 al = QHBoxLayout(act_w)
-                al.setContentsMargins(2, 2, 2, 2)
-                al.setSpacing(3)
+                al.setContentsMargins(3, 3, 3, 3)
+                al.setSpacing(4)
                 mkt_b = QPushButton("📈")
-                mkt_b.setFixedSize(28, 24)
-                mkt_b.setToolTip("Открыть в «Рынок и история»")
+                mkt_b.setObjectName("ghostBtn")
+                mkt_b.setFixedSize(28, 26)
+                mkt_b.setCursor(Qt.PointingHandCursor)
+                mkt_b.setToolTip("Открыть предмет во вкладке «Рынок и история»")
                 mkt_b.setEnabled(e.is_auctionable)
                 mkt_b.clicked.connect(
                     lambda _=False, iid=e.item_id, cat=e.category, q=e.qlt, p=e.ptn: self._on_open_in_market(
@@ -1504,12 +1896,16 @@ class QtLootCalculatorPage(QWidget):
                     )
                 )
                 swap_b = QPushButton("✎")
-                swap_b.setFixedSize(28, 24)
-                swap_b.setToolTip("Заменить предмет")
+                swap_b.setObjectName("ghostBtn")
+                swap_b.setFixedSize(28, 26)
+                swap_b.setCursor(Qt.PointingHandCursor)
+                swap_b.setToolTip("Заменить предмет на другой из каталога")
                 swap_b.clicked.connect(lambda _=False, eid=e.entry_id: self._swap_entry_item(eid))
                 del_b = QPushButton("✕")
-                del_b.setFixedSize(28, 24)
-                del_b.setToolTip("Удалить строку")
+                del_b.setObjectName("ghostBtn")
+                del_b.setFixedSize(28, 26)
+                del_b.setCursor(Qt.PointingHandCursor)
+                del_b.setToolTip("Удалить строку из расчёта")
                 del_b.clicked.connect(lambda _=False, eid=e.entry_id: self._delete_entry(eid))
                 al.addWidget(mkt_b)
                 al.addWidget(swap_b)
@@ -1521,6 +1917,7 @@ class QtLootCalculatorPage(QWidget):
         self._update_summary_widgets()
 
     def _update_summary_widgets(self) -> None:
+        c = UI_COLORS
         s = summarize_loot(self._entries, self.config.commission_pct)
         self._kpi_total_val.setText(f"{fmt_rub(s.total_value)} ₽")
         self._kpi_total_sub.setText(f"{s.total_positions} поз. · {s.total_units} шт")
@@ -1535,6 +1932,11 @@ class QtLootCalculatorPage(QWidget):
         self._kpi_meta_sub.setText(f"Прочее/личное: {s.other_count} поз.")
 
         if not self._entries:
+            self._summary_banner.setStyleSheet(
+                f"background-color: {c['bg_surface']}; border: 1px solid {c['border']}; "
+                f"border-left: 3px solid {c['blue_soft']}; border-radius: 9px; "
+                f"padding: 10px 14px; color: {c['text_secondary']}; font-size: 12px;"
+            )
             self._summary_banner.setText("Загрузите скриншот или добавьте предметы вручную для расчёта стоимости.")
         else:
             parts = [
@@ -1547,9 +1949,14 @@ class QtLootCalculatorPage(QWidget):
             unrec_cnt = sum(1 for e in self._entries if e.is_unrecognized and e.best_total <= 0)
             if unrec_cnt > 0:
                 parts.append(
-                    f"Ещё {unrec_cnt} поз. нет в открытой базе EXBO (хлам Скупщика — можно вписать цену в столбце «Скупщик» или заменить через ✎)"
+                    f"Ещё {unrec_cnt} поз. нет в базе EXBO (можно вписать цену в столбце «Скупщик» или заменить через ✎)"
                 )
-            self._summary_banner.setText(" | ".join(parts))
+            self._summary_banner.setStyleSheet(
+                f"background-color: {c['bg_surface']}; border: 1px solid {c['border']}; "
+                f"border-radius: 10px; "
+                f"padding: 10px 14px; color: {c['text_primary']}; font-size: 12px;"
+            )
+            self._summary_banner.setText("  •  ".join(parts))
 
     def _on_table_selection_changed(self) -> None:
         row = self._table.currentRow()
@@ -1570,8 +1977,22 @@ class QtLootCalculatorPage(QWidget):
                 break
 
     def _on_icon_ready(self, item_id: str) -> None:
-        if any(e.item_id == item_id for e in self._entries):
-            self._render_table_and_summary()
+        if any(e.item_id == item_id for e in self._entries) and not self._icon_refresh_timer.isActive():
+            self._icon_refresh_timer.start()
+
+    def _refresh_table_icons_only(self) -> None:
+        by_id = {e.entry_id: e for e in self._entries}
+        for r in range(self._table.rowCount()):
+            item0 = self._table.item(r, 0)
+            if item0 is None:
+                continue
+            eid = item0.data(Qt.UserRole)
+            e = by_id.get(str(eid)) if eid else None
+            if e is None or e.is_unrecognized or not e.item_id:
+                continue
+            ico = self.icon_loader.get_icon(e.item_id, 24, fetch_if_missing=False)
+            if ico is not None:
+                item0.setIcon(ico)
 
     # --- Settings & Icon Pack Download ---
 
@@ -1587,34 +2008,40 @@ class QtLootCalculatorPage(QWidget):
         if dlg.exec() == QDialog.Accepted:
             self._on_sync_config(True)
             self._refresh_engine_badge()
+            show_toast(self, "Настройки оценки лута сохранены", kind="success")
 
     def _start_icon_download(self, categories: tuple[str, ...]) -> None:
-        if self._downloading_icons:
-            self._on_status("Скачивание иконок уже выполняется...")
-            return
-        self._downloading_icons = True
-        self._busy_bar.setVisible(True)
+        with self._dl_lock:
+            if self._downloading_icons:
+                self._on_status("Скачивание иконок уже выполняется...")
+                return
+            self._downloading_icons = True
+        self._set_busy("icons", True)
         self._icon_pack_btn.setEnabled(False)
 
         def _worker() -> None:
-            dl, tot = LootIconIndex.download_missing_icons(
-                self.loot_catalog,
-                self.icons_dir,
-                categories=categories,
-                progress_cb=lambda d, t, ok: self._signals.icons_progress.emit(d, t, ok),
-                stop_event=self._stop_event,
-            )
-            if HAS_CV2 and not self._stop_event.is_set():
-                idx = LootIconIndex.build_or_load(
-                    self.icons_dir,
-                    self.index_path,
+            try:
+                dl, tot = LootIconIndex.download_missing_icons(
                     self.loot_catalog,
-                    force_rebuild=True,
+                    self.icons_dir,
+                    categories=categories,
+                    progress_cb=lambda d, t, ok: self._safe_emit(self._signals.icons_progress, d, t, ok),
+                    stop_event=self._stop_event,
                 )
-                with self._index_lock:
-                    self._icon_index = idx
-            if not self._stop_event.is_set():
-                self._signals.icons_done.emit(dl, tot)
+                if HAS_CV2 and not self._stop_event.is_set():
+                    idx = LootIconIndex.build_or_load(
+                        self.icons_dir,
+                        self.index_path,
+                        self.loot_catalog,
+                        force_rebuild=True,
+                    )
+                    with self._index_lock:
+                        self._icon_index = idx
+                if not self._stop_event.is_set():
+                    self._safe_emit(self._signals.icons_done, dl, tot)
+            finally:
+                with self._dl_lock:
+                    self._downloading_icons = False
 
         threading.Thread(target=_worker, daemon=True, name="loot-icons-dl").start()
 
@@ -1623,18 +2050,22 @@ class QtLootCalculatorPage(QWidget):
         self._on_status(f"Скачивание иконок лута: {done}/{total} (загружено {downloaded})...")
 
     def _handle_icons_done(self, downloaded: int, total: int) -> None:
-        self._downloading_icons = False
-        self._busy_bar.setVisible(False)
+        with self._dl_lock:
+            self._downloading_icons = False
+        self._local_icon_count_cache = None
+        self._set_busy("icons", False)
         self._icon_pack_btn.setEnabled(True)
         self._update_icon_pack_button()
-        self._on_status(f"База иконок обновлена: скачано {downloaded} из {total}.")
+        msg = f"База иконок обновлена: скачано {downloaded} из {total}."
+        self._on_status(msg)
+        show_toast(self, msg, kind="success")
         if self._current_image is not None:
             self._start_recognition()
 
     def _start_rebuild_index(self) -> None:
         if not HAS_CV2:
             return
-        self._busy_bar.setVisible(True)
+        self._set_busy("index", True)
 
         def _worker() -> None:
             idx = LootIconIndex.build_or_load(
@@ -1646,24 +2077,33 @@ class QtLootCalculatorPage(QWidget):
             with self._index_lock:
                 self._icon_index = idx
             if not self._stop_event.is_set():
-                self._signals.index_done.emit(idx.size)
+                self._safe_emit(self._signals.index_done, idx.size)
 
         threading.Thread(target=_worker, daemon=True, name="loot-idx-rebuild").start()
 
     def _handle_index_done(self, count: int) -> None:
-        self._busy_bar.setVisible(False)
-        self._on_status(f"Индекс иконок пересобран: {count} предметов.")
+        self._local_icon_count_cache = None
+        self._set_busy("index", False)
+        msg = f"Индекс иконок пересобран: {count} предметов."
+        self._on_status(msg)
+        show_toast(self, msg, kind="success")
 
     def _copy_report(self) -> None:
         if not self._entries:
             self._on_status("Нет позиций для отчёта.")
+            show_toast(self, "Сначала добавьте предметы или скриншот", kind="warning")
+            return
+        cb = QApplication.clipboard()
+        if cb is None:
             return
         s = summarize_loot(self._entries, self.config.commission_pct)
         report = format_loot_report(self._entries, s, commission_pct=self.config.commission_pct)
-        QApplication.clipboard().setText(report)
+        cb.setText(report)
         self._on_status("Отчёт по луту скопирован в буфер обмена.")
+        show_toast(self, "Отчёт по луту скопирован в буфер обмена", kind="success")
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        self._icon_refresh_timer.stop()
         self._recog_gen += 1
         self._price_gen += 1

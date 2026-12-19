@@ -1,12 +1,15 @@
-"""Shared non-UI helpers for STALZONE Auction Monitor (formatting, filtering, sorting, chart math)."""
+"""Shared helpers, design tokens, smooth Qt animations, and intuitive UX widgets for STALZONE Auction Monitor."""
 
 from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import html
 import math
+import os
 from pathlib import Path
 import statistics
+from typing import Callable
 
 from analyzer import (
     MAX_UPGRADE_LEVEL,
@@ -400,3 +403,1589 @@ def compute_pan_window(
         new_max = data_max
         new_min = max(data_min, data_max - span)
     return new_min, new_max
+
+
+
+# =============================================================================
+# Shared Visual Design Tokens, QSS Theme, Smooth Animations & Intuitive UX Kit
+# =============================================================================
+
+UI_COLORS: dict[str, str] = {
+    # Surfaces (Twilight Slate & Velvet Charcoal — floating canvas architecture)
+    "bg_app": "#151923",
+    "bg_rail": "#0d1017",
+    "bg_surface": "#1b202d",
+    "bg_surface_alt": "#222838",
+    "bg_card": "#1d2331",
+    "bg_card_hover": "#242b3c",
+    "bg_input": "#11151f",
+    "bg_hover": "#283044",
+    "bg_selected": "#263047",
+    # Borders (whisper-soft architectural hairlines)
+    "border": "#2c3448",
+    "border_subtle": "#222838",
+    "border_strong": "#3e4964",
+    # Typography (soft pearl + silver-slate — crisp, zero glare)
+    "text_primary": "#f1f3f8",
+    "text_secondary": "#a5b0c7",
+    "text_muted": "#74809b",
+    "text_disabled": "#4c566e",
+    # Signature Brand Accent (Warm Apricot-Gold — refined, inviting, original)
+    "copper": "#e5a96b",
+    "copper_soft": "#f3c591",
+    "copper_bg": "rgba(229, 169, 107, 0.14)",
+    "copper_border": "rgba(243, 197, 145, 0.42)",
+    # Semantic accents (harmonized twilight mineral tones)
+    "green": "#56c596",
+    "green_soft": "#78dba9",
+    "green_bg": "rgba(86, 197, 150, 0.14)",
+    "green_border": "rgba(120, 219, 169, 0.38)",
+    "amber": "#e8b86d",
+    "amber_soft": "#f5cf8e",
+    "amber_bg": "rgba(232, 184, 109, 0.14)",
+    "amber_border": "rgba(245, 207, 142, 0.38)",
+    "blue": "#7aa2f7",
+    "blue_soft": "#9dbbfa",
+    "blue_bg": "rgba(122, 162, 247, 0.13)",
+    "blue_border": "rgba(157, 187, 250, 0.36)",
+    "red": "#e06c75",
+    "red_soft": "#f09098",
+    "red_bg": "rgba(224, 108, 117, 0.14)",
+    "red_border": "rgba(240, 144, 152, 0.40)",
+    "purple": "#b392f0",
+    "purple_soft": "#cbb3f7",
+    "purple_bg": "rgba(179, 146, 240, 0.14)",
+    "purple_border": "rgba(203, 179, 247, 0.38)",
+}
+
+UI_ANIM_MS: dict[str, int] = {
+    "fast": 130,
+    "normal": 180,
+    "toast": 200,
+    "progress": 160,
+}
+
+
+def make_pill_style(
+    color_hex: str,
+    *,
+    bg_alpha: float = 0.16,
+    border_alpha: float = 0.40,
+    radius: int = 10,
+    padding: str = "2px 9px",
+    font_size: int = 11,
+) -> str:
+    """Return a clean QSS pill style string tinted with color_hex."""
+    h = color_hex.lstrip("#")
+    if len(h) == 6:
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    else:
+        r, g, b = 148, 163, 184
+    bg_a = max(0.0, min(1.0, bg_alpha))
+    bd_a = max(0.0, min(1.0, border_alpha))
+    return (
+        f"background-color: rgba({r}, {g}, {b}, {bg_a:.2f});"
+        f"border: 1px solid rgba({r}, {g}, {b}, {bd_a:.2f});"
+        f"border-radius: {radius}px;"
+        f"color: {color_hex};"
+        f"padding: {padding};"
+        f"font-size: {font_size}px;"
+        f"font-weight: 600;"
+    )
+
+
+def format_rich_tooltip(title: str, body: str, hint: str = "") -> str:
+    """Format a clean, plain-Russian rich HTML tooltip for any Qt widget."""
+    t_esc = html.escape(title)
+    b_esc = html.escape(body).replace("\n", "<br/>")
+    parts = [
+        "<div style='min-width:190px; max-width:340px; line-height:1.4;'>",
+        f"<div style='font-weight:700; color:{UI_COLORS['text_primary']}; margin-bottom:4px;'>{t_esc}</div>",
+        f"<div style='color:{UI_COLORS['text_secondary']};'>{b_esc}</div>",
+    ]
+    if hint:
+        h_esc = html.escape(hint).replace("\n", "<br/>")
+        parts.append(f"<div style='color:{UI_COLORS['copper_soft']}; margin-top:5px; font-size:11px;'>✦ {h_esc}</div>")
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def reliability_badge_info(score: int, label: str = "") -> tuple[str, str, str]:
+    """Return (short_badge_text, hex_color, beginner_explanation_ru) for a reliability score."""
+    sc = max(0, min(100, int(score)))
+    if sc >= 70:
+        lbl = label or "Смело"
+        return (
+            f"{sc} {lbl}",
+            UI_COLORS["green_soft"],
+            "Высокая надёжность: предмет активно покупают, цена подтверждена продажами.",
+        )
+    if sc >= 40:
+        lbl = label or "Осторожно"
+        return (
+            f"{sc} {lbl}",
+            UI_COLORS["amber_soft"],
+            "Средняя надёжность: перед покупкой откройте стакан и проверьте историю продаж.",
+        )
+    lbl = label or "Риск"
+    return (
+        f"{sc} {lbl}",
+        UI_COLORS["red_soft"],
+        "Низкая надёжность: редкие продажи или мало данных. Высокий риск долгой перепродажи.",
+    )
+
+
+def build_shared_qss() -> str:
+    """Build the Floating Command Deck (Twilight Slate & Apricot-Gold) stylesheet."""
+    c = UI_COLORS
+    return f"""
+QMainWindow, QDialog {{
+    background-color: {c["bg_rail"]};
+    color: {c["text_primary"]};
+    font-family: 'Segoe UI Variable', 'Segoe UI', 'Inter', sans-serif;
+    font-size: 12px;
+}}
+QWidget {{
+    color: {c["text_primary"]};
+    font-family: 'Segoe UI Variable', 'Segoe UI', 'Inter', sans-serif;
+}}
+QFrame#dockRail {{
+    background-color: {c["bg_rail"]};
+    border: none;
+}}
+QFrame#commandHeader {{
+    background-color: transparent;
+    border: none;
+}}
+QFrame#workspaceCanvas {{
+    background-color: {c["bg_app"]};
+    border: 1px solid {c["border_subtle"]};
+    border-radius: 14px;
+}}
+QFrame#filterDeck {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
+    border-radius: 12px;
+}}
+QFrame#deckDivider {{
+    background-color: {c["border_subtle"]};
+    max-height: 1px;
+    min-height: 1px;
+}}
+QFrame#scanPillBox {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
+    border-radius: 11px;
+}}
+QFrame#sidebarNav {{
+    background-color: {c["bg_rail"]};
+    border-right: 1px solid {c["border_subtle"]};
+}}
+QFrame#sidebarScanBox {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
+    border-radius: 12px;
+}}
+QFrame#sidebarDivider {{
+    background-color: {c["border_subtle"]};
+    max-height: 1px;
+    min-height: 1px;
+}}
+QFrame#navbar {{
+    background-color: {c["bg_surface"]};
+    border-bottom: 1px solid {c["border_subtle"]};
+}}
+QFrame#filterBar {{
+    background-color: {c["bg_surface"]};
+    border-bottom: 1px solid {c["border_subtle"]};
+}}
+QFrame#presetBar {{
+    background-color: {c["bg_surface"]};
+    border-bottom: 1px solid {c["border_subtle"]};
+}}
+QFrame#panelFrame {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
+    border-radius: 12px;
+}}
+QFrame#cardFrame {{
+    background-color: {c["bg_card"]};
+    border: 1px solid {c["border"]};
+    border-radius: 12px;
+}}
+QFrame#segWrap {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 9px;
+}}
+QFrame#statusFooter {{
+    background-color: transparent;
+    border-top: 1px solid {c["border_subtle"]};
+    border-bottom-left-radius: 14px;
+    border-bottom-right-radius: 14px;
+}}
+QFrame#infoBanner {{
+    background-color: rgba(122, 162, 247, 0.08);
+    border: 1px solid rgba(157, 187, 250, 0.24);
+    border-radius: 12px;
+}}
+QFrame#infoBanner[kind="tip"] {{
+    background-color: rgba(86, 197, 150, 0.08);
+    border: 1px solid rgba(120, 219, 169, 0.26);
+}}
+QFrame#infoBanner[kind="warning"] {{
+    background-color: rgba(229, 169, 107, 0.10);
+    border: 1px solid rgba(243, 197, 145, 0.32);
+}}
+QFrame#emptyCard {{
+    background-color: {c["bg_surface"]};
+    border: 1px dashed {c["border_strong"]};
+    border-radius: 14px;
+}}
+QFrame#metricPill {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
+    border-radius: 9px;
+}}
+QPushButton {{
+    background-color: {c["bg_surface_alt"]};
+    border: 1px solid {c["border"]};
+    border-radius: 9px;
+    color: {c["text_primary"]};
+    padding: 6px 13px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QPushButton:hover {{
+    background-color: {c["bg_hover"]};
+    border-color: {c["border_strong"]};
+}}
+QPushButton:pressed {{
+    background-color: {c["bg_surface"]};
+}}
+QPushButton:disabled {{
+    color: {c["text_disabled"]};
+    border-color: {c["border_subtle"]};
+    background-color: {c["bg_input"]};
+}}
+QPushButton:checked {{
+    background-color: {c["copper_bg"]};
+    border: 1px solid {c["copper_border"]};
+    color: #fff3e4;
+}}
+QPushButton#dockTab {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    color: {c["text_muted"]};
+    padding: 6px 2px;
+    font-size: 10px;
+    font-weight: 600;
+    text-align: center;
+}}
+QPushButton#dockTab:hover {{
+    color: {c["text_primary"]};
+    background-color: #181c28;
+    border-color: {c["border_subtle"]};
+}}
+QPushButton#dockTab:checked {{
+    background-color: rgba(229, 169, 107, 0.15);
+    border: 1px solid rgba(243, 197, 145, 0.42);
+    color: #fff3e4;
+    font-weight: 700;
+}}
+QPushButton#navTab {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    color: {c["text_secondary"]};
+    padding: 9px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+}}
+QPushButton#navTab:hover {{
+    color: {c["text_primary"]};
+    background-color: {c["bg_surface"]};
+    border-color: {c["border_subtle"]};
+}}
+QPushButton#navTab:checked {{
+    background-color: {c["copper_bg"]};
+    border: 1px solid {c["copper_border"]};
+    color: #fff3e4;
+    font-weight: 700;
+}}
+QPushButton#headerUtilBtn {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
+    border-radius: 9px;
+    color: {c["text_secondary"]};
+    padding: 6px 11px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#headerUtilBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border-color: {c["border_strong"]};
+    color: {c["text_primary"]};
+}}
+QPushButton#headerUtilBtn:checked {{
+    background-color: {c["copper_bg"]};
+    border: 1px solid {c["copper_border"]};
+    color: #fff3e4;
+}}
+QPushButton#sideUtilBtn {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border_subtle"]};
+    border-radius: 9px;
+    color: {c["text_secondary"]};
+    padding: 6px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: center;
+}}
+QPushButton#sideUtilBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border-color: {c["border_strong"]};
+    color: {c["text_primary"]};
+}}
+QPushButton#sideUtilBtn:checked {{
+    background-color: {c["copper_bg"]};
+    border: 1px solid {c["copper_border"]};
+    color: #fff3e4;
+}}
+QPushButton#scanBtn {{
+    border-radius: 9px;
+    padding: 7px 15px;
+    background-color: {c["green"]};
+    border: 1px solid {c["green_soft"]};
+    color: #091c14;
+    font-weight: 800;
+    font-size: 12px;
+    letter-spacing: 0.2px;
+}}
+QPushButton#scanBtn:hover {{
+    background-color: #6bd3a5;
+    border-color: #9be8c3;
+}}
+QPushButton#scanBtn:pressed {{
+    background-color: #42ad80;
+}}
+QPushButton#scanBtn[running="true"] {{
+    background-color: rgba(224, 108, 117, 0.22);
+    border: 1px solid rgba(240, 144, 152, 0.65);
+    color: #ffd8dc;
+}}
+QPushButton#scanBtn[running="true"]:hover {{
+    background-color: rgba(224, 108, 117, 0.34);
+    border-color: #f7aeb5;
+}}
+QPushButton#segBtn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    color: {c["text_secondary"]};
+    padding: 4px 10px;
+    font-weight: 700;
+    font-size: 11px;
+}}
+QPushButton#segBtn:hover {{
+    color: {c["text_primary"]};
+    background-color: rgba(241, 243, 248, 0.06);
+}}
+QPushButton#segBtn:checked {{
+    background-color: {c["copper"]};
+    border: 1px solid {c["copper_soft"]};
+    color: #19120a;
+}}
+QPushButton#segBtn:checked:hover {{
+    background-color: {c["copper_soft"]};
+    border: 1px solid #fae0be;
+    color: #19120a;
+}}
+QPushButton#pillBtn {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 9px;
+    color: {c["text_secondary"]};
+    padding: 5px 12px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#pillBtn:hover {{
+    color: {c["text_primary"]};
+    background-color: {c["bg_hover"]};
+    border-color: {c["border_strong"]};
+}}
+QPushButton#pillBtn:checked {{
+    background-color: {c["copper_bg"]};
+    border: 1px solid {c["copper_border"]};
+    color: #fff3e4;
+}}
+QPushButton#primaryBtn {{
+    background-color: {c["copper"]};
+    border: 1px solid {c["copper_soft"]};
+    color: #19120a;
+    border-radius: 9px;
+    padding: 6px 15px;
+    font-weight: 700;
+}}
+QPushButton#primaryBtn:hover {{
+    background-color: {c["copper_soft"]};
+}}
+QPushButton#accentBtn {{
+    background-color: rgba(86, 197, 150, 0.16);
+    border: 1px solid rgba(120, 219, 169, 0.48);
+    color: #c6f3dc;
+}}
+QPushButton#accentBtn:hover {{
+    background-color: rgba(86, 197, 150, 0.28);
+    border-color: {c["green_soft"]};
+}}
+QPushButton#dangerBtn {{
+    background-color: rgba(224, 108, 117, 0.16);
+    border: 1px solid rgba(240, 144, 152, 0.48);
+    color: #ffd8dc;
+}}
+QPushButton#dangerBtn:hover {{
+    background-color: rgba(224, 108, 117, 0.28);
+}}
+QPushButton#ghostBtn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    color: {c["text_secondary"]};
+    padding: 4px 8px;
+}}
+QPushButton#ghostBtn:hover {{
+    background-color: {c["bg_surface_alt"]};
+    color: {c["text_primary"]};
+}}
+QPushButton#collapsibleHeader {{
+    background-color: {c["bg_surface_alt"]};
+    border: 1px solid {c["border"]};
+    border-radius: 10px;
+    color: {c["text_primary"]};
+    text-align: left;
+    padding: 8px 13px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+QPushButton#collapsibleHeader:hover {{
+    background-color: {c["bg_hover"]};
+    border-color: {c["copper_border"]};
+}}
+QLineEdit, QComboBox {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 9px;
+    color: {c["text_primary"]};
+    padding: 6px 11px;
+    min-height: 20px;
+}}
+QLineEdit:hover, QComboBox:hover {{
+    border-color: {c["border_strong"]};
+}}
+QLineEdit:focus, QComboBox:focus {{
+    border-color: {c["blue"]};
+    background-color: #151a26;
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 22px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border_strong"]};
+    border-radius: 10px;
+    color: {c["text_primary"]};
+    selection-background-color: {c["bg_selected"]};
+    padding: 4px;
+}}
+QScrollArea {{
+    background-color: transparent;
+    border: none;
+}}
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+}}
+QScrollArea#catScroll {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 10px;
+}}
+QTreeWidget#catTree {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 10px;
+    color: {c["text_primary"]};
+    outline: none;
+    padding: 6px;
+}}
+QTreeWidget#catTree::item {{
+    padding: 5px 6px;
+    border-radius: 6px;
+}}
+QTreeWidget#catTree::item:hover {{
+    background-color: {c["bg_surface_alt"]};
+}}
+QTreeWidget#catTree::item:selected {{
+    background-color: {c["bg_selected"]};
+    color: {c["text_primary"]};
+}}
+QTreeView::indicator {{
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+}}
+QTreeView::indicator:unchecked {{
+    background-color: #1b202d;
+    border: 1px solid #495572;
+}}
+QTreeView::indicator:unchecked:hover {{
+    background-color: #262e42;
+    border: 1px solid {c["copper_soft"]};
+}}
+QTreeView::indicator:checked {{
+    background-color: {c["copper"]};
+    border: 1px solid {c["copper_soft"]};
+}}
+QTreeView::indicator:indeterminate {{
+    background-color: #9f7543;
+    border: 1px solid {c["copper_soft"]};
+}}
+QCheckBox {{
+    color: {c["text_primary"]};
+    spacing: 8px;
+    padding: 4px 6px;
+    border-radius: 7px;
+    background-color: transparent;
+}}
+QCheckBox:hover {{
+    background-color: {c["bg_surface_alt"]};
+}}
+QCheckBox:disabled {{
+    color: {c["text_disabled"]};
+}}
+QSplitter::handle {{
+    background-color: {c["border_subtle"]};
+}}
+QSplitter::handle:horizontal {{
+    width: 4px;
+}}
+QSplitter::handle:vertical {{
+    height: 4px;
+}}
+QSplitter::handle:hover {{
+    background-color: {c["copper"]};
+}}
+QToolTip {{
+    background-color: #1c2231;
+    color: {c["text_primary"]};
+    border: 1px solid {c["copper_border"]};
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+}}
+QMessageBox {{
+    background-color: {c["bg_app"]};
+    color: {c["text_primary"]};
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 4px 1px 4px 1px;
+}}
+QScrollBar::handle:vertical {{
+    background: #313a50;
+    border-radius: 4px;
+    min-height: 30px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {c["copper"]};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 8px;
+    margin: 1px 4px 1px 4px;
+}}
+QScrollBar::handle:horizontal {{
+    background: #313a50;
+    border-radius: 4px;
+    min-width: 30px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {c["copper"]};
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0;
+}}
+QTableView, QTableWidget, QListWidget {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 10px;
+    color: {c["text_primary"]};
+    gridline-color: {c["border_subtle"]};
+    selection-background-color: {c["bg_selected"]};
+    alternate-background-color: #161b26;
+}}
+QHeaderView::section {{
+    background-color: {c["bg_surface_alt"]};
+    color: {c["copper_soft"]};
+    border: none;
+    border-bottom: 1px solid {c["border"]};
+    padding: 8px 10px;
+    font-weight: 700;
+    font-size: 11px;
+}}
+QTabWidget::pane {{
+    border: 1px solid {c["border"]};
+    background-color: {c["bg_surface"]};
+    border-radius: 12px;
+}}
+QTabBar::tab {{
+    background-color: {c["bg_input"]};
+    color: {c["text_secondary"]};
+    padding: 7px 15px;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    margin-right: 4px;
+    font-weight: 600;
+}}
+QTabBar::tab:hover {{
+    color: {c["text_primary"]};
+    background-color: {c["bg_surface_alt"]};
+}}
+QTabBar::tab:selected {{
+    background-color: {c["bg_surface"]};
+    color: {c["text_primary"]};
+    border-bottom: 2px solid {c["copper"]};
+}}
+QProgressBar {{
+    background-color: {c["border_subtle"]};
+    border: none;
+    border-radius: 2px;
+    height: 3px;
+}}
+QProgressBar::chunk {{
+    background-color: {c["copper"]};
+    border-radius: 2px;
+}}
+QMenu {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border_strong"]};
+    border-radius: 12px;
+    color: {c["text_primary"]};
+    padding: 6px;
+}}
+QMenu::item {{
+    padding: 7px 14px;
+    border-radius: 7px;
+}}
+QMenu::item:selected {{
+    background-color: {c["bg_hover"]};
+}}
+"""
+
+
+# --- Lazy-safe Qt imports for shared animations & UX widgets ---
+try:
+    from PySide6.QtCore import (
+        QEasingCurve,
+        QEvent,
+        QPoint,
+        QPointF,
+        QPropertyAnimation,
+        Qt,
+        QTimer,
+        Signal,
+    )
+    from PySide6.QtGui import QColor, QFont, QPainter, QPalette
+    from PySide6.QtWidgets import (
+        QApplication,
+        QFrame,
+        QGraphicsOpacityEffect,
+        QHBoxLayout,
+        QLabel,
+        QProgressBar,
+        QPushButton,
+        QSizePolicy,
+        QStackedWidget,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    _QT_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    _QT_AVAILABLE = False
+
+
+if _QT_AVAILABLE:
+
+    _FONT_CACHE: dict[tuple[str, int, int], QFont] = {}
+
+    def get_cached_font(family: str, size: int, weight: int | None = None) -> QFont:
+        """Return a cached QFont instance to avoid per-frame allocations in paint()/delegates."""
+        w_val = int(QFont.Normal if weight is None else weight)
+        key = (family, int(size), w_val)
+        f = _FONT_CACHE.get(key)
+        if f is None:
+            f = QFont(family, int(size), w_val)
+            _FONT_CACHE[key] = f
+        return f
+
+    def apply_dark_palette(app: QApplication) -> None:
+        """Apply the cohesive dark Fusion palette so Windows light theme never bleeds through."""
+        if app.property("_sz_dark_applied"):
+            return
+        app.setProperty("_sz_dark_applied", True)
+        app.setStyle("Fusion")
+        c = UI_COLORS
+        pal = QPalette()
+        pal.setColor(QPalette.Window, QColor(c["bg_app"]))
+        pal.setColor(QPalette.WindowText, QColor(c["text_primary"]))
+        pal.setColor(QPalette.Base, QColor(c["bg_input"]))
+        pal.setColor(QPalette.AlternateBase, QColor(c["bg_surface_alt"]))
+        pal.setColor(QPalette.ToolTipBase, QColor("#1c2231"))
+        pal.setColor(QPalette.ToolTipText, QColor(c["text_primary"]))
+        pal.setColor(QPalette.Text, QColor(c["text_primary"]))
+        pal.setColor(QPalette.Button, QColor(c["bg_surface_alt"]))
+        pal.setColor(QPalette.ButtonText, QColor(c["text_primary"]))
+        pal.setColor(QPalette.BrightText, QColor("#ffffff"))
+        pal.setColor(QPalette.Link, QColor(c["copper_soft"]))
+        pal.setColor(QPalette.Highlight, QColor(c["copper"]))
+        pal.setColor(QPalette.HighlightedText, QColor(c["bg_app"]))
+        pal.setColor(QPalette.PlaceholderText, QColor(c["text_muted"]))
+        pal.setColor(QPalette.Disabled, QPalette.Text, QColor(c["text_disabled"]))
+        pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(c["text_disabled"]))
+        app.setPalette(pal)
+
+    def _animations_disabled_for(widget: QWidget | None) -> bool:
+        """Return True when animations should skip straight to the end state (offscreen or hidden)."""
+        if widget is None:
+            return True
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return True
+        try:
+            win = widget.window()
+            if win is not None and not win.isVisible():
+                return True
+        except RuntimeError:
+            return True
+        return False
+
+    def _has_ancestor_graphics_effect(widget: QWidget) -> bool:
+        """Avoid nested QGraphicsOpacityEffect paint glitches in Qt."""
+        cur = widget.parentWidget()
+        while cur is not None:
+            if cur.graphicsEffect() is not None:
+                return True
+            cur = cur.parentWidget()
+        return False
+
+    def fade_in_widget(
+        widget: QWidget | None,
+        *,
+        duration_ms: int = UI_ANIM_MS["fast"],
+        start_opacity: float = 0.0,
+        cleanup: bool = True,
+    ) -> QPropertyAnimation | None:
+        """Safely fade in a widget with OutCubic easing and clean up its QGraphicsOpacityEffect."""
+        if widget is None or _animations_disabled_for(widget) or not widget.isVisible():
+            return None
+        if _has_ancestor_graphics_effect(widget):
+            return None
+
+        prev = getattr(widget, "_sz_fade_anim", None)
+        if prev is not None:
+            try:
+                prev.stop()
+            except RuntimeError:
+                pass
+
+        eff = QGraphicsOpacityEffect(widget)
+        clamped_start = max(0.0, min(0.99, float(start_opacity)))
+        eff.setOpacity(clamped_start)
+        widget.setGraphicsEffect(eff)
+
+        anim = QPropertyAnimation(eff, b"opacity", widget)
+        anim.setDuration(max(60, int(duration_ms)))
+        anim.setStartValue(clamped_start)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def _on_done() -> None:
+            try:
+                if cleanup and widget.graphicsEffect() is eff:
+                    widget.setGraphicsEffect(None)
+                if getattr(widget, "_sz_fade_anim", None) is anim:
+                    widget._sz_fade_anim = None  # type: ignore[attr-defined]
+            except RuntimeError:
+                pass
+
+        anim.finished.connect(_on_done)
+        widget._sz_fade_anim = anim  # type: ignore[attr-defined]
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
+        return anim
+
+    def animate_height_reveal(
+        widget: QWidget,
+        show: bool,
+        *,
+        target_height: int | None = None,
+        duration_ms: int = UI_ANIM_MS["normal"],
+        on_finished: Callable[[], None] | None = None,
+    ) -> None:
+        """Smoothly expand or collapse a widget by animating maximumHeight (no opacity glitches)."""
+        prev = getattr(widget, "_sz_height_anim", None)
+        if prev is not None:
+            try:
+                prev.stop()
+            except RuntimeError:
+                pass
+            widget._sz_height_anim = None  # type: ignore[attr-defined]
+
+        if _animations_disabled_for(widget):
+            if show:
+                widget.setMaximumHeight(16777215)
+                widget.setVisible(True)
+            else:
+                widget.setVisible(False)
+                widget.setMaximumHeight(16777215)
+            if on_finished is not None:
+                on_finished()
+            return
+
+        if show:
+            widget.setMaximumHeight(16777215)
+            widget.setVisible(True)
+            hint_h = target_height if target_height is not None else max(1, widget.sizeHint().height())
+            widget.setMaximumHeight(0)
+            anim = QPropertyAnimation(widget, b"maximumHeight", widget)
+            anim.setDuration(max(80, int(duration_ms)))
+            anim.setStartValue(0)
+            anim.setEndValue(hint_h)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+
+            def _after_open() -> None:
+                try:
+                    widget.setMaximumHeight(16777215)
+                    widget._sz_height_anim = None  # type: ignore[attr-defined]
+                except RuntimeError:
+                    pass
+                if on_finished is not None:
+                    on_finished()
+
+            anim.finished.connect(_after_open)
+            widget._sz_height_anim = anim  # type: ignore[attr-defined]
+            anim.start(QPropertyAnimation.DeleteWhenStopped)
+        else:
+            start_h = max(0, widget.height())
+            if start_h <= 1:
+                widget.setVisible(False)
+                if on_finished is not None:
+                    on_finished()
+                return
+            anim = QPropertyAnimation(widget, b"maximumHeight", widget)
+            anim.setDuration(max(80, int(duration_ms)))
+            anim.setStartValue(start_h)
+            anim.setEndValue(0)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+
+            def _after_close() -> None:
+                try:
+                    widget.setVisible(False)
+                    widget.setMaximumHeight(16777215)
+                    widget._sz_height_anim = None  # type: ignore[attr-defined]
+                except RuntimeError:
+                    pass
+                if on_finished is not None:
+                    on_finished()
+
+            anim.finished.connect(_after_close)
+            widget._sz_height_anim = anim  # type: ignore[attr-defined]
+            anim.start(QPropertyAnimation.DeleteWhenStopped)
+
+    class AnimatedStackedWidget(QStackedWidget):
+        """Drop-in QStackedWidget with a fast, silky-soft fade settle on page switches."""
+
+        def __init__(
+            self,
+            parent: QWidget | None = None,
+            *,
+            duration_ms: int = 150,
+            start_opacity: float = 0.86,
+        ) -> None:
+            super().__init__(parent)
+            self._duration_ms = max(60, int(duration_ms))
+            self._start_opacity = max(0.0, min(0.98, float(start_opacity)))
+            self._transition_enabled = True
+
+        def set_transition_enabled(self, enabled: bool) -> None:
+            self._transition_enabled = bool(enabled)
+
+        def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+            prev = self.currentIndex()
+            super().setCurrentIndex(index)
+            if self._transition_enabled and index != prev:
+                fade_in_widget(
+                    self.currentWidget(),
+                    duration_ms=self._duration_ms,
+                    start_opacity=self._start_opacity,
+                    cleanup=True,
+                )
+
+        def setCurrentWidget(self, widget: QWidget) -> None:  # noqa: N802
+            idx = self.indexOf(widget)
+            if idx >= 0:
+                self.setCurrentIndex(idx)
+            else:
+                super().setCurrentWidget(widget)
+
+    class AnimatedProgressBar(QProgressBar):
+        """QProgressBar with smooth 160ms OutCubic value interpolation."""
+
+        def __init__(self, parent: QWidget | None = None, *, duration_ms: int = UI_ANIM_MS["progress"]) -> None:
+            super().__init__(parent)
+            self._anim_duration = max(60, int(duration_ms))
+            self._val_anim: QPropertyAnimation | None = None
+
+        def set_value_smooth(self, value: int) -> None:
+            clamped = max(self.minimum(), min(self.maximum(), int(value)))
+            if _animations_disabled_for(self) or abs(clamped - self.value()) <= 1:
+                self.setValue(clamped)
+                return
+            if self._val_anim is not None:
+                try:
+                    self._val_anim.stop()
+                except RuntimeError:
+                    pass
+            anim = QPropertyAnimation(self, b"value", self)
+            anim.setDuration(self._anim_duration)
+            anim.setStartValue(self.value())
+            anim.setEndValue(clamped)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            self._val_anim = anim
+            anim.start(QPropertyAnimation.DeleteWhenStopped)
+
+    class StatusPulseDot(QWidget):
+        """Lightweight animated status dot (idle / running / paused / error) using QPainter."""
+
+        def __init__(self, parent: QWidget | None = None, *, size: int = 12) -> None:
+            super().__init__(parent)
+            self._size = max(8, int(size))
+            self.setFixedSize(self._size + 6, self._size + 6)
+            self._state = "idle"
+            self._phase = 0.0
+            self._timer = QTimer(self)
+            self._timer.setTimerType(Qt.CoarseTimer)
+            self._timer.setInterval(120)
+            self._timer.timeout.connect(self._tick)
+
+        def set_state(self, state: str) -> None:
+            """Set state to 'idle', 'running', 'paused', or 'error'."""
+            if state not in ("idle", "running", "paused", "error"):
+                state = "idle"
+            if self._state == state:
+                return
+            self._state = state
+            self._phase = 0.0
+            should_pulse = state in ("running", "paused") and not _animations_disabled_for(self)
+            if should_pulse and self.isVisible():
+                if not self._timer.isActive():
+                    self._timer.start()
+            else:
+                self._timer.stop()
+            self.update()
+
+        def state(self) -> str:
+            return self._state
+
+        def showEvent(self, event) -> None:  # noqa: N802
+            super().showEvent(event)
+            if self._state in ("running", "paused") and not _animations_disabled_for(self):
+                if not self._timer.isActive():
+                    self._timer.start()
+
+        def hideEvent(self, event) -> None:  # noqa: N802
+            super().hideEvent(event)
+            self._timer.stop()
+
+        def _tick(self) -> None:
+            if not self.isVisible() or self._state not in ("running", "paused"):
+                self._timer.stop()
+                return
+            self._phase = (self._phase + 0.14) % (2.0 * math.pi)
+            self.update()
+
+        def paintEvent(self, _event) -> None:  # noqa: N802
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            core_r = self._size * 0.34
+
+            if self._state == "running":
+                base = QColor(UI_COLORS["green_soft"])
+            elif self._state == "paused":
+                base = QColor(UI_COLORS["amber_soft"])
+            elif self._state == "error":
+                base = QColor(UI_COLORS["red_soft"])
+            else:
+                base = QColor(UI_COLORS["text_muted"])
+
+            if self._state in ("running", "paused"):
+                pulse = 0.5 + 0.5 * math.sin(self._phase)
+                halo = QColor(base)
+                halo.setAlpha(int(35 + 70 * pulse))
+                p.setBrush(halo)
+                halo_r = core_r + 2.2 + 2.0 * pulse
+                p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+
+            p.setBrush(base)
+            p.drawEllipse(QPointF(cx, cy), core_r, core_r)
+            p.end()
+
+    class CollapsibleSection(QWidget):
+        """Progressive-disclosure container with smooth OutCubic expand/collapse animation."""
+
+        toggled = Signal(bool)
+
+        def __init__(
+            self,
+            title: str,
+            *,
+            subtitle: str = "",
+            expanded: bool = False,
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self._title = title
+            self._subtitle = subtitle
+            self._badge = ""
+            self._expanded = bool(expanded)
+
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.setSpacing(6)
+
+            self._header_btn = QPushButton()
+            self._header_btn.setObjectName("collapsibleHeader")
+            self._header_btn.setCursor(Qt.PointingHandCursor)
+            self._header_btn.clicked.connect(self.toggle)
+            outer.addWidget(self._header_btn)
+
+            self._body = QFrame()
+            self._body.setObjectName("panelFrame")
+            self.content_layout = QVBoxLayout(self._body)
+            self.content_layout.setContentsMargins(12, 10, 12, 10)
+            self.content_layout.setSpacing(8)
+            outer.addWidget(self._body)
+
+            self._body.setVisible(self._expanded)
+            self._refresh_header_text()
+
+        def _refresh_header_text(self) -> None:
+            arrow = "▾" if self._expanded else "▸"
+            parts = [f"{arrow}  {self._title}"]
+            if self._badge:
+                parts.append(f"[{self._badge}]")
+            if self._subtitle:
+                parts.append(f"— {self._subtitle}")
+            self._header_btn.setText("  ".join(parts))
+
+        def set_badge(self, badge: str) -> None:
+            self._badge = badge
+            self._refresh_header_text()
+
+        def is_expanded(self) -> bool:
+            return self._expanded
+
+        def toggle(self) -> None:
+            self.set_expanded(not self._expanded, animate=True)
+
+        def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
+            want = bool(expanded)
+            if want == self._expanded and self._body.isVisible() == want:
+                return
+            self._expanded = want
+            self._refresh_header_text()
+            if animate:
+                animate_height_reveal(self._body, want, duration_ms=UI_ANIM_MS["normal"])
+            else:
+                self._body.setMaximumHeight(16777215)
+                self._body.setVisible(want)
+            self.toggled.emit(want)
+
+    class SectionHeader(QWidget):
+        """Clean section heading with plain-Russian title, optional subtitle, and right action slot."""
+
+        def __init__(
+            self,
+            title: str,
+            subtitle: str = "",
+            *,
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self.setObjectName("sectionHeader")
+            self.setStyleSheet("QWidget#sectionHeader { background: transparent; }")
+            row = QHBoxLayout(self)
+            row.setContentsMargins(0, 2, 0, 2)
+            row.setSpacing(10)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(2)
+
+            self._title_lbl = QLabel(title)
+            self._title_lbl.setStyleSheet(
+                f"font-size: 13px; font-weight: 700; color: {UI_COLORS['text_primary']};"
+            )
+            text_col.addWidget(self._title_lbl)
+
+            self._sub_lbl = QLabel(subtitle)
+            self._sub_lbl.setWordWrap(True)
+            self._sub_lbl.setStyleSheet(f"font-size: 11px; color: {UI_COLORS['text_secondary']};")
+            self._sub_lbl.setVisible(bool(subtitle))
+            text_col.addWidget(self._sub_lbl)
+
+            row.addLayout(text_col, 1)
+            self._actions_lay = QHBoxLayout()
+            self._actions_lay.setContentsMargins(0, 0, 0, 0)
+            self._actions_lay.setSpacing(6)
+            row.addLayout(self._actions_lay)
+
+        def set_title(self, title: str) -> None:
+            self._title_lbl.setText(title)
+
+        def set_subtitle(self, subtitle: str) -> None:
+            self._sub_lbl.setText(subtitle)
+            self._sub_lbl.setVisible(bool(subtitle))
+
+        def add_action(self, widget: QWidget) -> None:
+            self._actions_lay.addWidget(widget)
+
+    class InfoBanner(QFrame):
+        """Dismissible, plain-Russian inline guidance banner with smooth hide animation."""
+
+        dismissed = Signal()
+
+        def __init__(
+            self,
+            text: str,
+            *,
+            kind: str = "info",
+            title: str = "",
+            dismissible: bool = True,
+            action_text: str = "",
+            on_action: Callable[[], None] | None = None,
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self.setObjectName("infoBanner")
+            self.setProperty("kind", kind)
+
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(12, 8, 10, 8)
+            lay.setSpacing(10)
+
+            icon_map = {"info": "💡", "tip": "✨", "warning": "⚠️"}
+            self._icon_lbl = QLabel(icon_map.get(kind, "💡"))
+            self._icon_lbl.setStyleSheet("font-size: 14px; background: transparent;")
+            self._icon_lbl.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+            lay.addWidget(self._icon_lbl, 0, Qt.AlignTop)
+
+            text_box = QVBoxLayout()
+            text_box.setContentsMargins(0, 0, 0, 0)
+            text_box.setSpacing(2)
+
+            self._title_lbl = QLabel(title)
+            self._title_lbl.setStyleSheet(
+                f"font-size: 12px; font-weight: 700; color: {UI_COLORS['text_primary']}; background: transparent;"
+            )
+            self._title_lbl.setVisible(bool(title))
+            text_box.addWidget(self._title_lbl)
+
+            self._text_lbl = QLabel(text)
+            self._text_lbl.setWordWrap(True)
+            self._text_lbl.setStyleSheet(
+                f"font-size: 12px; color: {UI_COLORS['text_secondary']}; background: transparent;"
+            )
+            text_box.addWidget(self._text_lbl)
+            lay.addLayout(text_box, 1)
+
+            if action_text:
+                self._action_btn = QPushButton(action_text)
+                self._action_btn.setObjectName("pillBtn")
+                self._action_btn.setCursor(Qt.PointingHandCursor)
+                if on_action is not None:
+                    self._action_btn.clicked.connect(on_action)
+                lay.addWidget(self._action_btn, 0, Qt.AlignVCenter)
+            else:
+                self._action_btn = None
+
+            if dismissible:
+                close_btn = QPushButton("✕")
+                close_btn.setObjectName("ghostBtn")
+                close_btn.setFixedSize(24, 24)
+                close_btn.setCursor(Qt.PointingHandCursor)
+                close_btn.setToolTip("Скрыть подсказку")
+                close_btn.clicked.connect(lambda: self.dismiss(animate=True))
+                lay.addWidget(close_btn, 0, Qt.AlignTop)
+
+        def set_text(self, text: str) -> None:
+            self._text_lbl.setText(text)
+
+        def dismiss(self, *, animate: bool = True) -> None:
+            if animate:
+                animate_height_reveal(self, False, duration_ms=160, on_finished=self.dismissed.emit)
+            else:
+                self.setVisible(False)
+                self.dismissed.emit()
+
+    class EmptyStateCard(QFrame):
+        """Friendly centered empty-state card guiding the user on what to do next."""
+
+        def __init__(
+            self,
+            icon_text: str,
+            title: str,
+            description: str,
+            *,
+            action_text: str = "",
+            on_action: Callable[[], None] | None = None,
+            secondary_text: str = "",
+            on_secondary: Callable[[], None] | None = None,
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self.setObjectName("emptyCard")
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(36, 30, 36, 30)
+            lay.setSpacing(10)
+
+            self._icon_lbl = QLabel(icon_text)
+            self._icon_lbl.setAlignment(Qt.AlignCenter)
+            self._icon_lbl.setFixedSize(52, 52)
+            self._icon_lbl.setStyleSheet(
+                f"font-size: 24px; background-color: {UI_COLORS['bg_surface_alt']};"
+                f"border: 1px solid {UI_COLORS['border_strong']}; border-radius: 26px;"
+            )
+            lay.addWidget(self._icon_lbl, 0, Qt.AlignHCenter)
+
+            self._title_lbl = QLabel(title)
+            self._title_lbl.setAlignment(Qt.AlignCenter)
+            self._title_lbl.setWordWrap(True)
+            self._title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+            self._title_lbl.setStyleSheet(
+                f"font-size: 15px; font-weight: 700; color: {UI_COLORS['text_primary']}; background: transparent;"
+            )
+            lay.addWidget(self._title_lbl)
+
+            self._desc_lbl = QLabel(description)
+            self._desc_lbl.setAlignment(Qt.AlignCenter)
+            self._desc_lbl.setWordWrap(True)
+            self._desc_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+            self._desc_lbl.setStyleSheet(
+                f"font-size: 12px; color: {UI_COLORS['text_secondary']}; background: transparent; padding: 0 24px;"
+            )
+            lay.addWidget(self._desc_lbl)
+
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(10)
+            btn_row.setAlignment(Qt.AlignCenter)
+
+            self._primary_btn = QPushButton(action_text)
+            self._primary_btn.setObjectName("accentBtn")
+            self._primary_btn.setCursor(Qt.PointingHandCursor)
+            self._primary_btn.setVisible(bool(action_text))
+            if on_action is not None:
+                self._primary_btn.clicked.connect(on_action)
+            btn_row.addWidget(self._primary_btn)
+
+            self._secondary_btn = QPushButton(secondary_text)
+            self._secondary_btn.setCursor(Qt.PointingHandCursor)
+            self._secondary_btn.setVisible(bool(secondary_text))
+            if on_secondary is not None:
+                self._secondary_btn.clicked.connect(on_secondary)
+            btn_row.addWidget(self._secondary_btn)
+
+            lay.addSpacing(6)
+            lay.addLayout(btn_row)
+
+        def set_content(
+            self,
+            *,
+            icon_text: str | None = None,
+            title: str | None = None,
+            description: str | None = None,
+            action_text: str | None = None,
+            secondary_text: str | None = None,
+        ) -> None:
+            if icon_text is not None:
+                self._icon_lbl.setText(icon_text)
+            if title is not None:
+                self._title_lbl.setText(title)
+            if description is not None:
+                self._desc_lbl.setText(description)
+            if action_text is not None:
+                self._primary_btn.setText(action_text)
+                self._primary_btn.setVisible(bool(action_text))
+            if secondary_text is not None:
+                self._secondary_btn.setText(secondary_text)
+                self._secondary_btn.setVisible(bool(secondary_text))
+
+    class PresetPillBar(QWidget):
+        """Row of quick-preset pill buttons with tooltips and single-active highlight."""
+
+        preset_selected = Signal(str)
+
+        def __init__(
+            self,
+            presets: list[tuple[str, str, str]],
+            *,
+            label: str = "",
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self.setObjectName("presetPillBar")
+            self.setStyleSheet("QWidget#presetPillBar { background: transparent; }")
+            self._buttons: dict[str, QPushButton] = {}
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(6)
+
+            if label:
+                lbl = QLabel(label)
+                lbl.setStyleSheet(
+                    f"font-size: 11px; font-weight: 700; color: {UI_COLORS['text_muted']}; background: transparent;"
+                )
+                lay.addWidget(lbl)
+
+            for key, text, tip in presets:
+                btn = QPushButton(text)
+                btn.setObjectName("pillBtn")
+                btn.setCheckable(True)
+                btn.setCursor(Qt.PointingHandCursor)
+                if tip:
+                    btn.setToolTip(tip)
+                btn.clicked.connect(lambda _c=False, k=key: self._on_clicked(k))
+                lay.addWidget(btn)
+                self._buttons[key] = btn
+
+        def _on_clicked(self, key: str) -> None:
+            self.set_active(key)
+            self.preset_selected.emit(key)
+
+        def set_active(self, key: str | None) -> None:
+            for k, btn in self._buttons.items():
+                btn.setChecked(key is not None and k == key)
+
+        def buttons(self) -> dict[str, QPushButton]:
+            return self._buttons
+
+    class MetricPill(QFrame):
+        """Compact metric chip showing a plain label + bold tabular value."""
+
+        def __init__(
+            self,
+            label: str,
+            value: str = "—",
+            *,
+            accent: str = "",
+            tooltip: str = "",
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self.setObjectName("metricPill")
+            if tooltip:
+                self.setToolTip(tooltip)
+
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(9, 4, 9, 4)
+            lay.setSpacing(6)
+
+            self._lbl = QLabel(label)
+            self._lbl.setStyleSheet(
+                f"font-size: 11px; color: {UI_COLORS['text_secondary']}; background: transparent;"
+            )
+            lay.addWidget(self._lbl)
+
+            self._val = QLabel(value)
+            val_col = accent or UI_COLORS["text_primary"]
+            self._cur_accent = val_col
+            self._val.setStyleSheet(
+                f"font-family: Consolas, 'Segoe UI'; font-size: 12px; font-weight: 700;"
+                f"color: {val_col}; background: transparent;"
+            )
+            lay.addWidget(self._val)
+
+        def set_value(self, value: str, *, accent: str | None = None) -> None:
+            if self._val.text() != value:
+                self._val.setText(value)
+            if accent is not None and accent != self._cur_accent:
+                self._cur_accent = accent
+                self._val.setStyleSheet(
+                    f"font-family: Consolas, 'Segoe UI'; font-size: 12px; font-weight: 700;"
+                    f"color: {accent}; background: transparent;"
+                )
+
+    class ToastOverlay(QFrame):
+        """Floating slide+fade toast notification overlay anchored inside a parent window."""
+
+        def __init__(self, parent: QWidget) -> None:
+            super().__init__(parent)
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self.setVisible(False)
+            self._pos_anim: QPropertyAnimation | None = None
+            self._fade_anim: QPropertyAnimation | None = None
+            self._eff: QGraphicsOpacityEffect | None = None
+            self._last_kind: str | None = None
+
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(14, 9, 14, 9)
+            lay.setSpacing(8)
+
+            self._icon = QLabel("✓")
+            self._icon.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
+            lay.addWidget(self._icon)
+
+            self._text = QLabel("")
+            self._text.setStyleSheet(
+                f"font-size: 12px; font-weight: 600; color: {UI_COLORS['text_primary']}; background: transparent;"
+            )
+            lay.addWidget(self._text)
+
+            self._hide_timer = QTimer(self)
+            self._hide_timer.setSingleShot(True)
+            self._hide_timer.timeout.connect(self._fade_out)
+
+            if parent is not None:
+                parent.installEventFilter(self)
+
+        def eventFilter(self, watched, event) -> bool:  # noqa: N802
+            if watched is self.parentWidget() and event.type() == QEvent.Resize and self.isVisible():
+                self._reposition()
+            return super().eventFilter(watched, event)
+
+        def _reposition(self) -> QPoint:
+            parent = self.parentWidget()
+            if parent is None:
+                return QPoint(0, 0)
+            self.adjustSize()
+            x = max(16, parent.width() - self.width() - 20)
+            y = max(16, parent.height() - self.height() - 48)
+            pt = QPoint(x, y)
+            self.move(pt)
+            return pt
+
+        def _stop_anims(self) -> None:
+            for attr in ("_pos_anim", "_fade_anim"):
+                anim = getattr(self, attr, None)
+                if anim is not None:
+                    try:
+                        anim.stop()
+                    except RuntimeError:
+                        pass
+                    setattr(self, attr, None)
+
+        def show_message(self, text: str, *, kind: str = "info", duration_ms: int = 2400) -> None:
+            palette = {
+                "success": ("✓", UI_COLORS["green_soft"], "#14261f", "rgba(130, 209, 168, 0.45)"),
+                "warning": ("⚠", UI_COLORS["copper_soft"], "#252116", "rgba(232, 203, 146, 0.48)"),
+                "error": ("✕", UI_COLORS["red_soft"], "#28191a", "rgba(234, 146, 146, 0.50)"),
+                "info": ("ℹ", UI_COLORS["blue_soft"], "#152326", "rgba(142, 197, 210, 0.44)"),
+            }
+            ico, fg, bg, bd = palette.get(kind, palette["info"])
+            if kind != self._last_kind:
+                self._last_kind = kind
+                self.setStyleSheet(
+                    f"QFrame {{ background-color: {bg}; border: 1px solid {bd}; border-radius: 10px; }}"
+                )
+                self._icon.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {fg}; background: transparent;")
+            self._icon.setText(ico)
+            self._text.setText(text)
+
+            self._hide_timer.stop()
+            self._stop_anims()
+            target_pt = self._reposition()
+            self.raise_()
+            self.setVisible(True)
+
+            if _animations_disabled_for(self):
+                self.setGraphicsEffect(None)
+                self._hide_timer.start(max(400, int(duration_ms)))
+                return
+
+            eff = QGraphicsOpacityEffect(self)
+            eff.setOpacity(0.0)
+            self.setGraphicsEffect(eff)
+            self._eff = eff
+
+            start_pt = QPoint(target_pt.x(), target_pt.y() + 14)
+            self.move(start_pt)
+
+            p_anim = QPropertyAnimation(self, b"pos", self)
+            p_anim.setDuration(UI_ANIM_MS["toast"])
+            p_anim.setStartValue(start_pt)
+            p_anim.setEndValue(target_pt)
+            p_anim.setEasingCurve(QEasingCurve.OutQuart)
+            self._pos_anim = p_anim
+
+            f_anim = QPropertyAnimation(eff, b"opacity", self)
+            f_anim.setDuration(UI_ANIM_MS["toast"])
+            f_anim.setStartValue(0.0)
+            f_anim.setEndValue(1.0)
+            f_anim.setEasingCurve(QEasingCurve.OutCubic)
+            self._fade_anim = f_anim
+
+            p_anim.start(QPropertyAnimation.DeleteWhenStopped)
+            f_anim.start(QPropertyAnimation.DeleteWhenStopped)
+            self._hide_timer.start(max(600, int(duration_ms)))
+
+        def _fade_out(self) -> None:
+            if not self.isVisible():
+                return
+            if _animations_disabled_for(self):
+                self.setVisible(False)
+                self.setGraphicsEffect(None)
+                return
+            self._stop_anims()
+            eff = self._eff if self.graphicsEffect() is self._eff else QGraphicsOpacityEffect(self)
+            self.setGraphicsEffect(eff)
+            self._eff = eff
+
+            f_anim = QPropertyAnimation(eff, b"opacity", self)
+            f_anim.setDuration(180)
+            f_anim.setStartValue(eff.opacity())
+            f_anim.setEndValue(0.0)
+            f_anim.setEasingCurve(QEasingCurve.OutCubic)
+
+            def _done() -> None:
+                try:
+                    self.setVisible(False)
+                    self.setGraphicsEffect(None)
+                except RuntimeError:
+                    pass
+
+            f_anim.finished.connect(_done)
+            self._fade_anim = f_anim
+            f_anim.start(QPropertyAnimation.DeleteWhenStopped)
+
+    def show_toast(parent: QWidget | None, text: str, *, kind: str = "info", duration_ms: int = 2400) -> None:
+        """Show a smooth floating toast notification anchored inside the top-level window of parent."""
+        if parent is None:
+            return
+        win = parent.window() or parent
+        overlay = getattr(win, "_sz_toast_overlay", None)
+        if overlay is None:
+            overlay = ToastOverlay(win)
+            win._sz_toast_overlay = overlay  # type: ignore[attr-defined]
+        overlay.show_message(text, kind=kind, duration_ms=duration_ms)

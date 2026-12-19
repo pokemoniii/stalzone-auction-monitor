@@ -395,6 +395,19 @@ def _wiki_raw_to_loot_items(raw_items: list[dict]) -> list[LootItemInfo]:
     return out
 
 
+_LOOT_ITEM_FIELDS = frozenset(LootItemInfo.__dataclass_fields__.keys())
+
+
+def _safe_loot_item_from_dict(row: dict) -> LootItemInfo | None:
+    try:
+        filtered = {k: v for k, v in row.items() if k in _LOOT_ITEM_FIELDS}
+        if not filtered.get("item_id"):
+            return None
+        return LootItemInfo(**filtered)
+    except Exception:
+        return None
+
+
 def fetch_or_load_wiki_loot(
     cache_path: str | Path,
     *,
@@ -408,7 +421,13 @@ def fetch_or_load_wiki_loot(
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(raw, list) and raw:
-                    return [LootItemInfo(**row) for row in raw if isinstance(row, dict)]
+                    loaded = [
+                        it
+                        for row in raw
+                        if isinstance(row, dict) and (it := _safe_loot_item_from_dict(row)) is not None
+                    ]
+                    if loaded:
+                        return loaded
             except Exception:
                 pass
 
@@ -428,7 +447,11 @@ def fetch_or_load_wiki_loot(
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, list):
-                return [LootItemInfo(**row) for row in raw if isinstance(row, dict)]
+                return [
+                    it
+                    for row in raw
+                    if isinstance(row, dict) and (it := _safe_loot_item_from_dict(row)) is not None
+                ]
         except Exception:
             pass
     return []
@@ -443,11 +466,13 @@ class LootCatalog:
         self.by_id: dict[str, LootItemInfo] = {it.item_id: it for it in self.items}
         self._norm_ru: dict[str, LootItemInfo] = {}
         self._norm_en: dict[str, LootItemInfo] = {}
+        self._match_cache: list[tuple[LootItemInfo, tuple[tuple[str, frozenset[str]], ...]]] = []
         self._rebuild_name_maps()
 
     def _rebuild_name_maps(self) -> None:
         self._norm_ru.clear()
         self._norm_en.clear()
+        self._match_cache.clear()
         for it in self.items:
             n_ru = _normalize_name(it.name_ru)
             n_en = _normalize_name(it.name_en)
@@ -455,6 +480,13 @@ class LootCatalog:
                 self._norm_ru[n_ru] = it
             if n_en and n_en not in self._norm_en:
                 self._norm_en[n_en] = it
+            cands: list[tuple[str, frozenset[str]]] = []
+            if n_ru:
+                cands.append((n_ru, frozenset(n_ru.split())))
+            if n_en and n_en != n_ru:
+                cands.append((n_en, frozenset(n_en.split())))
+            if cands:
+                self._match_cache.append((it, tuple(cands)))
 
     def has_category(self, cat: str) -> bool:
         with self._lock:
@@ -551,7 +583,13 @@ class LootCatalog:
                 try:
                     raw_w = json.loads(src_wiki.read_text(encoding="utf-8"))
                     if isinstance(raw_w, list):
-                        cat.merge_items([LootItemInfo(**row) for row in raw_w if isinstance(row, dict)])
+                        cat.merge_items(
+                            [
+                                it
+                                for row in raw_w
+                                if isinstance(row, dict) and (it := _safe_loot_item_from_dict(row)) is not None
+                            ]
+                        )
                 except Exception:
                     pass
         cat.merge_items(list(BUILTIN_CUSTOM_LOOT))
@@ -593,25 +631,20 @@ class LootCatalog:
             exact = self._norm_ru.get(q_norm) or self._norm_en.get(q_norm)
             if exact is not None:
                 return exact, 1.0
-            snapshot = list(self.items)
+            match_snapshot = list(self._match_cache)
 
         best_item: LootItemInfo | None = None
         best_score = 0.0
-        q_tokens = set(q_norm.split())
+        q_tokens = frozenset(q_norm.split())
 
-        for it in snapshot:
-            ru_n = _normalize_name(it.name_ru)
-            en_n = _normalize_name(it.name_en)
+        for it, cands in match_snapshot:
             score = 0.0
-            for cand in (ru_n, en_n):
-                if not cand:
-                    continue
+            for cand, c_tokens in cands:
                 if q_norm in cand or cand in q_norm:
                     ratio = min(len(q_norm), len(cand)) / max(len(q_norm), len(cand))
                     score = max(score, 0.72 + 0.25 * ratio)
                 else:
                     seq = SequenceMatcher(None, q_norm, cand).ratio()
-                    c_tokens = set(cand.split())
                     tok = len(q_tokens & c_tokens) / max(1, len(q_tokens | c_tokens))
                     score = max(score, 0.65 * seq + 0.35 * tok)
             if score > best_score:
@@ -677,7 +710,17 @@ class VendorPriceCache:
             try:
                 raw_u = json.loads(self.user_path.read_text(encoding="utf-8"))
                 if isinstance(raw_u, dict):
-                    self._user_prices = {str(k): float(v) for k, v in raw_u.items() if v is not None}
+                    loaded_u: dict[str, float] = {}
+                    for k, v in raw_u.items():
+                        if v is None:
+                            continue
+                        try:
+                            fv = float(v)
+                        except (TypeError, ValueError):
+                            continue
+                        if fv > 0:
+                            loaded_u[str(k)] = fv
+                    self._user_prices = loaded_u
             except Exception:
                 self._user_prices = {}
 
@@ -751,9 +794,10 @@ class VendorPriceCache:
         """Return {item_id: (base_price, weight)} for all requested items, fetching uncached ones."""
         results: dict[str, tuple[float | None, float | None]] = {}
         missing: list[LootItemInfo] = []
+        missing_ids: set[str] = set()
 
         for it in items:
-            if it.item_id in results:
+            if it.item_id in results or it.item_id in missing_ids:
                 continue
             cached = self.get(it.item_id)
             if cached is not None and not (cached[0] is not None and cached[1] is None and it.data_path):
@@ -764,6 +808,7 @@ class VendorPriceCache:
                     continue
             if it.data_path:
                 missing.append(it)
+                missing_ids.add(it.item_id)
             else:
                 results[it.item_id] = cached if cached is not None else (None, None)
 
@@ -783,7 +828,7 @@ class VendorPriceCache:
                     sessions.append(s)
             return s
 
-        def _fetch_one(it: LootItemInfo) -> tuple[str, float | None, float | None]:
+        def _fetch_one(it: LootItemInfo) -> tuple[str, float | None, float | None, bool]:
             session = _get_sess()
             if it.data_path.startswith("wiki:"):
                 wiki_id = it.data_path[5:]
@@ -791,47 +836,66 @@ class VendorPriceCache:
                     resp = session.get(f"{STALZONE_WIKI_OTHER_URL}/{wiki_id}", timeout=8)
                     if resp.status_code == 200:
                         chunks = _NEXT_F_RE.findall(resp.text)
-                        b = "".join(
-                            json.loads('"' + ch + '"') for ch in chunks if not ch.startswith("error")
-                        )
+                        decoded: list[str] = []
+                        for ch in chunks:
+                            if ch.startswith("error"):
+                                continue
+                            try:
+                                decoded.append(json.loads('"' + ch + '"'))
+                            except Exception:
+                                continue
+                        b = "".join(decoded)
                         key = f'"id":"{wiki_id}","data":'
                         pos = b.find(key)
                         if pos != -1:
                             obj, _ = json.JSONDecoder().raw_decode(b, pos + len(key))
                             if isinstance(obj, dict):
                                 bp, wt = parse_item_json_metadata(obj)
-                                return it.item_id, bp, wt
+                                return it.item_id, bp, wt, True
+                        return it.item_id, None, None, True
+                    if resp.status_code == 404:
+                        return it.item_id, None, None, True
                 except Exception:
                     pass
-                return it.item_id, None, None
+                return it.item_id, None, None, False
 
             rel = it.data_path if it.data_path.startswith("/") else f"/{it.data_path}"
+            saw_404 = False
             for base_url in DB_BASE_URLS:
                 if stop_event is not None and stop_event.is_set():
-                    return it.item_id, None, None
+                    return it.item_id, None, None, False
                 try:
                     resp = session.get(f"{base_url}{rel}", timeout=6)
                     if resp.status_code == 200:
                         bp, wt = parse_item_json_metadata(resp.json())
-                        return it.item_id, bp, wt
+                        return it.item_id, bp, wt, True
+                    if resp.status_code == 404:
+                        saw_404 = True
                 except Exception:
                     continue
-            return it.item_id, None, None
+            return it.item_id, None, None, saw_404
 
+        pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vendor-dl")
+        cancelled = False
         try:
-            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="vendor-dl") as pool:
-                futs = [pool.submit(_fetch_one, it) for it in missing]
-                for fut in as_completed(futs):
-                    if stop_event is not None and stop_event.is_set():
-                        break
-                    item_id, bp, wt = fut.result()
+            futs = [pool.submit(_fetch_one, it) for it in missing]
+            for fut in as_completed(futs):
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+                try:
+                    item_id, bp, wt, ok = fut.result()
+                except Exception:
+                    continue
+                if ok:
                     self.set(item_id, bp, wt)
-                    known = KNOWN_FENCE_PRICES.get(item_id)
-                    u_price = self.get_user_price(item_id)
-                    eff_bp = u_price if u_price is not None else (bp if bp is not None else (known[0] if known else None))
-                    eff_wt = wt if wt is not None else (known[1] if known else None)
-                    results[item_id] = (eff_bp, eff_wt)
+                known = KNOWN_FENCE_PRICES.get(item_id)
+                u_price = self.get_user_price(item_id)
+                eff_bp = u_price if u_price is not None else (bp if bp is not None else (known[0] if known else None))
+                eff_wt = wt if wt is not None else (known[1] if known else None)
+                results[item_id] = (eff_bp, eff_wt)
         finally:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
             for s in sessions:
                 try:
                     s.close()

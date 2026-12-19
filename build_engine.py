@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -9,9 +10,12 @@ from pathlib import Path
 import threading
 import uuid
 
-from analyzer import _tier_key, atomic_write_json
+from analyzer import _tier_key, atomic_write_json, format_remaining_time
 from api_client import StalzoneApiClient
 from build_catalog import ArtifactDef, BuildCatalog
+
+
+ARMOR_UPGRADE_FACTOR = 0.022
 
 
 QUALITY_PERCENT_RANGES: dict[int, tuple[float, float]] = {
@@ -148,9 +152,13 @@ class ExtraStatBonus:
 
     @classmethod
     def from_dict(cls, data: dict) -> "ExtraStatBonus":
+        try:
+            val = float(data.get("value", 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
         return cls(
-            stat_key=str(data.get("stat_key", "health_bonus")),
-            value=float(data.get("value", 0.0)),
+            stat_key=str(data.get("stat_key", "health_bonus") or "health_bonus"),
+            value=val,
         )
 
 
@@ -173,12 +181,35 @@ class ArtifactSlot:
 
     @classmethod
     def from_dict(cls, data: dict) -> "ArtifactSlot":
+        try:
+            qlt = max(0, min(5, int(data.get("quality", 0))))
+        except (TypeError, ValueError):
+            qlt = 0
+        try:
+            pct = float(data.get("percent", 100.0))
+            if pct <= 0 or pct > 300.0:
+                pct = 100.0
+        except (TypeError, ValueError):
+            pct = 100.0
+        try:
+            upg = max(0, min(15, int(data.get("upgrade", 0))))
+        except (TypeError, ValueError):
+            upg = 0
+        extras: list[ExtraStatBonus] = []
+        raw_extras = data.get("extra_stats")
+        if isinstance(raw_extras, list):
+            for e in raw_extras:
+                if isinstance(e, dict):
+                    try:
+                        extras.append(ExtraStatBonus.from_dict(e))
+                    except Exception:
+                        continue
         return cls(
             item_id=str(data["item_id"]),
-            quality=max(0, min(5, int(data.get("quality", 0)))),
-            percent=float(data.get("percent", 100.0)),
-            upgrade=max(0, min(15, int(data.get("upgrade", 0)))),
-            extra_stats=[ExtraStatBonus.from_dict(e) for e in data.get("extra_stats", [])],
+            quality=qlt,
+            percent=pct,
+            upgrade=upg,
+            extra_stats=extras,
         )
 
 
@@ -205,23 +236,31 @@ class BuildConfig:
 
     @classmethod
     def from_dict(cls, data: dict) -> "BuildConfig":
-        raw_slots = data.get("slots") or []
+        raw_slots = data.get("slots") if isinstance(data.get("slots"), list) else []
         slots: list[ArtifactSlot | None] = []
         for s in raw_slots:
             if isinstance(s, dict) and s.get("item_id"):
-                slots.append(ArtifactSlot.from_dict(s))
+                try:
+                    slots.append(ArtifactSlot.from_dict(s))
+                except Exception:
+                    slots.append(None)
             else:
                 slots.append(None)
         if not slots:
             slots = [None] * 6
+        try:
+            armor_upg = max(0, min(15, int(data.get("armor_upgrade", 0))))
+        except (TypeError, ValueError):
+            armor_upg = 0
+        raw_buffs = data.get("buff_ids") if isinstance(data.get("buff_ids"), list) else []
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
             name=str(data.get("name") or "Сборка"),
             container_id=data.get("container_id") or None,
             slots=slots,
             armor_id=data.get("armor_id") or None,
-            armor_upgrade=max(0, min(15, int(data.get("armor_upgrade", 0)))),
-            buff_ids=[str(b) for b in (data.get("buff_ids") or [])],
+            armor_upgrade=armor_upg,
+            buff_ids=[str(b) for b in raw_buffs if b],
         )
 
 
@@ -472,12 +511,16 @@ def calculate_build_stats(build: BuildConfig, catalog: BuildCatalog) -> BuildSta
     armor = catalog.get_armor(build.armor_id)
     if armor is not None:
         total_weight += armor.weight
-        armor_scale = 1.0 + 0.022 * max(0, min(15, build.armor_upgrade))
+        armor_scale = 1.0 + ARMOR_UPGRADE_FACTOR * max(0, min(15, build.armor_upgrade))
         for k, v in armor.stats.items():
             eff_v = v * armor_scale if k in ARMOR_UPGRADE_SCALE_KEYS else v
             totals[k] = totals.get(k, 0.0) + eff_v
 
+    seen_buffs: set[str] = set()
     for buff_id in build.buff_ids:
+        if not buff_id or buff_id in seen_buffs:
+            continue
+        seen_buffs.add(buff_id)
         buff = catalog.get_buff(buff_id)
         if buff is None:
             continue
@@ -603,13 +646,51 @@ def fetch_build_artifact_prices(
 
     unique_ids = list(dict.fromkeys(slot.item_id for _idx, slot in active_slots))
     lots_by_item: dict[str, list[dict]] = {}
-    for item_id in unique_ids:
-        if stop_event is not None and stop_event.is_set():
-            break
-        resp = api.get_lots(region, item_id, limit=200, stop_event=stop_event)
-        lots_by_item[item_id] = list((resp or {}).get("lots") or [])
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    def _fetch_item_lots(item_id: str) -> tuple[str, list[dict]]:
+        all_lots: list[dict] = []
+        max_pages = 5
+        for page in range(max_pages):
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                if page == 0:
+                    resp = api.get_lots(region, item_id, limit=200, stop_event=stop_event)
+                else:
+                    resp = api.get_lots(region, item_id, limit=200, offset=page * 200, stop_event=stop_event)
+            except Exception:
+                break
+            if not isinstance(resp, dict):
+                break
+            page_lots = [lt for lt in (resp.get("lots") or []) if isinstance(lt, dict)]
+            all_lots.extend(page_lots)
+            try:
+                total = int(resp.get("total") or len(all_lots))
+            except (TypeError, ValueError):
+                total = len(all_lots)
+            if len(page_lots) < 200 or len(all_lots) >= total:
+                break
+        return item_id, all_lots
+
+    if unique_ids:
+        pool = ThreadPoolExecutor(max_workers=min(6, len(unique_ids)), thread_name_prefix="build-auc")
+        cancelled = False
+        try:
+            futs = [pool.submit(_fetch_item_lots, iid) for iid in unique_ids]
+            for fut in as_completed(futs):
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+                try:
+                    iid, l_data = fut.result()
+                    lots_by_item[iid] = l_data
+                except Exception:
+                    continue
+        finally:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
+
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
     quotes: dict[int, ArtifactPriceQuote] = {}
     total_buyout = 0
     priced_count = 0
@@ -624,10 +705,18 @@ def fetch_build_artifact_prices(
         for lot in raw_lots:
             if not isinstance(lot, dict):
                 continue
-            buyout = int(lot.get("buyoutPrice") or 0)
+            if format_remaining_time(lot.get("endTime", ""), now_utc=now_utc) == "истёк":
+                continue
+            try:
+                buyout = int(float(lot.get("buyoutPrice") or 0))
+            except (TypeError, ValueError):
+                continue
             if buyout <= 0:
                 continue
-            amount = max(1, int(lot.get("amount") or 1))
+            try:
+                amount = max(1, int(float(lot.get("amount") or 1)))
+            except (TypeError, ValueError):
+                amount = 1
             unit_price = buyout // amount
             tier = _tier_key(lot.get("additional"))
             if tier == target_tier:
@@ -672,7 +761,15 @@ def load_builds(path: Path) -> list[BuildConfig]:
         raw_builds = payload.get("builds") if isinstance(payload, dict) else payload
         if not isinstance(raw_builds, list) or not raw_builds:
             return [BuildConfig(name="Сборка 1")]
-        return [BuildConfig.from_dict(b) for b in raw_builds if isinstance(b, dict)]
+        parsed: list[BuildConfig] = []
+        for b in raw_builds:
+            if not isinstance(b, dict):
+                continue
+            try:
+                parsed.append(BuildConfig.from_dict(b))
+            except Exception:
+                continue
+        return parsed if parsed else [BuildConfig(name="Сборка 1")]
     except Exception:
         return [BuildConfig(name="Сборка 1")]
 

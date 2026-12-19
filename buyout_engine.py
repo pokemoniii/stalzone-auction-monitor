@@ -14,7 +14,7 @@ Provides:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -458,6 +458,12 @@ def analyze_auction_for_buyout(
     for rec in history_prices or []:
         if not isinstance(rec, dict):
             continue
+        rec_price = rec.get("price")
+        try:
+            if rec_price is None or float(rec_price) <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
         dt = _parse_iso_dt(rec.get("time"))
         if dt is None or dt < cutoff_72h:
             continue
@@ -485,12 +491,18 @@ def analyze_auction_for_buyout(
             continue
         if format_remaining_time(lot.get("endTime", ""), now_utc=now) == "истёк":
             continue
-        buyout = int(lot.get("buyoutPrice") or 0)
+        try:
+            buyout = int(float(lot.get("buyoutPrice") or 0))
+        except (TypeError, ValueError):
+            continue
         if buyout <= 0:
             continue
         if not _lot_matches_target(lot, item_id, category, qlt, ptn):
             continue
-        amt = max(1, int(lot.get("amount") or 1))
+        try:
+            amt = max(1, int(float(lot.get("amount") or 1)))
+        except (TypeError, ValueError):
+            amt = 1
         matched_lots.append((buyout / amt, amt, buyout))
 
     matched_lots.sort(key=lambda x: (x[0], -x[1]))
@@ -832,7 +844,7 @@ def parse_bulk_item_lines(
     # Split by newlines or semicolons (keep commas only when line clearly looks like multiple items)
     raw_lines = [ln.strip() for ln in re.split(r"[\r\n;]+", raw_text) if ln.strip()]
     for line in raw_lines:
-        clean = re.sub(r"^[\-\*•\d\.\)\s]+(?=[А-Яа-яA-Za-z])", "", line).strip()
+        clean = re.sub(r"^(?:[\-\*•]+\s*|\d+[\.\)]\s+)+(?=[А-Яа-яA-Za-z0-9])", "", line).strip()
         if not clean:
             continue
 
@@ -871,6 +883,17 @@ def parse_bulk_item_lines(
                     if not exact_full and cand_hits:
                         amount = max(1, int(m_tail.group(1)))
                         working = candidate_name
+                else:
+                    # Leading standalone number (e.g. "200 Аммиак") — only if it doesn't match the full query better
+                    m_head = re.match(r"^(\d{1,6})\s+(.+)$", working)
+                    if m_head:
+                        candidate_name = m_head.group(2).strip()
+                        full_hits = catalog.search(working, limit=3)
+                        cand_hits = catalog.search(candidate_name, limit=3) if candidate_name else []
+                        exact_full = any(h.name_ru.lower() == working.lower() for h in full_hits)
+                        if not exact_full and cand_hits:
+                            amount = max(1, int(m_head.group(1)))
+                            working = candidate_name
 
         # 3. Extract quality keyword (искл, редк, особ, необычн, лег, обычн)
         w_low = working.lower()
@@ -993,15 +1016,13 @@ def fetch_buyout_prices(
                 # EXBO sorts lots by total buyoutPrice asc, so stackable bulk lots and
                 # higher-tier artefacts can appear on later pages.
                 is_deep = iid in DEEP_QLT_SCAN_IDS
-                it_meta = next((x for x in buyout_list.items if x.item_id == iid), None)
-                is_multi_tier_or_stack = (
-                    it_meta is not None
-                    and (
-                        it_meta.category in STACKABLE_CATEGORIES
-                        or it_meta.category in QUALITY_CATEGORIES
-                        or it_meta.amount > 1
-                        or it_meta.ptn > 0
-                    )
+                matching_rows = [x for x in buyout_list.items if x.item_id == iid]
+                is_multi_tier_or_stack = any(
+                    x.category in STACKABLE_CATEGORIES
+                    or x.category in QUALITY_CATEGORIES
+                    or x.amount > 1
+                    or x.ptn > 0
+                    for x in matching_rows
                 )
                 max_pages = 10 if is_deep else (5 if is_multi_tier_or_stack else 2)
                 all_raw: list[dict] = []
@@ -1032,16 +1053,27 @@ def fetch_buyout_prices(
         return iid, hist, lots_list
 
     if to_fetch:
-        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="buyout-auc") as pool:
+        pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="buyout-auc")
+        cancelled = False
+        try:
             futs = [pool.submit(_fetch_one, iid) for iid in to_fetch]
             for fut in as_completed(futs):
                 if stop_event is not None and stop_event.is_set():
+                    cancelled = True
                     break
-                iid, hist, lots_list = fut.result()
+                try:
+                    iid, hist, lots_list = fut.result()
+                except Exception:
+                    done_steps += 1
+                    if progress_cb is not None:
+                        progress_cb(done_steps, total_steps)
+                    continue
                 market_data[iid] = (hist, lots_list)
                 done_steps += 1
                 if progress_cb is not None:
                     progress_cb(done_steps, total_steps)
+        finally:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
 
     recalculate_list_with_market_data(buyout_list, market_data, commission_pct=commission_pct)
     return market_data

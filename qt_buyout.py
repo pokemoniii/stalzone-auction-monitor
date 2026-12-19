@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFrame,
-    QGraphicsOpacityEffect,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -31,8 +30,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpinBox,
-    QStackedWidget,
     QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -65,10 +64,28 @@ from catalog import QUALITY_UI_HEX, ItemCatalog, ItemInfo, get_rarity_hex
 from icon_loader import ItemIconLoader, make_fallback_pixmap
 from monitor import MonitorConfig
 from qt_market import FlowLayout
-from ui_helpers import fmt_rub
+from ui_helpers import (
+    UI_COLORS,
+    AnimatedStackedWidget,
+    EmptyStateCard,
+    InfoBanner,
+    StatusPulseDot,
+    fade_in_widget,
+    fmt_rub,
+    format_rich_tooltip,
+    make_pill_style,
+    show_toast,
+)
 
 
 DISCOUNT_PRESETS: tuple[float, ...] = (10.0, 15.0, 20.0, 25.0)
+
+
+def _set_ss_if_changed(widget: QWidget, stylesheet: str) -> None:
+    """Apply stylesheet only when it changed to avoid redundant QSS re-parsing."""
+    if widget.property("_last_ss") != stylesheet:
+        widget.setProperty("_last_ss", stylesheet)
+        widget.setStyleSheet(stylesheet)
 
 
 def _animations_enabled() -> bool:
@@ -89,341 +106,325 @@ def _fade_in_dialog(dlg: QDialog, duration_ms: int = 130) -> None:
     anim.start(QPropertyAnimation.DeleteWhenStopped)
 
 
-def _subtle_fade_widget(widget: QWidget, start_opacity: float = 0.82, duration_ms: int = 130) -> None:
-    """Fast, gentle opacity settle that cleans up its effect immediately on finish."""
-    if not _animations_enabled() or not widget.isVisible():
-        return
-    prev = getattr(widget, "_fade_anim", None)
-    if prev is not None:
-        try:
-            prev.stop()
-        except RuntimeError:
-            pass
-    eff = QGraphicsOpacityEffect(widget)
-    eff.setOpacity(start_opacity)
-    widget.setGraphicsEffect(eff)
-    anim = QPropertyAnimation(eff, b"opacity", widget)
-    anim.setDuration(duration_ms)
-    anim.setStartValue(start_opacity)
-    anim.setEndValue(1.0)
-    anim.setEasingCurve(QEasingCurve.OutCubic)
-
-    def _cleanup() -> None:
-        try:
-            if widget.graphicsEffect() is eff:
-                widget.setGraphicsEffect(None)
-        except RuntimeError:
-            pass
-
-    anim.finished.connect(_cleanup)
-    widget._fade_anim = anim  # type: ignore[attr-defined]
-    anim.start(QPropertyAnimation.DeleteWhenStopped)
-
-
-_BUYOUT_PAGE_QSS = """
-QWidget#buyoutRoot {
-    background-color: #080b12;
-    color: #f1f5f9;
+def _build_buyout_qss() -> str:
+    c = UI_COLORS
+    return f"""
+QWidget#buyoutRoot {{
+    background-color: {c["bg_app"]};
+    color: {c["text_primary"]};
     font-family: 'Segoe UI', system-ui, sans-serif;
     font-size: 13px;
-}
-QFrame#buyoutTopBar {
-    background-color: #0d1220;
-    border: 1px solid #1d2840;
-    border-radius: 10px;
-}
-QFrame#buyoutCfgBar {
-    background-color: #0b101c;
-    border: 1px solid #1a243a;
-    border-radius: 10px;
-}
-QFrame#buyoutAddBar {
-    background-color: #0e1526;
-    border: 1px solid #243452;
-    border-radius: 10px;
-}
-QFrame#buyoutCard {
-    background-color: #0d1322;
-    border: 1px solid #1e2b45;
+}}
+QFrame#buyoutTopBar {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
     border-radius: 11px;
-}
-QFrame#buyoutMetricTile {
-    background-color: #090e1a;
-    border: 1px solid #1a253d;
-    border-radius: 8px;
-}
-QFrame#buyoutEmptyState {
-    background-color: #0b101c;
-    border: 1px dashed #243352;
+}}
+QFrame#buyoutCfgBar {{
+    background-color: {c["bg_surface"]};
+    border: 1px solid {c["border"]};
     border-radius: 11px;
-}
-QWidget#buyoutInlineWrap, QWidget#buyoutCellWrap {
+}}
+QFrame#buyoutAddBar {{
+    background-color: {c["bg_surface_alt"]};
+    border: 1px solid {c["border_strong"]};
+    border-radius: 11px;
+}}
+QFrame#buyoutCard {{
+    background-color: {c["bg_card"]};
+    border: 1px solid {c["border"]};
+    border-radius: 12px;
+}}
+QFrame#buyoutMetricTile {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 9px;
+}}
+QWidget#buyoutInlineWrap, QWidget#buyoutCellWrap {{
     background: transparent;
-}
-QFrame#buyoutSegWrap {
-    background-color: #080c15;
-    border: 1px solid #25334f;
+}}
+QFrame#buyoutSegWrap {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
     border-radius: 8px;
-}
-QPushButton#buyoutListTab {
+}}
+QPushButton#buyoutListTab {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 8px;
-    color: #94a3b8;
+    color: {c["text_secondary"]};
     padding: 6px 14px;
     font-size: 13px;
     font-weight: 700;
-}
-QPushButton#buyoutListTab:hover {
-    color: #f8fafc;
-    background-color: #162036;
-}
-QPushButton#buyoutListTab:checked {
-    background-color: #152542;
-    border: 1px solid #38bdf8;
+}}
+QPushButton#buyoutListTab:hover {{
+    color: {c["text_primary"]};
+    background-color: {c["bg_surface_alt"]};
+    border-color: {c["border_subtle"]};
+}}
+QPushButton#buyoutListTab:checked {{
+    background-color: rgba(59, 130, 246, 0.20);
+    border: 1px solid rgba(96, 165, 250, 0.58);
     color: #ffffff;
-}
-QPushButton#buyoutSegBtn {
+}}
+QPushButton#buyoutSegBtn {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
-    color: #cbd5e1;
+    color: {c["text_secondary"]};
     padding: 5px 11px;
     font-size: 12px;
     font-weight: 700;
-}
-QPushButton#buyoutSegBtn:hover {
-    color: #ffffff;
-    background-color: #162033;
-    border: 1px solid #273754;
-}
-QPushButton#buyoutSegBtn:checked {
+}}
+QPushButton#buyoutSegBtn:hover {{
+    color: {c["text_primary"]};
+    background-color: {c["bg_hover"]};
+}}
+QPushButton#buyoutSegBtn:checked {{
     background-color: #f5b82e;
-    border: 1px solid #f5b82e;
-    color: #090c14;
-}
-QPushButton#buyoutIconBtn {
-    background-color: #121a2b;
-    border: 1px solid #24324e;
-    border-radius: 7px;
-    color: #cbd5e1;
+    border: 1px solid #fcd34d;
+    color: {c["bg_app"]};
+}}
+QPushButton#buyoutSegBtn:checked:hover {{
+    background-color: #fbbf24;
+    border: 1px solid #fde68a;
+    color: {c["bg_app"]};
+}}
+QPushButton#buyoutIconBtn {{
+    background-color: {c["bg_surface_alt"]};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
+    color: {c["text_secondary"]};
     font-size: 13px;
     font-weight: 700;
     padding: 0px;
-}
-QPushButton#buyoutIconBtn:hover {
-    background-color: #1c2842;
-    border-color: #3b527a;
-    color: #ffffff;
-}
-QPushButton#buyoutIconBtn:disabled {
-    color: #475569;
-    border-color: #172033;
-}
-QPushButton#buyoutPrimaryBtn {
-    background-color: #1d4ed8;
-    border: 1px solid #3b82f6;
+}}
+QPushButton#buyoutIconBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border-color: {c["border_strong"]};
+    color: {c["text_primary"]};
+}}
+QPushButton#buyoutIconBtn:disabled {{
+    color: {c["text_disabled"]};
+    border-color: {c["border_subtle"]};
+}}
+QPushButton#buyoutPrimaryBtn {{
+    background-color: {c["copper"]};
+    border: 1px solid {c["copper_soft"]};
     border-radius: 8px;
-    color: #ffffff;
+    color: #16130b;
     font-size: 13px;
     font-weight: 700;
     padding: 6px 14px;
-}
-QPushButton#buyoutPrimaryBtn:hover {
-    background-color: #2563eb;
-    border-color: #60a5fa;
-}
-QPushButton#buyoutPrimaryBtn:disabled {
-    background-color: #172033;
-    border-color: #25324a;
-    color: #64748b;
-}
-QPushButton#buyoutGreenBtn {
-    background-color: #15803d;
-    border: 1px solid #22c55e;
+}}
+QPushButton#buyoutPrimaryBtn:hover {{
+    background-color: {c["copper_soft"]};
+    border-color: #f4dfb5;
+}}
+QPushButton#buyoutPrimaryBtn:disabled {{
+    background-color: {c["bg_surface_alt"]};
+    border-color: {c["border"]};
+    color: {c["text_disabled"]};
+}}
+QPushButton#buyoutGreenBtn {{
+    background-color: {c["green"]};
+    border: 1px solid {c["green_soft"]};
     border-radius: 8px;
-    color: #ffffff;
+    color: #0b1912;
     font-size: 13px;
     font-weight: 700;
     padding: 6px 14px;
-}
-QPushButton#buyoutGreenBtn:hover {
-    background-color: #16a34a;
-    border-color: #4ade80;
-}
-QPushButton#buyoutCyanBtn {
-    background-color: #0369a1;
-    border: 1px solid #38bdf8;
+}}
+QPushButton#buyoutGreenBtn:hover {{
+    background-color: #22c55e;
+    border-color: #86efac;
+}}
+QPushButton#buyoutCyanBtn {{
+    background-color: #0f766e;
+    border: 1px solid #2dd4bf;
     border-radius: 8px;
     color: #ffffff;
     font-size: 13px;
     font-weight: 700;
     padding: 7px 14px;
-}
-QPushButton#buyoutCyanBtn:hover {
-    background-color: #0284c7;
-    border-color: #7dd3fc;
-}
-QPushButton#buyoutCyanBtn:disabled {
-    background-color: #142033;
-    border-color: #24334d;
-    color: #64748b;
-}
-QPushButton#buyoutOfferBtn {
-    background-color: rgba(21, 128, 61, 0.35);
-    border: 1px solid rgba(74, 222, 128, 0.55);
+}}
+QPushButton#buyoutCyanBtn:hover {{
+    background-color: #14b8a6;
+    border-color: #5eead4;
+}}
+QPushButton#buyoutCyanBtn:disabled {{
+    background-color: {c["bg_surface_alt"]};
+    border-color: {c["border"]};
+    color: {c["text_disabled"]};
+}}
+QPushButton#buyoutOfferBtn {{
+    background-color: rgba(22, 163, 74, 0.28);
+    border: 1px solid rgba(74, 222, 128, 0.56);
     border-radius: 8px;
     color: #dcfce7;
     font-size: 12px;
     font-weight: 700;
     padding: 6px 14px;
-}
-QPushButton#buyoutOfferBtn:hover {
-    background-color: rgba(22, 163, 74, 0.55);
-    border-color: #4ade80;
+}}
+QPushButton#buyoutOfferBtn:hover {{
+    background-color: rgba(22, 163, 74, 0.45);
+    border-color: {c["green_soft"]};
     color: #ffffff;
-}
-QPushButton#buyoutOfferBtn:disabled {
-    background-color: #121927;
-    border-color: #1e293b;
-    color: #475569;
-}
-QPushButton#buyoutSubtleBtn {
-    background-color: #121a2c;
-    border: 1px solid #263552;
+}}
+QPushButton#buyoutOfferBtn:disabled {{
+    background-color: {c["bg_surface_alt"]};
+    border-color: {c["border_subtle"]};
+    color: {c["text_disabled"]};
+}}
+QPushButton#buyoutSubtleBtn {{
+    background-color: {c["bg_surface_alt"]};
+    border: 1px solid {c["border"]};
     border-radius: 8px;
-    color: #e2e8f0;
+    color: {c["text_primary"]};
     font-size: 12px;
     font-weight: 700;
     padding: 6px 12px;
-}
-QPushButton#buyoutSubtleBtn:hover {
-    background-color: #1b2740;
-    border-color: #3c527a;
+}}
+QPushButton#buyoutSubtleBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border-color: {c["border_strong"]};
     color: #ffffff;
-}
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-    background-color: #090e19;
-    border: 1px solid #283754;
-    border-radius: 7px;
-    color: #ffffff;
+}}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border_strong"]};
+    border-radius: 8px;
+    color: {c["text_primary"]};
     font-size: 13px;
     font-weight: 600;
     padding: 4px 8px;
     min-height: 24px;
-}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: #38bdf8;
-    background-color: #0c1322;
-}
-QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
-    background-color: #0a0e17;
-    border-color: #182133;
-    color: #475569;
-}
-QCheckBox {
-    color: #e2e8f0;
+}}
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
+    border-color: #545864;
+}}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+    border-color: {c["blue_soft"]};
+    background-color: #151a26;
+}}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
+    background-color: #0f1013;
+    border-color: {c["border_subtle"]};
+    color: {c["text_disabled"]};
+}}
+QCheckBox {{
+    color: {c["text_primary"]};
     font-size: 12px;
     font-weight: 600;
     spacing: 7px;
     padding: 3px 6px;
-}
-QTableWidget#buyoutTable {
-    background-color: #0a0f1a;
-    border: 1px solid #1d2a42;
-    border-radius: 10px;
-    color: #f1f5f9;
+}}
+QTableWidget#buyoutTable {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
+    border-radius: 11px;
+    color: {c["text_primary"]};
     outline: none;
-}
-QTableWidget#buyoutTable::item {
-    border-bottom: 1px solid #151f33;
+}}
+QTableWidget#buyoutTable::item {{
+    border-bottom: 1px solid {c["border_subtle"]};
     padding: 0px;
-}
-QTableWidget#buyoutTable::item:selected {
-    background-color: #132138;
-}
-QTableWidget#buyoutTable QHeaderView::section {
-    background-color: #101727;
-    color: #94a3b8;
+}}
+QTableWidget#buyoutTable::item:hover {{
+    background-color: rgba(59, 130, 246, 0.08);
+}}
+QTableWidget#buyoutTable::item:selected {{
+    background-color: {c["bg_selected"]};
+}}
+QTableWidget#buyoutTable QHeaderView::section {{
+    background-color: {c["bg_surface_alt"]};
+    color: {c["text_secondary"]};
     font-size: 11px;
     font-weight: 800;
     letter-spacing: 0.4px;
     border: none;
-    border-bottom: 1px solid #22314e;
+    border-bottom: 1px solid {c["border"]};
     padding: 9px 10px;
-}
-QScrollBar:vertical {
+}}
+QScrollBar:vertical {{
     background: transparent;
-    width: 8px;
+    width: 9px;
     margin: 2px;
-}
-QScrollBar::handle:vertical {
-    background: #243350;
+}}
+QScrollBar::handle:vertical {{
+    background: #313a50;
     border-radius: 4px;
     min-height: 28px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #384e78;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+}}
+QScrollBar::handle:vertical:hover {{
+    background: #464b58;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0;
-}
+}}
 """
 
-_MODAL_QSS = """
-QDialog {
-    background-color: #0b101b;
-    color: #f1f5f9;
+
+def _build_modal_qss() -> str:
+    c = UI_COLORS
+    return f"""
+QDialog {{
+    background-color: {c["bg_app"]};
+    color: {c["text_primary"]};
     font-family: 'Segoe UI', system-ui, sans-serif;
     font-size: 13px;
-}
-QLabel {
-    color: #e2e8f0;
-}
-QLineEdit, QTextEdit {
-    background-color: #080c15;
-    border: 1px solid #283754;
+}}
+QLabel {{
+    color: {c["text_primary"]};
+}}
+QLineEdit, QTextEdit {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border_strong"]};
     border-radius: 8px;
-    color: #ffffff;
+    color: {c["text_primary"]};
     font-size: 13px;
     padding: 7px 10px;
-}
-QLineEdit:focus, QTextEdit:focus {
-    border-color: #38bdf8;
-}
-QListWidget {
-    background-color: #090d17;
-    border: 1px solid #22304c;
+}}
+QLineEdit:focus, QTextEdit:focus {{
+    border-color: {c["blue_soft"]};
+}}
+QListWidget {{
+    background-color: {c["bg_input"]};
+    border: 1px solid {c["border"]};
     border-radius: 8px;
-    color: #f1f5f9;
+    color: {c["text_primary"]};
     font-size: 13px;
     outline: none;
-}
-QListWidget::item {
+}}
+QListWidget::item {{
     padding: 7px 10px;
-    border-bottom: 1px solid #141d2e;
-}
-QListWidget::item:selected {
-    background-color: #172b4a;
+    border-bottom: 1px solid {c["border_subtle"]};
+}}
+QListWidget::item:selected {{
+    background-color: {c["bg_selected"]};
     color: #ffffff;
-}
-QListWidget::item:hover {
-    background-color: #122038;
-}
-QPushButton {
-    background-color: #141e32;
-    border: 1px solid #2b3c5e;
-    border-radius: 7px;
-    color: #ffffff;
+}}
+QListWidget::item:hover {{
+    background-color: {c["bg_hover"]};
+}}
+QPushButton {{
+    background-color: {c["bg_surface_alt"]};
+    border: 1px solid {c["border_strong"]};
+    border-radius: 8px;
+    color: {c["text_primary"]};
     font-size: 13px;
     font-weight: 700;
     padding: 6px 14px;
-}
-QPushButton:hover {
-    background-color: #1e2e4a;
-    border-color: #3f5885;
-}
+}}
+QPushButton:hover {{
+    background-color: {c["bg_hover"]};
+    border-color: #5c606d;
+}}
 """
+
+
+_BUYOUT_PAGE_QSS = _build_buyout_qss()
+_MODAL_QSS = _build_modal_qss()
 
 
 class _ReadableChatPreview(QTextEdit):
@@ -437,8 +438,9 @@ class _ReadableChatPreview(QTextEdit):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setPlaceholderText("Здесь появится готовый текст для торгового чата...")
         self.setStyleSheet(
-            "QTextEdit { background-color: #080d17; border: 1px solid #284066; border-radius: 8px; "
-            "color: #f8fafc; font-family: 'Consolas', 'Cascadia Mono', monospace; "
+            f"QTextEdit {{ background-color: {UI_COLORS['bg_input']}; border: 1px solid {UI_COLORS['border_strong']}; "
+            f"border-radius: 9px; color: {UI_COLORS['text_primary']}; "
+            "font-family: 'Consolas', 'Cascadia Mono', monospace; "
             "font-size: 13px; font-weight: 600; padding: 6px 10px; }"
         )
 
@@ -475,9 +477,14 @@ class BulkPasteDialog(QDialog):
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(150)
+        self._preview_timer.timeout.connect(self._update_preview)
+
         self._text = QTextEdit()
         self._text.setPlaceholderText("Аммиак 200\nКисель искл +15\nПротоартефакт редк 10")
-        self._text.textChanged.connect(self._update_preview)
+        self._text.textChanged.connect(self._on_text_changed)
         lay.addWidget(self._text, 1)
 
         self._preview_lbl = QLabel("Распознано: 0")
@@ -498,6 +505,19 @@ class BulkPasteDialog(QDialog):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         _fade_in_dialog(self, 130)
+
+    def _on_text_changed(self) -> None:
+        if len(self._text.toPlainText()) <= 2000:
+            self._preview_timer.stop()
+            self._update_preview()
+        else:
+            self._preview_timer.start()
+
+    def accept(self) -> None:  # noqa: N802
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+            self._update_preview()
+        super().accept()
 
     def _update_preview(self) -> None:
         parsed, unmatched = parse_bulk_item_lines(self._text.toPlainText(), self.catalog)
@@ -553,9 +573,14 @@ class BuyoutItemPickerDialog(QDialog):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(lambda: self._refresh(self._search.text()))
+
         self._search = QLineEdit(initial_query)
         self._search.setPlaceholderText("Введите название, ID или алиас (например: БП, Аммиак, Кисель)...")
-        self._search.textChanged.connect(self._refresh)
+        self._search.textChanged.connect(lambda _t: self._search_timer.start())
         lay.addWidget(self._search)
 
         self._list = QListWidget()
@@ -583,18 +608,22 @@ class BuyoutItemPickerDialog(QDialog):
         return QIcon(make_fallback_pixmap(28, col))
 
     def _refresh(self, query: str) -> None:
-        self._list.clear()
-        hits = self.catalog.search(query, limit=100)
-        for it in hits:
-            lw = QListWidgetItem(f"{it.name_ru}   —   {it.category_ru}")
-            lw.setData(Qt.UserRole, it.item_id)
-            lw.setIcon(self._get_icon(it))
-            col = get_rarity_hex(it.category, it.color)
-            if col:
-                lw.setForeground(QColor(col))
-            self._list.addItem(lw)
-        if self._list.count() > 0:
-            self._list.setCurrentRow(0)
+        self._list.setUpdatesEnabled(False)
+        try:
+            self._list.clear()
+            hits = self.catalog.search(query, limit=100)
+            for it in hits:
+                lw = QListWidgetItem(f"{it.name_ru}   —   {it.category_ru}")
+                lw.setData(Qt.UserRole, it.item_id)
+                lw.setIcon(self._get_icon(it))
+                col = get_rarity_hex(it.category, it.color)
+                if col:
+                    lw.setForeground(QColor(col))
+                self._list.addItem(lw)
+            if self._list.count() > 0:
+                self._list.setCurrentRow(0)
+        finally:
+            self._list.setUpdatesEnabled(True)
 
     def _accept_item(self, item: QListWidgetItem) -> None:
         iid = item.data(Qt.UserRole)
@@ -672,6 +701,31 @@ class QtBuyoutCalculatorPage(QWidget):
         self._icon_refresh_timer.setInterval(180)
         self._icon_refresh_timer.timeout.connect(self._refresh_table_icons_only)
 
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(350)
+        self._save_timer.timeout.connect(self._flush_save_lists)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self._apply_search_popup)
+
+        self._popup_hide_timer = QTimer(self)
+        self._popup_hide_timer.setSingleShot(True)
+        self._popup_hide_timer.setInterval(140)
+        self._popup_hide_timer.timeout.connect(self._hide_search_popup)
+
+        self._copy_chat_timer = QTimer(self)
+        self._copy_chat_timer.setSingleShot(True)
+        self._copy_chat_timer.setInterval(1400)
+        self._copy_chat_timer.timeout.connect(lambda: self._copy_chat_btn.setText("📢 Копировать"))
+
+        self._copy_offer_timer = QTimer(self)
+        self._copy_offer_timer.setSingleShot(True)
+        self._copy_offer_timer.setInterval(1400)
+        self._copy_offer_timer.timeout.connect(lambda: self._copy_offer_btn.setText("🤝 Копировать оффер"))
+
         self._build_ui()
         self._sync_controls_from_current_list()
         self._rebuild_list_tabs()
@@ -683,11 +737,18 @@ class QtBuyoutCalculatorPage(QWidget):
         self._current_idx = max(0, min(len(self._lists) - 1, self._current_idx))
         return self._lists[self._current_idx]
 
-    def _save_lists(self) -> None:
+    def _save_lists(self, *, immediate: bool = False) -> None:
+        if immediate:
+            self._save_timer.stop()
+            self._flush_save_lists()
+            return
+        self._save_timer.start()
+
+    def _flush_save_lists(self) -> None:
         try:
             save_buyout_lists(self.lists_path, self._lists)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.on_status(f"Ошибка сохранения списков скупки: {exc}")
 
     def set_active(self, active: bool) -> None:
         self._active = active
@@ -707,9 +768,15 @@ class QtBuyoutCalculatorPage(QWidget):
             self._hide_search_popup()
 
     def on_context_changed(self) -> None:
+        self._fetch_gen += 1
+        self._fetching = False
+        self._refresh_btn.setEnabled(True)
+        self._refresh_btn.setText("↻ Обновить цены")
+        self._fetch_pulse_dot.set_state("idle")
         self._market_data.clear()
         for bl in self._lists:
             for it in bl.items:
+                it.price_loading = False
                 it.min_lot_unit = None
                 it.optimal_sell_unit = None
                 it.median_sell_unit = None
@@ -732,15 +799,47 @@ class QtBuyoutCalculatorPage(QWidget):
 
     def shutdown(self) -> None:
         self._stop_event.set()
-        self._save_lists()
+        self._fetch_gen += 1
+        for t in (
+            self._icon_refresh_timer,
+            self._save_timer,
+            self._search_timer,
+            self._popup_hide_timer,
+            self._copy_chat_timer,
+            self._copy_offer_timer,
+        ):
+            t.stop()
+        self._stop_metric_anims()
+        if self._popup_anim is not None:
+            try:
+                self._popup_anim.stop()
+            except RuntimeError:
+                pass
+            self._popup_anim = None
+        for anim in list(self._row_pulse_anims):
+            try:
+                anim.stop()
+            except RuntimeError:
+                pass
+        self._row_pulse_anims.clear()
+        self._flush_save_lists()
+
+    def _stop_metric_anims(self) -> None:
+        for anim in list(self._metric_anims.values()):
+            try:
+                anim.stop()
+            except RuntimeError:
+                pass
+        self._metric_anims.clear()
 
     # ---------------- UI Construction ----------------
 
     def _build_ui(self) -> None:
+        c = UI_COLORS
         self.setStyleSheet(_BUYOUT_PAGE_QSS)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
+        root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(10)
 
         # 1. Top List-Tabs Bar
@@ -757,70 +856,101 @@ class QtBuyoutCalculatorPage(QWidget):
 
         sep1 = QFrame()
         sep1.setFixedSize(1, 22)
-        sep1.setStyleSheet("background-color: #1f2d47;")
+        sep1.setStyleSheet(f"background-color: {c['border']};")
         tbl.addWidget(sep1)
 
         b_new = QPushButton("+ Список")
         b_new.setObjectName("buyoutSubtleBtn")
-        b_new.setToolTip("Создать новый список скупки")
+        b_new.setCursor(Qt.PointingHandCursor)
+        b_new.setToolTip(
+            format_rich_tooltip(
+                "Создать новый список",
+                "Удобно держать отдельные прайсы: например «Сделка в ЛС», «Скупка артефактов», «Ресурсы».",
+            )
+        )
         b_new.clicked.connect(self._create_new_list)
         tbl.addWidget(b_new)
 
         b_ren = QPushButton("✎")
         b_ren.setObjectName("buyoutIconBtn")
         b_ren.setFixedSize(32, 32)
-        b_ren.setToolTip("Переименовать текущий список")
+        b_ren.setCursor(Qt.PointingHandCursor)
+        b_ren.setToolTip("Переименовать текущий список скупки")
         b_ren.clicked.connect(self._rename_current_list)
         tbl.addWidget(b_ren)
 
         b_dup = QPushButton("⧉")
         b_dup.setObjectName("buyoutIconBtn")
         b_dup.setFixedSize(32, 32)
-        b_dup.setToolTip("Дублировать текущий список")
+        b_dup.setCursor(Qt.PointingHandCursor)
+        b_dup.setToolTip("Сделать копию текущего списка (удобно для вариантов скидки)")
         b_dup.clicked.connect(self._duplicate_current_list)
         tbl.addWidget(b_dup)
 
         self._del_list_btn = QPushButton("🗑")
         self._del_list_btn.setObjectName("buyoutIconBtn")
         self._del_list_btn.setFixedSize(32, 32)
+        self._del_list_btn.setCursor(Qt.PointingHandCursor)
         self._del_list_btn.setToolTip("Удалить текущий список")
         self._del_list_btn.clicked.connect(self._delete_current_list)
         tbl.addWidget(self._del_list_btn)
 
         tbl.addStretch(1)
 
+        self._fetch_pulse_dot = StatusPulseDot(size=10)
+        tbl.addWidget(self._fetch_pulse_dot)
+
         self._ctx_badge = QLabel()
         self._ctx_badge.setStyleSheet(
-            "font-size: 12px; font-weight: 700; color: #cbd5e1; "
-            "background-color: #090e19; border: 1px solid #223250; "
+            f"font-size: 12px; font-weight: 700; color: {c['text_secondary']}; "
+            f"background-color: {c['bg_input']}; border: 1px solid {c['border']}; "
             "border-radius: 7px; padding: 5px 10px;"
+        )
+        self._ctx_badge.setToolTip(
+            format_rich_tooltip(
+                "Текущий рынок и комиссия",
+                "Цены скупки и чистый плюс рассчитываются для этого региона с учётом указанной комиссии аукциона.",
+            )
         )
         tbl.addWidget(self._ctx_badge)
 
         self._refresh_btn = QPushButton("↻ Обновить цены")
         self._refresh_btn.setObjectName("buyoutPrimaryBtn")
+        self._refresh_btn.setCursor(Qt.PointingHandCursor)
+        self._refresh_btn.setToolTip("Загрузить свежие лоты и историю с аукциона для всех предметов списка")
         self._refresh_btn.clicked.connect(lambda: self._start_fetch_prices(force_refresh=True))
         tbl.addWidget(self._refresh_btn)
 
         b_clear = QPushButton("🧹 Очистить")
         b_clear.setObjectName("buyoutSubtleBtn")
+        b_clear.setCursor(Qt.PointingHandCursor)
         b_clear.setToolTip("Удалить все предметы из текущего списка")
         b_clear.clicked.connect(self._clear_current_list)
         tbl.addWidget(b_clear)
 
         root.addWidget(top_bar)
 
+        # 1.5. Dismissible Quick-Start Guide Banner
+        self._guide_banner = InfoBanner(
+            "1. Выберите нужную скидку (-15% / -20%) → 2. Добавьте предметы поиском или кнопкой «📋 Списком» → "
+            "3. Скопируйте готовый оффер продавцу в ЛС или текст прайса для торгового чата.",
+            kind="tip",
+            title="Как быстро посчитать скупку",
+            dismissible=True,
+        )
+        root.addWidget(self._guide_banner)
+
         # 2. Pricing Settings Bar
         cfg_bar = QFrame()
         cfg_bar.setObjectName("buyoutCfgBar")
         cfg_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         cfl = FlowLayout(cfg_bar, h_spacing=18, v_spacing=8)
-        cfl.setContentsMargins(14, 8, 14, 8)
+        cfl.setContentsMargins(14, 9, 14, 9)
 
         def _flbl(text: str) -> QLabel:
             lbl = QLabel(text)
             lbl.setStyleSheet(
-                "font-size: 11px; font-weight: 800; color: #94a3b8; letter-spacing: 0.6px; background: transparent;"
+                f"font-size: 11px; font-weight: 800; color: {c['text_secondary']}; letter-spacing: 0.6px; background: transparent;"
             )
             return lbl
 
@@ -840,7 +970,9 @@ class QtBuyoutCalculatorPage(QWidget):
             b = QPushButton(f"-{int(pct)}%")
             b.setObjectName("buyoutSegBtn")
             b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
             b.setMinimumWidth(46)
+            b.setToolTip(f"Установить общую скидку -{int(pct)}% для всего списка")
             b.clicked.connect(lambda _c=False, p=pct: self._set_discount_preset(p))
             swl.addWidget(b)
             self._disc_preset_btns[pct] = b
@@ -852,8 +984,13 @@ class QtBuyoutCalculatorPage(QWidget):
         self._disc_spin.setDecimals(1)
         self._disc_spin.setPrefix("-")
         self._disc_spin.setSuffix("%")
-        self._disc_spin.setFixedWidth(90)
-        self._disc_spin.setToolTip("Настраиваемый процент скидки/маржи для списка")
+        self._disc_spin.setFixedWidth(96)
+        self._disc_spin.setToolTip(
+            format_rich_tooltip(
+                "Своя скидка",
+                "Введите любой точный процент скидки/маржи. Применяется ко всем строкам, у которых не задана своя скидка.",
+            )
+        )
         self._disc_spin.valueChanged.connect(self._on_discount_changed)
         dwl.addWidget(self._disc_spin)
 
@@ -868,24 +1005,32 @@ class QtBuyoutCalculatorPage(QWidget):
                 gl.addWidget(w)
             return box
 
-        cfl.addWidget(_make_group(_flbl("ДИСКОНТ"), disc_wrap))
+        cfl.addWidget(_make_group(_flbl("СКИДКА"), disc_wrap))
 
         self._mode_cb = QComboBox()
         self._mode_cb.addItem("От цены аука (-X%)", DISCOUNT_MODE_FROM_AUCTION)
         self._mode_cb.addItem("Чистый плюс (+X% сверх комиссии)", DISCOUNT_MODE_NET_PROFIT)
-        self._mode_cb.setMinimumWidth(250)
+        self._mode_cb.setMinimumWidth(258)
         self._mode_cb.setToolTip(
-            "• От цены аука (-X%): цена скупки = аукцион × (1 − X%). Чистая прибыль меньше на комиссию аука.\n"
-            "• Чистый плюс (+X%): цена скупки подбирается так, чтобы чистый ROI уже ПОСЛЕ комиссии аука был равен X%."
+            format_rich_tooltip(
+                "Формула расчёта цены скупки",
+                "• От цены аука (-X%): например, аук 1 000 000 ₽ и -15% → скупаете за 850 000 ₽. После 5% комиссии аука чистый плюс ≈ 100 000 ₽.\n"
+                "• Чистый плюс (+X%): цена скупки подбирается так, чтобы ваша чистая прибыль ПОСЛЕ комиссии аука была ровно +X%.",
+            )
         )
         self._mode_cb.currentIndexChanged.connect(self._on_mode_or_rounding_changed)
-        cfl.addWidget(_make_group(_flbl("РАСЧЁТ"), self._mode_cb))
+        cfl.addWidget(_make_group(_flbl("КАК СЧИТАТЬ"), self._mode_cb))
 
         self._round_cb = QComboBox()
         for key, label in ROUNDING_MODES:
             self._round_cb.addItem(label, key)
-        self._round_cb.setMinimumWidth(148)
-        self._round_cb.setToolTip("Округление цены скупки всегда идёт ВНИЗ, чтобы не терять прибыль")
+        self._round_cb.setMinimumWidth(152)
+        self._round_cb.setToolTip(
+            format_rich_tooltip(
+                "Округление цены скупки",
+                "Делает цены красивыми для чата (например 850к вместо 854 312 ₽). Округление всегда идёт ВНИЗ, чтобы вы не теряли прибыль.",
+            )
+        )
         self._round_cb.currentIndexChanged.connect(self._on_mode_or_rounding_changed)
         cfl.addWidget(_make_group(_flbl("ОКРУГЛЕНИЕ"), self._round_cb))
 
@@ -899,9 +1044,16 @@ class QtBuyoutCalculatorPage(QWidget):
         afl.setSpacing(8)
 
         self._search_inp = QLineEdit()
-        self._search_inp.setPlaceholderText("🔍 Начните вводить предмет (Аммиак, Кисель, Протоартефакт, БП...) и нажмите Enter")
+        self._search_inp.setPlaceholderText("🔍 Введите предмет (Аммиак, Кисель, Протоартефакт, БП...) и нажмите Enter")
         self._search_inp.setClearButtonEnabled(True)
         self._search_inp.setMinimumHeight(34)
+        self._search_inp.setToolTip(
+            format_rich_tooltip(
+                "Быстрое добавление предмета",
+                "Начните вводить название или сокращение, выберите из подсказки стрелками ↑/↓ и нажмите Enter.",
+                "Можно сразу написать с количеством, например «Аммиак 200» или «Кисель искл +15».",
+            )
+        )
         self._search_inp.textChanged.connect(self._on_search_text_changed)
         self._search_inp.returnPressed.connect(self._on_search_enter)
         self._search_inp.installEventFilter(self)
@@ -910,12 +1062,13 @@ class QtBuyoutCalculatorPage(QWidget):
         b_pick = QPushButton("Каталог")
         b_pick.setObjectName("buyoutSubtleBtn")
         b_pick.setMinimumHeight(34)
-        b_pick.setToolTip("Открыть полный поиск по каталогу")
+        b_pick.setCursor(Qt.PointingHandCursor)
+        b_pick.setToolTip("Открыть окно выбора предмета из полного каталога с иконками")
         b_pick.clicked.connect(self._open_catalog_picker)
         afl.addWidget(b_pick)
 
         lbl_q = QLabel("Шт:")
-        lbl_q.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 700; background: transparent;")
+        lbl_q.setStyleSheet(f"color: {c['text_secondary']}; font-size: 12px; font-weight: 700; background: transparent;")
         afl.addWidget(lbl_q)
 
         self._add_qty_spin = QSpinBox()
@@ -923,7 +1076,12 @@ class QtBuyoutCalculatorPage(QWidget):
         self._add_qty_spin.setValue(1)
         self._add_qty_spin.setFixedWidth(84)
         self._add_qty_spin.setMinimumHeight(34)
-        self._add_qty_spin.setToolTip("Количество единиц (для стакаемых учитывается глубина стакана)")
+        self._add_qty_spin.setToolTip(
+            format_rich_tooltip(
+                "Количество штук",
+                "Сколько единиц вы покупаете. Для стакаемых ресурсов алгоритм автоматически отсеивает мелкие «пылевые» лоты по 1–2 шт.",
+            )
+        )
         afl.addWidget(self._add_qty_spin)
 
         self._add_qlt_cb = QComboBox()
@@ -931,7 +1089,7 @@ class QtBuyoutCalculatorPage(QWidget):
             self._add_qlt_cb.addItem(QUALITY_NAMES[q], q)
         self._add_qlt_cb.setFixedWidth(116)
         self._add_qlt_cb.setMinimumHeight(34)
-        self._add_qlt_cb.setToolTip("Редкость (для артефактов и протоартефактов)")
+        self._add_qlt_cb.setToolTip("Редкость (активируется автоматически, когда выбран артефакт или протоартефакт)")
         self._add_qlt_cb.setEnabled(False)
         afl.addWidget(self._add_qlt_cb)
 
@@ -940,86 +1098,66 @@ class QtBuyoutCalculatorPage(QWidget):
             self._add_ptn_cb.addItem(f"+{p}", p)
         self._add_ptn_cb.setFixedWidth(68)
         self._add_ptn_cb.setMinimumHeight(34)
-        self._add_ptn_cb.setToolTip("Уровень заточки (для артефактов, брони и оружия)")
+        self._add_ptn_cb.setToolTip("Заточка +0…+15 (активируется автоматически для артефактов, брони и оружия)")
         self._add_ptn_cb.setEnabled(False)
         afl.addWidget(self._add_ptn_cb)
 
         self._add_btn = QPushButton("+ Добавить")
         self._add_btn.setObjectName("buyoutGreenBtn")
         self._add_btn.setMinimumHeight(34)
+        self._add_btn.setCursor(Qt.PointingHandCursor)
+        self._add_btn.setToolTip("Добавить выбранный предмет в таблицу скупки и загрузить его цену")
         self._add_btn.clicked.connect(self._on_add_clicked)
         afl.addWidget(self._add_btn)
 
         b_bulk = QPushButton("📋 Списком")
         b_bulk.setObjectName("buyoutSubtleBtn")
         b_bulk.setMinimumHeight(34)
-        b_bulk.setToolTip("Вставить сразу несколько предметов текстом (например: Аммиак 200, Кисель искл +15)")
+        b_bulk.setCursor(Qt.PointingHandCursor)
+        b_bulk.setToolTip(
+            format_rich_tooltip(
+                "Вставить сразу несколько предметов",
+                "Удобно, когда продавец прислал список в ЛС: вставьте строками (например «Аммиак 200», «Кисель искл +15»).",
+            )
+        )
         b_bulk.clicked.connect(self._open_bulk_paste)
         afl.addWidget(b_bulk)
 
         root.addWidget(add_frame)
 
-        # 4. Main Content Area (Empty State <-> Spacious Buyout Table)
-        self._body_stack = QStackedWidget()
+        # 4. Main Content Area (Empty State <-> Spacious Buyout Table with smooth settle)
+        self._body_stack = AnimatedStackedWidget(self, duration_ms=145, start_opacity=0.86)
 
-        empty_card = QFrame()
-        empty_card.setObjectName("buyoutEmptyState")
-        el = QVBoxLayout(empty_card)
-        el.setAlignment(Qt.AlignCenter)
-        el.setSpacing(10)
-
-        e_ico = QLabel("💰")
-        e_ico.setAlignment(Qt.AlignCenter)
-        e_ico.setStyleSheet("font-size: 38px; background: transparent;")
-        el.addWidget(e_ico)
-
-        e_title = QLabel("Список скупки пока пуст")
-        e_title.setAlignment(Qt.AlignCenter)
-        e_title.setStyleSheet("font-size: 16px; font-weight: 800; color: #f8fafc; background: transparent;")
-        el.addWidget(e_title)
-
-        e_desc = QLabel(
-            "Начните вводить название предмета в строке поиска выше — или вставьте сразу список от продавца.\n"
-            "Программа сама найдёт оптимальную цену на аукционе с учётом стаков, вычтет дисконт и покажет чистый плюс."
+        empty_card = EmptyStateCard(
+            "💰",
+            "Список скупки пока пуст",
+            "Введите название предмета в строке поиска выше или вставьте сразу список от продавца.\n"
+            "Программа сама найдёт реальную цену на аукционе с учётом стаков, вычтет скидку и покажет вашу чистую прибыль.",
+            action_text="🔍 Выбрать из каталога",
+            on_action=self._open_catalog_picker,
+            secondary_text="📋 Вставить списком",
+            on_secondary=self._open_bulk_paste,
         )
-        e_desc.setAlignment(Qt.AlignCenter)
-        e_desc.setWordWrap(True)
-        e_desc.setStyleSheet("font-size: 13px; color: #94a3b8; background: transparent;")
-        el.addWidget(e_desc)
-
-        e_btns = QHBoxLayout()
-        e_btns.setAlignment(Qt.AlignCenter)
-        e_btns.setSpacing(10)
-        eb_cat = QPushButton("🔍 Выбрать из каталога")
-        eb_cat.setObjectName("buyoutPrimaryBtn")
-        eb_cat.clicked.connect(self._open_catalog_picker)
-        e_btns.addWidget(eb_cat)
-        eb_bulk = QPushButton("📋 Вставить списком")
-        eb_bulk.setObjectName("buyoutSubtleBtn")
-        eb_bulk.clicked.connect(self._open_bulk_paste)
-        e_btns.addWidget(eb_bulk)
-        el.addSpacing(4)
-        el.addLayout(e_btns)
         self._body_stack.addWidget(empty_card)
 
         self._table = QTableWidget(0, 10)
         self._table.setObjectName("buyoutTable")
         col_headers = [
-            ("ПРЕДМЕТ", Qt.AlignLeft | Qt.AlignVCenter),
-            ("ТИР", Qt.AlignCenter),
-            ("КОЛ-ВО", Qt.AlignCenter),
-            ("АУКЦИОН / ШТ", Qt.AlignRight | Qt.AlignVCenter),
-            ("СКИДКА", Qt.AlignCenter),
-            ("СКУПКА / ШТ", Qt.AlignRight | Qt.AlignVCenter),
-            ("ИТОГО СКУП.", Qt.AlignRight | Qt.AlignVCenter),
-            ("ЧИСТЫЙ ПЛЮС", Qt.AlignRight | Qt.AlignVCenter),
-            ("РЫНОК / 24Ч", Qt.AlignCenter),
-            ("", Qt.AlignCenter),
+            ("ПРЕДМЕТ", Qt.AlignLeft | Qt.AlignVCenter, "Название и категория предмета. Двойной клик открывает предмет на вкладке «Рынок»."),
+            ("ТИР", Qt.AlignCenter, "Редкость и уровень заточки (можно менять прямо в таблице)."),
+            ("КОЛ-ВО", Qt.AlignCenter, "Количество штук в сделке (меняется прямо в таблице)."),
+            ("АУКЦИОН / ШТ", Qt.AlignRight | Qt.AlignVCenter, "Оптимальная цена продажи 1 шт на аукционе. Двойной клик — ввести цену вручную."),
+            ("СКИДКА", Qt.AlignCenter, "Индивидуальная скидка для строки. Уменьшите до минимума, чтобы вернуть общую скидку списка."),
+            ("СКУПКА / ШТ", Qt.AlignRight | Qt.AlignVCenter, "Сколько платить продавцу за 1 штуку с учётом скидки и округления."),
+            ("ИТОГО СКУП.", Qt.AlignRight | Qt.AlignVCenter, "Полная сумма, которую вы отдаёте продавцу за эту позицию."),
+            ("ЧИСТЫЙ ПЛЮС", Qt.AlignRight | Qt.AlignVCenter, "Ваша чистая прибыль и ROI% после перепродажи на аукционе с учётом комиссии."),
+            ("РЫНОК / 24Ч", Qt.AlignCenter, "Сколько продаж за 24 часа и сколько штук сейчас выставлено на аукционе."),
+            ("ДЕЙСТВИЯ", Qt.AlignCenter, "Открыть на рынке (📈), задать цену аука вручную (✎) или удалить строку (✕)."),
         ]
-        for idx, (text, align) in enumerate(col_headers):
-            from PySide6.QtWidgets import QTableWidgetItem
+        for idx, (text, align, tip) in enumerate(col_headers):
             hi = QTableWidgetItem(text)
             hi.setTextAlignment(align)
+            hi.setToolTip(tip)
             self._table.setHorizontalHeaderItem(idx, hi)
         self._table.verticalHeader().setVisible(False)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1041,7 +1179,7 @@ class QtBuyoutCalculatorPage(QWidget):
         self._table.setColumnWidth(1, 166)
         self._table.setColumnWidth(2, 82)
         self._table.setColumnWidth(3, 128)
-        self._table.setColumnWidth(4, 96)
+        self._table.setColumnWidth(4, 106)
         self._table.setColumnWidth(5, 118)
         self._table.setColumnWidth(6, 122)
         self._table.setColumnWidth(7, 130)
@@ -1065,13 +1203,13 @@ class QtBuyoutCalculatorPage(QWidget):
 
         dc_hdr = QHBoxLayout()
         dc_title = QLabel("🤝 Итог сделки")
-        dc_title.setStyleSheet("font-size: 14px; font-weight: 800; color: #f8fafc; background: transparent;")
+        dc_title.setStyleSheet(f"font-size: 14px; font-weight: 800; color: {c['text_primary']}; background: transparent;")
         dc_hdr.addWidget(dc_title)
         dc_hdr.addStretch(1)
         self._deal_counts_lbl = QLabel("Позиций: 0 · Шт: 0")
         self._deal_counts_lbl.setStyleSheet(
-            "font-size: 12px; font-weight: 700; color: #94a3b8; "
-            "background-color: #090e1a; border: 1px solid #1b2842; border-radius: 6px; padding: 2px 8px;"
+            f"font-size: 12px; font-weight: 700; color: {c['text_secondary']}; "
+            f"background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 2px 9px;"
         )
         dc_hdr.addWidget(self._deal_counts_lbl)
         dcl.addLayout(dc_hdr)
@@ -1079,33 +1217,64 @@ class QtBuyoutCalculatorPage(QWidget):
         tiles_row = QHBoxLayout()
         tiles_row.setSpacing(8)
 
-        def _make_metric_tile(title: str, accent_hex: str, val_color: str, val_size: int = 16) -> tuple[QFrame, QLabel, QLabel]:
+        def _make_metric_tile(
+            title: str,
+            accent_hex: str,
+            val_color: str,
+            tip_title: str,
+            tip_body: str,
+            val_size: int = 16,
+        ) -> tuple[QFrame, QLabel, QLabel]:
             tile = QFrame()
             tile.setObjectName("buyoutMetricTile")
             tile.setStyleSheet(
-                f"QFrame#buyoutMetricTile {{ background-color: #090e1a; border: 1px solid #1c2942; "
-                f"border-left: 3px solid {accent_hex}; border-radius: 8px; }}"
+                f"QFrame#buyoutMetricTile {{ background-color: {c['bg_input']}; border: 1px solid {c['border']}; "
+                f"border-radius: 10px; }}"
             )
+            tile.setToolTip(format_rich_tooltip(tip_title, tip_body))
             tl = QVBoxLayout(tile)
             tl.setContentsMargins(10, 7, 10, 7)
             tl.setSpacing(2)
             t_lbl = QLabel(title)
-            t_lbl.setStyleSheet("font-size: 10px; font-weight: 800; color: #94a3b8; letter-spacing: 0.5px; background: transparent;")
+            t_lbl.setStyleSheet(
+                f"font-size: 10px; font-weight: 800; color: {c['text_secondary']}; letter-spacing: 0.5px; background: transparent;"
+            )
             v_lbl = QLabel("—")
             v_lbl.setStyleSheet(
                 f"font-size: {val_size}px; font-weight: 800; color: {val_color}; "
                 "font-family: 'Consolas', 'Cascadia Mono', monospace; background: transparent;"
             )
             sub_lbl = QLabel("")
-            sub_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #94a3b8; background: transparent;")
+            sub_lbl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {c['text_muted']}; background: transparent;")
             tl.addWidget(t_lbl)
             tl.addWidget(v_lbl)
             tl.addWidget(sub_lbl)
             return tile, v_lbl, sub_lbl
 
-        tile_buy, self._tot_buy_lbl, self._tot_buy_sub = _make_metric_tile("ОТДАТЬ ПРОДАВЦУ", "#38bdf8", "#38bdf8", 17)
-        tile_sell, self._tot_sell_lbl, self._tot_sell_sub = _make_metric_tile("АУКЦИОН (ЧИСТЫМИ)", "#64748b", "#f1f5f9", 15)
-        tile_prof, self._tot_profit_lbl, self._tot_profit_sub = _make_metric_tile("ЧИСТАЯ ПРИБЫЛЬ", "#22c55e", "#4ade80", 17)
+        tile_buy, self._tot_buy_lbl, self._tot_buy_sub = _make_metric_tile(
+            "ОТДАТЬ ПРОДАВЦУ",
+            "#2dd4bf",
+            "#2dd4bf",
+            "Сумма к оплате продавцу",
+            "Итоговая сумма, которую вы отдаёте продавцу за все позиции в списке.",
+            17,
+        )
+        tile_sell, self._tot_sell_lbl, self._tot_sell_sub = _make_metric_tile(
+            "АУКЦИОН (ЧИСТЫМИ)",
+            c["text_muted"],
+            c["text_primary"],
+            "Выручка с аукциона после комиссии",
+            "Сколько денег придёт на ваш баланс после продажи всех предметов на аукционе за вычетом комиссии.",
+            15,
+        )
+        tile_prof, self._tot_profit_lbl, self._tot_profit_sub = _make_metric_tile(
+            "ЧИСТАЯ ПРИБЫЛЬ",
+            c["green"],
+            c["green_soft"],
+            "Ваш чистый заработок",
+            "Разница между выручкой с аукциона (после комиссии) и суммой, отданной продавцу.",
+            17,
+        )
         self._tile_prof = tile_prof
 
         tiles_row.addWidget(tile_buy, 1)
@@ -1116,12 +1285,18 @@ class QtBuyoutCalculatorPage(QWidget):
         dc_foot = QHBoxLayout()
         dc_foot.setSpacing(10)
         self._tot_hint_lbl = QLabel("Добавьте предметы выше — цены подтянутся автоматически.")
-        self._tot_hint_lbl.setStyleSheet("font-size: 12px; color: #94a3b8; background: transparent;")
+        self._tot_hint_lbl.setStyleSheet(f"font-size: 12px; color: {c['text_secondary']}; background: transparent;")
         dc_foot.addWidget(self._tot_hint_lbl, 1)
 
         self._copy_offer_btn = QPushButton("🤝 Копировать оффер")
         self._copy_offer_btn.setObjectName("buyoutOfferBtn")
-        self._copy_offer_btn.setToolTip("Скопировать список и итоговую сумму для продавца в ЛС (без вашей прибыли)")
+        self._copy_offer_btn.setCursor(Qt.PointingHandCursor)
+        self._copy_offer_btn.setToolTip(
+            format_rich_tooltip(
+                "Оффер для продавца в ЛС",
+                "Копирует аккуратный список предметов с вашими ценами скупки и итоговой суммой. Ваша прибыль и ROI в текст НЕ попадают.",
+            )
+        )
         self._copy_offer_btn.clicked.connect(self._copy_deal_offer)
         dc_foot.addWidget(self._copy_offer_btn)
         dcl.addLayout(dc_foot)
@@ -1136,14 +1311,15 @@ class QtBuyoutCalculatorPage(QWidget):
         ccl.setSpacing(8)
 
         cc_hdr = QHBoxLayout()
-        cc_title = QLabel("📢 Текст для спама в чат")
-        cc_title.setStyleSheet("font-size: 14px; font-weight: 800; color: #f8fafc; background: transparent;")
+        cc_title = QLabel("📢 Текст для торгового чата")
+        cc_title.setStyleSheet(f"font-size: 14px; font-weight: 800; color: {c['text_primary']}; background: transparent;")
         cc_hdr.addWidget(cc_title)
         cc_hdr.addStretch(1)
         self._chat_len_lbl = QLabel("0 симв.")
+        self._chat_len_lbl.setToolTip("Длина сообщения в символах (если больше 220, игровой чат может обрезать конец)")
         self._chat_len_lbl.setStyleSheet(
-            "font-size: 12px; font-weight: 700; color: #94a3b8; "
-            "background-color: #090e1a; border: 1px solid #1b2842; border-radius: 6px; padding: 2px 8px;"
+            f"font-size: 12px; font-weight: 700; color: {c['text_secondary']}; "
+            f"background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 2px 9px;"
         )
         cc_hdr.addWidget(self._chat_len_lbl)
         ccl.addLayout(cc_hdr)
@@ -1151,24 +1327,27 @@ class QtBuyoutCalculatorPage(QWidget):
         cc_opts = QHBoxLayout()
         cc_opts.setSpacing(8)
         p_lbl = QLabel("Начало:")
-        p_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #cbd5e1; background: transparent;")
+        p_lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {c['text_secondary']}; background: transparent;")
         cc_opts.addWidget(p_lbl)
         self._chat_prefix_inp = QLineEdit()
         self._chat_prefix_inp.setFixedWidth(106)
         self._chat_prefix_inp.setPlaceholderText("Скупаю:")
+        self._chat_prefix_inp.setToolTip("Текст в начале сообщения для торгового чата")
         self._chat_prefix_inp.textChanged.connect(self._on_chat_opts_changed)
         cc_opts.addWidget(self._chat_prefix_inp)
 
         s_lbl = QLabel("Конец:")
-        s_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #cbd5e1; background: transparent;")
+        s_lbl.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {c['text_secondary']}; background: transparent;")
         cc_opts.addWidget(s_lbl)
         self._chat_suffix_inp = QLineEdit()
         self._chat_suffix_inp.setFixedWidth(82)
         self._chat_suffix_inp.setPlaceholderText("в ЛС")
+        self._chat_suffix_inp.setToolTip("Текст в конце сообщения (например «в ЛС» или ваш ник)")
         self._chat_suffix_inp.textChanged.connect(self._on_chat_opts_changed)
         cc_opts.addWidget(self._chat_suffix_inp)
 
         self._chat_compact_chk = QCheckBox("Компактно (850к)")
+        self._chat_compact_chk.setToolTip("Сокращает цены в сообщении: 850к вместо 850 000, 1.25кк вместо 1 250 000")
         self._chat_compact_chk.toggled.connect(self._on_chat_opts_changed)
         cc_opts.addWidget(self._chat_compact_chk)
         cc_opts.addStretch(1)
@@ -1181,7 +1360,9 @@ class QtBuyoutCalculatorPage(QWidget):
 
         self._copy_chat_btn = QPushButton("📢 Копировать")
         self._copy_chat_btn.setObjectName("buyoutCyanBtn")
+        self._copy_chat_btn.setCursor(Qt.PointingHandCursor)
         self._copy_chat_btn.setFixedHeight(54)
+        self._copy_chat_btn.setToolTip("Скопировать готовый текст прайса для вставки в игровой торговый чат")
         self._copy_chat_btn.clicked.connect(self._copy_chat_message)
         cc_msg_row.addWidget(self._copy_chat_btn)
         ccl.addLayout(cc_msg_row)
@@ -1194,10 +1375,10 @@ class QtBuyoutCalculatorPage(QWidget):
         self._search_popup.setIconSize(QSize(24, 24))
         self._search_popup.setFocusPolicy(Qt.NoFocus)
         self._search_popup.setStyleSheet(
-            "QListWidget { background-color: #0d1424; border: 1px solid #38bdf8; border-radius: 8px; padding: 4px; font-size: 13px; }"
-            "QListWidget::item { padding: 6px 8px; border-radius: 6px; color: #f1f5f9; }"
-            "QListWidget::item:selected { background-color: #1a3357; color: #ffffff; }"
-            "QListWidget::item:hover { background-color: #142642; }"
+            f"QListWidget {{ background-color: {c['bg_surface']}; border: 1px solid {c['blue_soft']}; border-radius: 9px; padding: 4px; font-size: 13px; }}"
+            f"QListWidget::item {{ padding: 6px 8px; border-radius: 6px; color: {c['text_primary']}; }}"
+            f"QListWidget::item:selected {{ background-color: {c['bg_selected']}; color: #ffffff; }}"
+            f"QListWidget::item:hover {{ background-color: {c['bg_hover']}; }}"
         )
         self._search_popup.hide()
         self._search_popup.itemClicked.connect(self._on_search_popup_clicked)
@@ -1223,7 +1404,7 @@ class QtBuyoutCalculatorPage(QWidget):
                     self._hide_search_popup()
                     return True
             elif event.type() == QEvent.FocusOut:
-                QTimer.singleShot(140, self._hide_search_popup)
+                self._popup_hide_timer.start()
         return super().eventFilter(obj, event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -1270,8 +1451,16 @@ class QtBuyoutCalculatorPage(QWidget):
         return QIcon(make_fallback_pixmap(size, col))
 
     def _on_search_text_changed(self, text: str) -> None:
-        q = text.strip()
         self._selected_search_item_id = None
+        if len(text.strip()) < 2:
+            self._search_timer.stop()
+            self._hide_search_popup()
+            self._update_add_tier_controls(None)
+            return
+        self._search_timer.start()
+
+    def _apply_search_popup(self) -> None:
+        q = self._search_inp.text().strip()
         if len(q) < 2:
             self._hide_search_popup()
             self._update_add_tier_controls(None)
@@ -1286,16 +1475,20 @@ class QtBuyoutCalculatorPage(QWidget):
         exact = next((h for h in hits if h.name_ru.lower() == q.lower()), hits[0])
         self._update_add_tier_controls(exact)
 
-        self._search_popup.clear()
-        for it in hits:
-            lw = QListWidgetItem(f"{it.name_ru}   —   {it.category_ru}")
-            lw.setData(Qt.UserRole, it.item_id)
-            lw.setIcon(self._get_item_icon(it.item_id, it.category, it.color, 24))
-            col = get_rarity_hex(it.category, it.color)
-            if col:
-                lw.setForeground(QColor(col))
-            self._search_popup.addItem(lw)
-        self._search_popup.setCurrentRow(0)
+        self._search_popup.setUpdatesEnabled(False)
+        try:
+            self._search_popup.clear()
+            for it in hits:
+                lw = QListWidgetItem(f"{it.name_ru}   —   {it.category_ru}")
+                lw.setData(Qt.UserRole, it.item_id)
+                lw.setIcon(self._get_item_icon(it.item_id, it.category, it.color, 24))
+                col = get_rarity_hex(it.category, it.color)
+                if col:
+                    lw.setForeground(QColor(col))
+                self._search_popup.addItem(lw)
+            self._search_popup.setCurrentRow(0)
+        finally:
+            self._search_popup.setUpdatesEnabled(True)
         was_hidden = not self._search_popup.isVisible()
         self._search_popup.show()
         self._position_search_popup(animate=was_hidden)
@@ -1422,7 +1615,7 @@ class QtBuyoutCalculatorPage(QWidget):
                 None,
             )
             if existing is not None:
-                existing.amount += new_it.amount
+                existing.amount = min(999_999, existing.amount + max(1, int(new_it.amount)))
                 existing.is_stackable = existing.is_stackable or existing.amount > 1
                 touched_ids.add(existing.entry_id)
             else:
@@ -1464,6 +1657,7 @@ class QtBuyoutCalculatorPage(QWidget):
             btn = QPushButton(label)
             btn.setObjectName("buyoutListTab")
             btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
             btn.setChecked(idx == self._current_idx)
             btn.clicked.connect(lambda _c=False, i=idx: self._switch_list(i))
             self._tabs_lay.addWidget(btn)
@@ -1480,13 +1674,14 @@ class QtBuyoutCalculatorPage(QWidget):
             self._market_data,
             commission_pct=self.config.commission_pct,
         )
+        prev_stack_idx = self._body_stack.currentIndex()
         self._rebuild_list_tabs()
         self._rebuild_table()
         self._update_summary_and_chat()
-        _subtle_fade_widget(self._body_stack, start_opacity=0.84, duration_ms=125)
+        if self._body_stack.currentIndex() == prev_stack_idx:
+            fade_in_widget(self._body_stack.currentWidget(), duration_ms=125, start_opacity=0.86)
         if any(it.optimal_sell_unit is None and it.manual_ref_unit is None for it in self.current_list.items):
-            if not self._fetching:
-                self._start_fetch_prices(force_refresh=False)
+            self._start_fetch_prices(force_refresh=False)
 
     def _create_new_list(self) -> None:
         name, ok = QInputDialog.getText(self, "Новый список скупки", "Название списка:", text="Новый прайс")
@@ -1655,6 +1850,7 @@ class QtBuyoutCalculatorPage(QWidget):
                 it.price_loading = True
         self._refresh_btn.setEnabled(False)
         self._refresh_btn.setText("⏳ Загрузка...")
+        self._fetch_pulse_dot.set_state("paused")
         if self._table.rowCount() == len(bl.items):
             self._refresh_row_numbers_only()
         else:
@@ -1666,6 +1862,12 @@ class QtBuyoutCalculatorPage(QWidget):
         comm = self.config.commission_pct
 
         def _worker() -> None:
+            def _emit_prog(d: int, t: int) -> None:
+                try:
+                    self._fetch_progress_sig.emit(gen, d, t)
+                except RuntimeError:
+                    pass
+
             try:
                 mdata = fetch_buyout_prices(
                     snapshot_list,
@@ -1677,11 +1879,17 @@ class QtBuyoutCalculatorPage(QWidget):
                     commission_pct=comm,
                     stop_event=self._stop_event,
                     force_refresh=force_refresh,
-                    progress_cb=lambda d, t: self._fetch_progress_sig.emit(gen, d, t),
+                    progress_cb=_emit_prog,
                 )
-                self._fetch_done_sig.emit(gen, list_id, mdata)
+                try:
+                    self._fetch_done_sig.emit(gen, list_id, mdata)
+                except RuntimeError:
+                    pass
             except Exception as exc:
-                self._fetch_error_sig.emit(gen, str(exc))
+                try:
+                    self._fetch_error_sig.emit(gen, str(exc))
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, name="buyout-fetch", daemon=True).start()
 
@@ -1697,6 +1905,7 @@ class QtBuyoutCalculatorPage(QWidget):
         self._fetching = False
         self._refresh_btn.setEnabled(True)
         self._refresh_btn.setText("↻ Обновить цены")
+        self._fetch_pulse_dot.set_state("idle")
         if isinstance(mdata_obj, dict):
             self._market_data.update(mdata_obj)
         recalculate_list_with_market_data(
@@ -1712,6 +1921,7 @@ class QtBuyoutCalculatorPage(QWidget):
         if self.current_list.items:
             self._pulse_rows(list(range(len(self.current_list.items))), rgb=(74, 222, 128))
         self.on_status(f"Скупка: цены обновлены ({len(self.current_list.items)} поз.).")
+        show_toast(self, f"Цены обновлены ({len(self.current_list.items)} поз.)", kind="success", duration_ms=2000)
 
     def _on_fetch_error(self, gen: int, err: str) -> None:
         if gen != self._fetch_gen:
@@ -1719,6 +1929,7 @@ class QtBuyoutCalculatorPage(QWidget):
         self._fetching = False
         self._refresh_btn.setEnabled(True)
         self._refresh_btn.setText("↻ Обновить цены")
+        self._fetch_pulse_dot.set_state("error")
         for it in self.current_list.items:
             it.price_loading = False
         if self._table.rowCount() == len(self.current_list.items):
@@ -1726,6 +1937,7 @@ class QtBuyoutCalculatorPage(QWidget):
         else:
             self._rebuild_table()
         self.on_status(f"Ошибка обновления цен скупки: {err}")
+        show_toast(self, f"Ошибка обновления цен: {err}", kind="error", duration_ms=3000)
 
     def _on_icon_ready(self, _item_id: str) -> None:
         if self._active and not self._icon_refresh_timer.isActive():
@@ -1792,12 +2004,16 @@ class QtBuyoutCalculatorPage(QWidget):
             self._table.setColumnWidth(1, 48)
 
         self._rebuilding_ui = True
+        self._table.setUpdatesEnabled(False)
+        self._table.blockSignals(True)
         try:
             self._table.setRowCount(len(bl.items))
             for row, it in enumerate(bl.items):
                 self._table.setRowHeight(row, 62)
                 self._populate_row(row, it, bl)
         finally:
+            self._table.blockSignals(False)
+            self._table.setUpdatesEnabled(True)
             self._rebuilding_ui = False
 
     def _populate_row(self, row: int, it: BuyoutItem, bl: BuyoutList) -> None:
@@ -1810,15 +2026,15 @@ class QtBuyoutCalculatorPage(QWidget):
         nl.setSpacing(10)
 
         border_hex = (
-            QUALITY_UI_HEX.get(it.qlt, "#334155")
+            QUALITY_UI_HEX.get(it.qlt, "#383c46")
             if item_supports_quality(it.item_id, it.category)
-            else (get_rarity_hex(it.category, it.color) or "#334155")
+            else (get_rarity_hex(it.category, it.color) or "#383c46")
         )
         ico_frame = QFrame()
         ico_frame.setObjectName("buyoutIconFrame")
         ico_frame.setFixedSize(40, 40)
         ico_frame.setStyleSheet(
-            f"QFrame#buyoutIconFrame {{ background-color: #0e1628; border: 1px solid {border_hex}; border-radius: 8px; }}"
+            f"QFrame#buyoutIconFrame {{ background-color: #131519; border: 1px solid {border_hex}; border-radius: 8px; }}"
         )
         ifl = QVBoxLayout(ico_frame)
         ifl.setContentsMargins(4, 4, 4, 4)
@@ -1884,7 +2100,7 @@ class QtBuyoutCalculatorPage(QWidget):
         else:
             dash_w = QLabel("—")
             dash_w.setAlignment(Qt.AlignCenter)
-            dash_w.setStyleSheet("font-size: 13px; color: #475569; background: transparent;")
+            dash_w.setStyleSheet("font-size: 13px; color: #4e525d; background: transparent;")
             self._table.setCellWidget(row, 1, dash_w)
 
         # Col 2: Quantity SpinBox inside vertically centered wrapper (zero margin distortion)
@@ -1920,7 +2136,7 @@ class QtBuyoutCalculatorPage(QWidget):
         disc_spin.setPrefix("-")
         disc_spin.setSuffix("%")
         disc_spin.setSpecialValueText(f"общ -{bl.discount_pct:g}%")
-        disc_spin.setFixedSize(86, 32)
+        disc_spin.setFixedSize(96, 32)
         disc_spin.setAlignment(Qt.AlignCenter)
         disc_spin.setValue(it.discount_override_pct if it.discount_override_pct is not None else -1.0)
         disc_spin.setToolTip("Индивидуальная скидка для этой строки. Уменьшите до минимума, чтобы вернуть общую.")
@@ -1952,8 +2168,8 @@ class QtBuyoutCalculatorPage(QWidget):
         b_mkt.setFixedSize(28, 28)
         b_mkt.setToolTip("Открыть предмет на вкладке «Рынок и история»")
         b_mkt.setStyleSheet(
-            "QPushButton { background: #121c30; border: 1px solid #243452; border-radius: 6px; padding: 0; font-size: 13px; }"
-            "QPushButton:hover { background: #1d355e; border-color: #38bdf8; }"
+            "QPushButton { background: #181a1f; border: 1px solid #31353f; border-radius: 6px; padding: 0; font-size: 13px; }"
+            "QPushButton:hover { background: #2a2118; border-color: #2dd4bf; }"
         )
         b_mkt.clicked.connect(lambda _c=False, eid=it.entry_id: self._open_row_in_market(eid))
         al.addWidget(b_mkt)
@@ -1962,7 +2178,7 @@ class QtBuyoutCalculatorPage(QWidget):
         b_man.setFixedSize(28, 28)
         b_man.setToolTip("Задать цену аукциона вручную (или сбросить на авто)")
         b_man.setStyleSheet(
-            "QPushButton { background: #121c30; border: 1px solid #243452; border-radius: 6px; padding: 0; font-size: 13px; color: #e2e8f0; }"
+            "QPushButton { background: #181a1f; border: 1px solid #31353f; border-radius: 6px; padding: 0; font-size: 13px; color: #e2e8f0; }"
             "QPushButton:hover { background: #3b2d12; border-color: #f59e0b; color: #fde68a; }"
         )
         b_man.clicked.connect(lambda _c=False, eid=it.entry_id: self._edit_row_manual_price(eid))
@@ -1972,7 +2188,7 @@ class QtBuyoutCalculatorPage(QWidget):
         b_rm.setFixedSize(28, 28)
         b_rm.setToolTip("Удалить строку")
         b_rm.setStyleSheet(
-            "QPushButton { background: #121c30; border: 1px solid #243452; border-radius: 6px; padding: 0; font-size: 12px; font-weight: 800; color: #cbd5e1; }"
+            "QPushButton { background: #181a1f; border: 1px solid #31353f; border-radius: 6px; padding: 0; font-size: 12px; font-weight: 800; color: #cbd5e1; }"
             "QPushButton:hover { background: #45151a; border-color: #ef4444; color: #fecaca; }"
         )
         b_rm.clicked.connect(lambda _c=False, eid=it.entry_id: self._remove_row(eid))
@@ -2003,12 +2219,16 @@ class QtBuyoutCalculatorPage(QWidget):
             )
             ico_fr = cell0.findChild(QFrame, "buyoutIconFrame")
             if ico_fr is not None:
-                ico_fr.setStyleSheet(
-                    f"QFrame#buyoutIconFrame {{ background-color: #0e1628; border: 1px solid {name_color}; border-radius: 8px; }}"
+                _set_ss_if_changed(
+                    ico_fr,
+                    f"QFrame#buyoutIconFrame {{ background-color: #131519; border: 1px solid {name_color}; border-radius: 8px; }}",
                 )
             n_lbl = cell0.findChild(QLabel, "buyoutRowName")
             if n_lbl is not None:
-                n_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {name_color}; background: transparent;")
+                _set_ss_if_changed(
+                    n_lbl,
+                    f"font-size: 14px; font-weight: 700; color: {name_color}; background: transparent;",
+                )
             sub_lbl = cell0.findChild(QLabel, "buyoutRowSub")
             if sub_lbl is not None:
                 sub_parts = [it.category_ru]
@@ -2017,10 +2237,11 @@ class QtBuyoutCalculatorPage(QWidget):
                 if it.warning:
                     sub_parts.append(f"⚠ {it.warning}")
                 sub_lbl.setText("  ·  ".join(sub_parts))
-                sub_lbl.setStyleSheet(
+                _set_ss_if_changed(
+                    sub_lbl,
                     "font-size: 11px; font-weight: 600; color: #fbbf24; background: transparent;"
                     if it.warning
-                    else "font-size: 11px; font-weight: 600; color: #94a3b8; background: transparent;"
+                    else "font-size: 11px; font-weight: 600; color: #94a3b8; background: transparent;",
                 )
 
         # Col 4: Discount spinbox special value text & override highlight
@@ -2029,9 +2250,15 @@ class QtBuyoutCalculatorPage(QWidget):
         if isinstance(disc_w, QDoubleSpinBox):
             disc_w.setSpecialValueText(f"общ -{bl.discount_pct:g}%")
             if it.discount_override_pct is not None:
-                disc_w.setStyleSheet("font-size: 12px; font-weight: 700; color: #fbbf24; border-color: #d97706; padding: 2px 4px;")
+                _set_ss_if_changed(
+                    disc_w,
+                    "font-size: 12px; font-weight: 700; color: #fbbf24; border-color: #d97706; padding: 2px 4px;",
+                )
             else:
-                disc_w.setStyleSheet("font-size: 12px; font-weight: 600; color: #e2e8f0; padding: 2px 4px;")
+                _set_ss_if_changed(
+                    disc_w,
+                    "font-size: 12px; font-weight: 600; color: #e2e8f0; padding: 2px 4px;",
+                )
 
         # Col 3: Optimal Auction Reference Price / unit
         cell3 = self._table.cellWidget(row, 3)
@@ -2079,9 +2306,9 @@ class QtBuyoutCalculatorPage(QWidget):
             if it.buy_unit is not None and it.buy_unit > 0:
                 t5 = f"{fmt_rub(it.buy_unit)} ₽"
                 b5 = format_chat_price(it.buy_unit, True) if (bl.chat_compact and it.buy_unit >= 1000) else "за 1 шт"
-                c5, bc5 = "#38bdf8", "#7dd3fc"
+                c5, bc5 = "#2dd4bf", "#5eead4"
             else:
-                t5, b5, c5, bc5 = "—", "", "#475569", "#475569"
+                t5, b5, c5, bc5 = "—", "", "#4e525d", "#4e525d"
             if top5 is not None:
                 top5.setText(t5)
                 top5.setStyleSheet(
@@ -2102,7 +2329,7 @@ class QtBuyoutCalculatorPage(QWidget):
                 b6 = f"{format_chat_price(it.buy_total, True)} (×{it.amount})" if it.amount > 1 else ""
                 c6, bc6 = "#ffffff", "#94a3b8"
             else:
-                t6, b6, c6, bc6 = "—", "", "#475569", "#475569"
+                t6, b6, c6, bc6 = "—", "", "#4e525d", "#4e525d"
             if top6 is not None:
                 top6.setText(t6)
                 top6.setStyleSheet(
@@ -2119,22 +2346,27 @@ class QtBuyoutCalculatorPage(QWidget):
             top7 = cell7.findChild(QLabel, "profTop")
             bot7 = cell7.findChild(QLabel, "profBot")
             if it.profit_total is not None and it.roi_pct is not None:
-                sign = "+" if it.profit_total >= 0 else ""
+                sign = "+" if it.profit_total > 0 else ""
                 t7 = f"{sign}{fmt_rub(it.profit_total)} ₽"
                 b7 = f"ROI {sign}{it.roi_pct:.1f}%"
-                c7 = "#4ade80" if it.profit_total > 0 else "#f87171"
-                bc7 = "#86efac" if it.profit_total > 0 else "#fca5a5"
+                if it.profit_total > 0:
+                    c7, bc7 = "#4ade80", "#86efac"
+                elif it.profit_total < 0:
+                    c7, bc7 = "#f87171", "#fca5a5"
+                else:
+                    c7, bc7 = "#e2e8f0", "#94a3b8"
             else:
-                t7, b7, c7, bc7 = "—", "", "#475569", "#475569"
+                t7, b7, c7, bc7 = "—", "", "#4e525d", "#4e525d"
             if top7 is not None:
                 top7.setText(t7)
-                top7.setStyleSheet(
+                _set_ss_if_changed(
+                    top7,
                     f"font-size: 14px; font-weight: 800; color: {c7}; "
-                    "font-family: 'Consolas', 'Cascadia Mono', monospace; background: transparent;"
+                    "font-family: 'Consolas', 'Cascadia Mono', monospace; background: transparent;",
                 )
             if bot7 is not None:
                 bot7.setText(b7)
-                bot7.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {bc7}; background: transparent;")
+                _set_ss_if_changed(bot7, f"font-size: 11px; font-weight: 700; color: {bc7}; background: transparent;")
             cell7.setToolTip(
                 f"Чистая прибыль после перепродажи на ауке с комиссией {self.config.commission_pct:.1f}%"
             )
@@ -2150,7 +2382,7 @@ class QtBuyoutCalculatorPage(QWidget):
                 c8 = "#e2e8f0" if it.sales_24h > 0 else "#fbbf24"
                 bc8 = "#94a3b8"
             else:
-                t8, b8, c8, bc8 = "—", "", "#475569", "#475569"
+                t8, b8, c8, bc8 = "—", "", "#4e525d", "#4e525d"
             if top8 is not None:
                 top8.setText(t8)
                 top8.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {c8}; background: transparent;")
@@ -2268,7 +2500,7 @@ class QtBuyoutCalculatorPage(QWidget):
 
         def _fmt(v: float) -> str:
             if signed:
-                s = "+" if v >= 0 else ""
+                s = "+" if v > 0 else ""
                 return f"{s}{fmt_rub(v)} ₽"
             return f"{fmt_rub(v)} ₽"
 
@@ -2286,29 +2518,32 @@ class QtBuyoutCalculatorPage(QWidget):
         anim.start(QVariantAnimation.DeleteWhenStopped)
 
     def _pulse_rows(self, rows: list[int], *, rgb: tuple[int, int, int] = (56, 189, 248)) -> None:
-        """Very gentle 240ms accent tint fade on updated/added rows."""
+        """Very gentle 200ms accent tint fade on col 0 of updated/added rows."""
         if not _animations_enabled() or not self.isVisible() or not rows:
             return
         targets: list[QWidget] = []
         for r in rows[:24]:
             if r < 0 or r >= self._table.rowCount():
                 continue
-            for col in (0, 3, 5, 6, 7):
-                w = self._table.cellWidget(r, col)
-                if w is not None:
-                    targets.append(w)
+            w = self._table.cellWidget(r, 0)
+            if w is not None:
+                targets.append(w)
         if not targets:
             return
 
         red, grn, blu = rgb
         anim = QVariantAnimation(self)
-        anim.setDuration(240)
+        anim.setDuration(200)
         anim.setStartValue(36)
         anim.setEndValue(0)
         anim.setEasingCurve(QEasingCurve.OutCubic)
+        last_step = [-1]
 
         def _apply(val: object) -> None:
-            alpha = max(0, int(val))
+            alpha = (max(0, int(val)) // 6) * 6
+            if alpha == last_step[0]:
+                return
+            last_step[0] = alpha
             ss = (
                 f"QWidget#buyoutRowCell {{ background-color: rgba({red}, {grn}, {blu}, {alpha}); }}"
                 if alpha > 0
@@ -2345,29 +2580,35 @@ class QtBuyoutCalculatorPage(QWidget):
             self._animate_metric_label("sell", self._tot_sell_lbl, summary.total_sell_net, signed=False)
             self._tot_sell_sub.setText(f"ком. -{fmt_rub(summary.total_commission)} ₽")
 
-            sign = "+" if summary.total_profit >= 0 else ""
+            sign = "+" if summary.total_profit > 0 else ""
             self._animate_metric_label("profit", self._tot_profit_lbl, summary.total_profit, signed=True)
             self._tot_profit_sub.setText(f"ROI {sign}{summary.total_roi_pct:.1f}%")
 
-            is_pos = summary.total_profit > 0
-            p_color = "#4ade80" if is_pos else "#f87171"
-            p_sub_color = "#86efac" if is_pos else "#fca5a5"
-            p_accent = "#22c55e" if is_pos else "#ef4444"
-            self._tot_profit_lbl.setStyleSheet(
+            if summary.total_profit > 0:
+                p_color, p_sub_color, p_accent = "#4ade80", "#86efac", "#22c55e"
+            elif summary.total_profit < 0:
+                p_color, p_sub_color, p_accent = "#f87171", "#fca5a5", "#ef4444"
+            else:
+                p_color, p_sub_color, p_accent = "#e2e8f0", "#94a3b8", UI_COLORS["border"]
+            _set_ss_if_changed(
+                self._tot_profit_lbl,
                 f"font-size: 17px; font-weight: 800; color: {p_color}; "
-                "font-family: 'Consolas', 'Cascadia Mono', monospace; background: transparent;"
+                "font-family: 'Consolas', 'Cascadia Mono', monospace; background: transparent;",
             )
-            self._tot_profit_sub.setStyleSheet(
-                f"font-size: 11px; font-weight: 700; color: {p_sub_color}; background: transparent;"
+            _set_ss_if_changed(
+                self._tot_profit_sub,
+                f"font-size: 11px; font-weight: 700; color: {p_sub_color}; background: transparent;",
             )
-            self._tile_prof.setStyleSheet(
-                f"QFrame#buyoutMetricTile {{ background-color: #090e1a; border: 1px solid #1c2942; "
-                f"border-left: 3px solid {p_accent}; border-radius: 8px; }}"
+            _set_ss_if_changed(
+                self._tile_prof,
+                f"QFrame#buyoutMetricTile {{ background-color: {UI_COLORS['bg_input']}; border: 1px solid {p_accent}; "
+                f"border-radius: 10px; }}",
             )
             self._tot_hint_lbl.setText(
                 f"Валовая продажа: {fmt_rub(summary.total_sell_gross)} ₽ (комиссия {self.config.commission_pct:.0f}%)"
             )
         else:
+            self._stop_metric_anims()
             self._metric_vals["buy"] = 0.0
             self._metric_vals["sell"] = 0.0
             self._metric_vals["profit"] = 0.0
@@ -2382,8 +2623,8 @@ class QtBuyoutCalculatorPage(QWidget):
                 "font-family: 'Consolas', 'Cascadia Mono', monospace; background: transparent;"
             )
             self._tile_prof.setStyleSheet(
-                "QFrame#buyoutMetricTile { background-color: #090e1a; border: 1px solid #1c2942; "
-                "border-left: 3px solid #22c55e; border-radius: 8px; }"
+                f"QFrame#buyoutMetricTile {{ background-color: {UI_COLORS['bg_input']}; border: 1px solid {UI_COLORS['border']}; "
+                f"border-radius: 10px; }}"
             )
             self._tot_hint_lbl.setText("Добавьте предметы выше — цены подтянутся автоматически.")
 
@@ -2393,13 +2634,12 @@ class QtBuyoutCalculatorPage(QWidget):
         self._chat_len_lbl.setText(f"{n_chars} симв.")
         if n_chars > 220:
             self._chat_len_lbl.setStyleSheet(
-                "font-size: 12px; font-weight: 700; color: #fbbf24; "
-                "background-color: #291f0b; border: 1px solid #b45309; border-radius: 6px; padding: 2px 8px;"
+                make_pill_style(UI_COLORS["amber_soft"], bg_alpha=0.18, border_alpha=0.55, radius=6, padding="2px 9px", font_size=12)
             )
         else:
             self._chat_len_lbl.setStyleSheet(
-                "font-size: 12px; font-weight: 700; color: #94a3b8; "
-                "background-color: #090e1a; border: 1px solid #1b2842; border-radius: 6px; padding: 2px 8px;"
+                f"font-size: 12px; font-weight: 700; color: {UI_COLORS['text_secondary']}; "
+                f"background-color: {UI_COLORS['bg_input']}; border: 1px solid {UI_COLORS['border']}; border-radius: 6px; padding: 2px 9px;"
             )
         self._copy_chat_btn.setEnabled(bool(chat_msg))
         self._copy_offer_btn.setEnabled(summary.priced_positions > 0)
@@ -2412,8 +2652,9 @@ class QtBuyoutCalculatorPage(QWidget):
         if cb is not None:
             cb.setText(msg)
         self._copy_chat_btn.setText("✓ Скопировано")
-        QTimer.singleShot(1400, lambda: self._copy_chat_btn.setText("📢 Копировать"))
+        self._copy_chat_timer.start()
         self.on_status("Текст скупки для чата скопирован в буфер обмена.")
+        show_toast(self, "Текст для торгового чата скопирован!", kind="success", duration_ms=2000)
 
     def _copy_deal_offer(self) -> None:
         bl = self.current_list
@@ -2425,5 +2666,6 @@ class QtBuyoutCalculatorPage(QWidget):
         if cb is not None:
             cb.setText(offer)
         self._copy_offer_btn.setText("✓ Скопировано")
-        QTimer.singleShot(1400, lambda: self._copy_offer_btn.setText("🤝 Копировать оффер"))
+        self._copy_offer_timer.start()
         self.on_status("Оффер для продавца скопирован в буфер обмена.")
+        show_toast(self, "Оффер для продавца скопирован в буфер!", kind="success", duration_ms=2000)

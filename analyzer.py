@@ -1,7 +1,9 @@
 """Deal profitability analyzer and persistent namespaced disk caches."""
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import math
 import os
@@ -31,6 +33,24 @@ _HISTORY_ADDITIONAL_KEYS = ("qlt", "ptn", "upgrade_level", "stats_random", "buye
 _LOT_ADDITIONAL_KEYS = ("qlt", "ptn", "upgrade_level", "stats_random")
 
 
+def _safe_int(val: object, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: object, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
 def atomic_write_json(path: Path, payload: dict, *, indent: int | None = None) -> None:
     """Atomically write JSON payload to path using a same-directory temp file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -41,7 +61,18 @@ def atomic_write_json(path: Path, payload: dict, *, indent: int | None = None) -
         else:
             raw = json.dumps(payload, ensure_ascii=False, indent=indent)
         tmp.write_text(raw, encoding="utf-8")
-        os.replace(tmp, path)
+        last_err: Exception | None = None
+        for delay in (0.0, 0.02, 0.05):
+            if delay > 0.0:
+                time.sleep(delay)
+            try:
+                os.replace(tmp, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
     except Exception:
         try:
             if tmp.exists():
@@ -84,6 +115,9 @@ class DealResult:
     reliability_label: str = "Осторожно"
     discount_pct: float = 0.0
     start_time_iso: str = ""
+    second_ask_unit: float | None = None
+    spread_to_second_pct: float | None = None
+    deal_reason: str = ""
 
 
 def compute_reliability_score(
@@ -92,6 +126,11 @@ def compute_reliability_score(
     volatility: float | None,
     market_source: str,
     is_watchlist: bool = False,
+    *,
+    newest_age_hours: float | None = None,
+    spread_to_second_pct: float | None = None,
+    stack_days_supply: float | None = None,
+    discount_pct: float | None = None,
 ) -> tuple[int, str]:
     """Compute deal reliability score (5..99) and Russian label ('Смело', 'Осторожно', 'Риск')."""
     score = 35.0
@@ -136,6 +175,32 @@ def compute_reliability_score(
     if is_watchlist and market_source == "цель":
         score += 3
 
+    if newest_age_hours is not None and newest_age_hours >= 0.0:
+        if newest_age_hours > 30.0 * 24.0:
+            score -= 14
+        elif newest_age_hours > 14.0 * 24.0:
+            score -= 7
+
+    if spread_to_second_pct is not None and order_book_count >= 2:
+        if spread_to_second_pct >= 12.0:
+            score += 6
+        elif spread_to_second_pct < 2.0 and market_source != "цель":
+            score -= 5
+
+    if stack_days_supply is not None:
+        if stack_days_supply > 7.0:
+            score -= 12
+        elif stack_days_supply > 3.0:
+            score -= 6
+
+    if (
+        discount_pct is not None
+        and discount_pct > 75.0
+        and market_source in ("история", "⚠ история")
+        and (sales_72h is None or sales_72h < 2)
+    ):
+        score -= 15
+
     clamped = max(5, min(99, round(score)))
     if clamped >= 70:
         label = "Смело"
@@ -144,6 +209,48 @@ def compute_reliability_score(
     else:
         label = "Риск"
     return clamped, label
+
+
+def _build_deal_reason(
+    *,
+    market_source: str,
+    sales_72h: int | None,
+    order_book_count: int,
+    spread_to_second_pct: float | None,
+    is_volatile: bool,
+    newest_age_hours: float | None,
+    stack_days_supply: float | None,
+    crash_capped: bool = False,
+) -> str:
+    """Build a concise plain-Russian summary explaining deal strength or risk."""
+    parts: list[str] = []
+    if market_source == "цель":
+        parts.append("Ниже вашей целевой цены")
+    elif spread_to_second_pct is not None and spread_to_second_pct >= 12.0 and order_book_count >= 2:
+        parts.append(f"⚡ Снайп: −{spread_to_second_pct:.0f}% от 2-го лота")
+    elif sales_72h is not None and sales_72h >= 15 and not is_volatile:
+        parts.append("Ликвидный рынок")
+    elif market_source == "лоты":
+        parts.append("Оценка по стакану (без истории)")
+
+    if sales_72h is not None:
+        if sales_72h > 0:
+            parts.append(f"{sales_72h} прод./72ч")
+        else:
+            parts.append("нет продаж за 72ч")
+    if order_book_count >= 2:
+        parts.append(f"стакан {order_book_count}")
+
+    if crash_capped:
+        parts.append("⚠ учтено падение цены")
+    elif is_volatile:
+        parts.append("⚠ волатильный")
+    if newest_age_hours is not None and newest_age_hours > 30.0 * 24.0:
+        parts.append("⚠ старая история (>30д)")
+    if stack_days_supply is not None and stack_days_supply > 3.0:
+        parts.append("⚠ крупный стак")
+
+    return " · ".join(parts[:4])
 
 
 def deal_matches_filters(
@@ -222,32 +329,40 @@ def make_lot_key(item_id: str, lot: dict) -> str:
 
 
 def _tier_key(additional: dict | None) -> tuple[int, int]:
-    if not additional:
+    if not additional or not isinstance(additional, dict):
         return (0, 0)
-    qlt = int(additional.get("qlt") or 0)
-    lvl = int(additional.get("ptn") or additional.get("upgrade_level") or 0)
+    qlt = _safe_int(additional.get("qlt"), 0)
+    lvl = _safe_int(additional.get("ptn") or additional.get("upgrade_level"), 0)
     return (qlt, lvl)
 
 
 def format_roll_pct(stats_random: float) -> int:
     """Map Gaussian stats_random to 1..99 percentile within quality tier."""
-    pct = 50.0 * (1.0 + math.erf(float(stats_random) / math.sqrt(2.0)))
+    pct = 50.0 * (1.0 + math.erf(_safe_float(stats_random, 0.0) / math.sqrt(2.0)))
     return max(1, min(99, round(pct)))
 
 
 def format_item_variant(name: str, additional: dict | None) -> str:
-    if not additional:
+    if not additional or not isinstance(additional, dict):
         return name
     parts: list[str] = []
     qlt = additional.get("qlt")
     lvl = additional.get("ptn") or additional.get("upgrade_level")
-    if qlt is not None and int(qlt) in QUALITY_NAMES:
-        parts.append(QUALITY_NAMES[int(qlt)])
-    if lvl is not None and int(lvl) > 0:
-        parts.append(f"+{int(lvl)}")
-    if "stats_random" in additional:
-        roll = format_roll_pct(float(additional["stats_random"]))
-        parts.append(f"ролл {roll}%")
+    if qlt is not None:
+        qlt_i = _safe_int(qlt, -1)
+        if qlt_i in QUALITY_NAMES:
+            parts.append(QUALITY_NAMES[qlt_i])
+    if lvl is not None:
+        lvl_i = _safe_int(lvl, 0)
+        if lvl_i > 0:
+            parts.append(f"+{lvl_i}")
+    if "stats_random" in additional and additional["stats_random"] is not None:
+        try:
+            sr_val = float(additional["stats_random"])
+            roll = format_roll_pct(sr_val)
+            parts.append(f"ролл {roll}%")
+        except (TypeError, ValueError):
+            pass
     base = name.strip()
     if parts:
         joined = ", ".join(parts)
@@ -255,14 +370,35 @@ def format_item_variant(name: str, additional: dict | None) -> str:
     return base
 
 
+@lru_cache(maxsize=8192)
+def _parse_iso_dt_cached(ts_str: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(ts_str)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+
+
 def _parse_iso_dt(ts_str: str | None) -> datetime | None:
     if not ts_str:
         return None
-    try:
-        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-    except Exception:
+    return _parse_iso_dt_cached(ts_str)
+
+
+@lru_cache(maxsize=8192)
+def _parse_iso_ts_cached(ts_str: str) -> float | None:
+    dt = _parse_iso_dt_cached(ts_str)
+    return dt.timestamp() if dt is not None else None
+
+
+def _parse_iso_ts(ts_str: str | None) -> float | None:
+    if not ts_str:
         return None
+    return _parse_iso_ts_cached(ts_str)
 
 
 def format_remaining_time(end_time_iso: str, now_utc: datetime | None = None) -> str:
@@ -348,8 +484,10 @@ def is_history_stale_or_empty(
     """Return (True, reason) if item has never sold or newest sale is older than max_age_days."""
     valid_dts: list[datetime] = []
     for entry in history_prices:
-        price = entry.get("price")
-        if price is None or price <= 0:
+        if not isinstance(entry, dict):
+            continue
+        price = _safe_float(entry.get("price"), 0.0)
+        if price <= 0.0:
             continue
         dt = _parse_iso_dt(entry.get("time"))
         if dt is not None:
@@ -414,8 +552,7 @@ def compute_sales_24h(
     for entry in history_prices:
         if not isinstance(entry, dict):
             continue
-        raw_price = entry.get("price")
-        if raw_price is None or float(raw_price) <= 0:
+        if _safe_float(entry.get("price"), 0.0) <= 0.0:
             continue
         tk = _tier_key(entry.get("additional"))
         if tk != (0, 0):
@@ -466,57 +603,100 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
     return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
 
 
+def _sorted_median(sorted_vals: list[float]) -> float:
+    n = len(sorted_vals)
+    mid = n >> 1
+    if n & 1:
+        return float(sorted_vals[mid])
+    return float((sorted_vals[mid - 1] + sorted_vals[mid]) * 0.5)
+
+
 def _filter_wash_trade_entries(entries: list[dict]) -> list[dict]:
-    """Drop obvious wash-trade / RMT spikes when a single buyer dominates <10 entries at >=1.8x price."""
-    if len(entries) >= 10 or len(entries) < 3:
+    """Drop wash-trade / RMT pumps when one buyer dominates entries at inflated prices."""
+    n = len(entries)
+    if n < 3 or n > 40:
         return entries
 
-    by_buyer: dict[str, list[dict]] = {}
+    by_buyer: dict[str, list[float]] = {}
+    buyer_counts: dict[str, int] = {}
+    all_units: list[tuple[str | None, float]] = []
     for e in entries:
-        buyer = (e.get("additional") or {}).get("buyer")
-        if buyer:
-            by_buyer.setdefault(str(buyer), []).append(e)
+        if not isinstance(e, dict):
+            continue
+        pr = _safe_float(e.get("price"), 0.0)
+        if pr <= 0.0:
+            continue
+        u = pr / max(1, _safe_int(e.get("amount"), 1))
+        raw_buyer = (e.get("additional") or {}).get("buyer")
+        b_key = str(raw_buyer) if raw_buyer else None
+        all_units.append((b_key, u))
+        if b_key is not None:
+            by_buyer.setdefault(b_key, []).append(u)
+            buyer_counts[b_key] = buyer_counts.get(b_key, 0) + 1
 
-    if not by_buyer:
+    valid_n = len(all_units)
+    if not by_buyer or valid_n < 3:
         return entries
 
-    for buyer, b_entries in by_buyer.items():
-        if len(b_entries) <= len(entries) / 2.0:
+    flagged_buyers: set[str] = set()
+    for buyer, b_units in by_buyer.items():
+        cnt = buyer_counts[buyer]
+        share = cnt / valid_n
+        if share <= 0.5 and not (cnt >= 3 and share >= 0.40):
             continue
-        other_units = [
-            float(e["price"]) / max(1, int(e.get("amount") or 1))
+        other_units = sorted(u for bk, u in all_units if bk != buyer)
+        if not other_units or (share <= 0.5 and len(other_units) < 2):
+            continue
+        b_sorted = sorted(b_units)
+        mult = 1.8 if share > 0.5 else 2.2
+        if _sorted_median(b_sorted) >= mult * _sorted_median(other_units):
+            flagged_buyers.add(buyer)
+    if flagged_buyers:
+        return [
+            e
             for e in entries
-            if (e.get("additional") or {}).get("buyer") != buyer and (e.get("price") or 0) > 0
+            if str(((e.get("additional") or {}) if isinstance(e, dict) else {}).get("buyer") or "")
+            not in flagged_buyers
         ]
-        buyer_units = [
-            float(e["price"]) / max(1, int(e.get("amount") or 1))
-            for e in b_entries
-            if (e.get("price") or 0) > 0
-        ]
-        if other_units and buyer_units:
-            if statistics.median(buyer_units) >= 1.8 * statistics.median(other_units):
-                return [e for e in entries if (e.get("additional") or {}).get("buyer") != buyer]
     return entries
 
 
 def _clean_anomalies(unit_prices: list[float]) -> list[float]:
-    """Reject RMT spikes (>2.5x or <1/2.5x median) and MAD outliers."""
-    if len(unit_prices) < 3:
+    """Reject RMT spikes (>2.5x or <1/2.5x median), MAD outliers, and IQR tail spikes."""
+    n = len(unit_prices)
+    if n < 3:
         return sorted(unit_prices)
-    m0 = float(statistics.median(unit_prices))
+    s0 = sorted(unit_prices)
+    m0 = _sorted_median(s0)
     if m0 <= 0:
         return []
-    survivors = [x for x in unit_prices if (m0 / 2.5) <= x <= (m0 * 2.5)]
-    if len(survivors) < 3:
-        return sorted(survivors)
-    if len(survivors) >= 5:
-        m1 = float(statistics.median(survivors))
-        mad = float(statistics.median([abs(x - m1) for x in survivors]))
+    lo0 = m0 / 2.5
+    hi0 = m0 * 2.5
+    survivors = [x for x in s0 if lo0 <= x <= hi0]
+    ns = len(survivors)
+    if ns < 3:
+        return survivors
+    if ns >= 5:
+        m1 = _sorted_median(survivors)
+        devs = sorted(abs(x - m1) for x in survivors)
+        mad = _sorted_median(devs)
         if mad > 0:
-            mad_filtered = [x for x in survivors if abs(x - m1) <= 3.5 * mad]
+            lim = 3.5 * mad
+            mad_filtered = [x for x in survivors if abs(x - m1) <= lim]
             if len(mad_filtered) >= 3:
                 survivors = mad_filtered
-    return sorted(survivors)
+                ns = len(survivors)
+    if ns >= 8:
+        q1 = _percentile(survivors, 0.25)
+        q3 = _percentile(survivors, 0.75)
+        iqr = q3 - q1
+        if iqr > 0:
+            iqr_lo = q1 - 2.2 * iqr
+            iqr_hi = q3 + 2.2 * iqr
+            iqr_filtered = [x for x in survivors if iqr_lo <= x <= iqr_hi]
+            if len(iqr_filtered) >= 4:
+                survivors = iqr_filtered
+    return survivors
 
 
 def _summarize_price_stats(unit_prices: list[float]) -> dict[str, float] | None:
@@ -542,55 +722,147 @@ def _summarize_price_stats(unit_prices: list[float]) -> dict[str, float] | None:
     }
 
 
-def compute_market_stats(
-    history_prices: list[dict],
-    now_utc: datetime | None = None,
+def _compute_tier_stats_from_grouped(
+    by_tier_all: dict[tuple[int, int], list[dict]],
+    now_ts: float,
 ) -> dict[tuple[int, int], dict[str, float]]:
-    """Return tier_stats_map with wash-trade & anomaly filtering per (qlt, lvl) tier."""
-    now_dt = now_utc or datetime.now(timezone.utc)
-    cutoff_72h = now_dt - timedelta(hours=72)
-    cutoff_14d = now_dt - timedelta(days=14)
-
-    by_tier_all: dict[tuple[int, int], list[dict]] = {}
-    for entry in history_prices:
-        price = entry.get("price")
-        if price is None or price <= 0:
-            continue
-        tk = _tier_key(entry.get("additional"))
-        by_tier_all.setdefault(tk, []).append(entry)
-
+    cutoff_72h = now_ts - 72.0 * 3600.0
+    cutoff_14d = now_ts - 14.0 * 86400.0
     tier_stats: dict[tuple[int, int], dict[str, float]] = {}
+
     for tk, t_entries in by_tier_all.items():
         t_clean_entries = _filter_wash_trade_entries(t_entries)
         t_all: list[float] = []
         t_rec_14d: list[float] = []
         t_rec_72h: list[float] = []
+        newest_ts: float | None = None
         for e in t_clean_entries:
             pr = e.get("price")
             if pr is None or pr <= 0:
                 continue
             u = float(pr) / max(1, int(e.get("amount") or 1))
             t_all.append(u)
-            dt = _parse_iso_dt(e.get("time"))
-            if dt is not None:
-                if dt >= cutoff_14d:
+            ts = _parse_iso_ts(e.get("time"))
+            if ts is not None:
+                if newest_ts is None or ts > newest_ts:
+                    newest_ts = ts
+                if ts >= cutoff_14d:
                     t_rec_14d.append(u)
-                if dt >= cutoff_72h:
+                if ts >= cutoff_72h:
                     t_rec_72h.append(u)
 
+        window_days = 3.0
         st = _summarize_price_stats(t_rec_72h) if len(t_rec_72h) >= 3 else None
         if st is not None and st["count"] < 4 and st["volatility"] > 0.35:
             st = None
         if st is None and len(t_rec_14d) >= 3:
+            window_days = 14.0
             st = _summarize_price_stats(t_rec_14d)
             if st is not None and st["count"] < 4 and st["volatility"] > 0.35:
                 st = None
         if st is None:
+            window_days = 90.0
             st = _summarize_price_stats(t_all)
         if st is not None:
+            st["window_days"] = window_days
+            st["newest_age_hours"] = max(0.0, (now_ts - newest_ts) / 3600.0) if newest_ts is not None else -1.0
+            # Detect recent price crash when fallback used older data despite >=2 tightly clustered 72h drops
+            crash_cap = 0.0
+            if window_days > 3.0 and len(t_rec_72h) >= 2 and st["p50"] > 0:
+                rec_sorted = sorted(t_rec_72h)
+                rec_lo = rec_sorted[0]
+                rec_hi = rec_sorted[-1]
+                rec_med = _sorted_median(rec_sorted)
+                if rec_lo > 0 and (rec_hi / rec_lo) <= 1.35 and rec_med < st["p50"] * 0.78:
+                    crash_cap = float(rec_hi)
+            st["recent_crash_cap"] = crash_cap
             tier_stats[tk] = st
 
     return tier_stats
+
+
+def compute_market_stats(
+    history_prices: list[dict],
+    now_utc: datetime | None = None,
+) -> dict[tuple[int, int], dict[str, float]]:
+    """Return tier_stats_map with wash-trade, anomaly, and recency/crash filtering per (qlt, lvl) tier."""
+    now_ts = (now_utc or datetime.now(timezone.utc)).timestamp()
+    by_tier_all: dict[tuple[int, int], list[dict]] = {}
+    for entry in history_prices:
+        if not isinstance(entry, dict):
+            continue
+        price = _safe_float(entry.get("price"), 0.0)
+        if price <= 0.0:
+            continue
+        tk = _tier_key(entry.get("additional"))
+        by_tier_all.setdefault(tk, []).append(entry)
+    return _compute_tier_stats_from_grouped(by_tier_all, now_ts)
+
+
+def _analyze_history_for_eval(
+    history_prices: list[dict],
+    now_ts: float,
+    *,
+    page_limit: int = 200,
+    history_sampled: bool = False,
+) -> dict:
+    """Single-pass extraction of tier_stats, 24h/72h velocity, unit volume, and max price."""
+    cutoff_24h = now_ts - 86400.0
+    cutoff_72h = now_ts - 72.0 * 3600.0
+
+    by_tier_all: dict[tuple[int, int], list[dict]] = {}
+    sales_24h_total = 0
+    sales_24h_by_tier: dict[tuple[int, int], int] = {}
+    sales_72h_total = 0
+    sales_72h_by_tier: dict[tuple[int, int], int] = {}
+    units_72h_by_tier: dict[tuple[int, int], int] = {}
+    has_nonzero_hist_tier = False
+    timed_valid_count = 0
+    oldest_ts: float | None = None
+    max_hist_price = 0.0
+
+    for entry in history_prices:
+        if not isinstance(entry, dict):
+            continue
+        pr = _safe_float(entry.get("price"), 0.0)
+        if pr <= 0.0:
+            continue
+        if pr > max_hist_price:
+            max_hist_price = pr
+        tk = _tier_key(entry.get("additional"))
+        if tk != (0, 0):
+            has_nonzero_hist_tier = True
+        by_tier_all.setdefault(tk, []).append(entry)
+        ts = _parse_iso_ts(entry.get("time"))
+        if ts is not None:
+            timed_valid_count += 1
+            if oldest_ts is None or ts < oldest_ts:
+                oldest_ts = ts
+            if ts >= cutoff_72h:
+                sales_72h_total += 1
+                sales_72h_by_tier[tk] = sales_72h_by_tier.get(tk, 0) + 1
+                amt = max(1, _safe_int(entry.get("amount"), 1))
+                units_72h_by_tier[tk] = units_72h_by_tier.get(tk, 0) + amt
+                if ts >= cutoff_24h:
+                    sales_24h_total += 1
+                    sales_24h_by_tier[tk] = sales_24h_by_tier.get(tk, 0) + 1
+
+    tier_stats = _compute_tier_stats_from_grouped(by_tier_all, now_ts)
+    sales_24h_capped = (
+        timed_valid_count >= page_limit and oldest_ts is not None and oldest_ts >= cutoff_24h
+    ) or (history_sampled and sales_24h_total >= page_limit)
+
+    return {
+        "tier_stats": tier_stats,
+        "sales_24h_total": sales_24h_total,
+        "sales_24h_by_tier": sales_24h_by_tier,
+        "sales_24h_capped": sales_24h_capped,
+        "has_nonzero_hist_tier": has_nonzero_hist_tier,
+        "sales_72h_total": sales_72h_total,
+        "sales_72h_by_tier": sales_72h_by_tier,
+        "units_72h_by_tier": units_72h_by_tier,
+        "max_hist_price": max_hist_price,
+    }
 
 
 def _compute_active_ceiling(lots: list[dict]) -> dict[tuple[int, int], float]:
@@ -612,7 +884,7 @@ def _compute_active_ceiling(lots: list[dict]) -> dict[tuple[int, int], float]:
         if len(units) == 3:
             ceilings[tk] = float(units[1])
         else:
-            ceilings[tk] = float(statistics.median(units[1:4]))
+            ceilings[tk] = _sorted_median(units[1:4])
     return ceilings
 
 
@@ -628,18 +900,54 @@ def evaluate_lots(
     now_utc: datetime | None = None,
     history_known: bool | None = None,
     history_sampled: bool = False,
+    *,
+    _precomputed_hist: dict | None = None,
 ) -> list[DealResult]:
-    """Evaluate active buyout lots with anti-RMT, volatility, tier, and roll guards."""
-    tier_stats = compute_market_stats(history_prices, now_utc=now_utc)
-    active_ceilings = _compute_active_ceiling(lots)
+    """Evaluate active non-expired buyout lots with anti-RMT, crash, volatility, tier, and roll guards."""
+    if not lots:
+        return []
+
+    now_dt = now_utc or datetime.now(timezone.utc)
+    now_ts = now_dt.timestamp()
+
+    # Single pass over lots: drop expired / bid-only, gather tier order-book units & counts
+    active_lots: list[tuple[dict, int, int, float, dict, tuple[int, int], str]] = []
+    by_tier_units: dict[tuple[int, int], list[float]] = {}
     active_counts: dict[tuple[int, int], int] = {}
     has_nonzero_lot_tier = False
-    for lt in lots:
-        if int(lt.get("buyoutPrice") or 0) > 0:
-            tk0 = _tier_key(lt.get("additional"))
-            if tk0 != (0, 0):
-                has_nonzero_lot_tier = True
-            active_counts[tk0] = active_counts.get(tk0, 0) + 1
+
+    for lot in lots:
+        buyout = int(lot.get("buyoutPrice") or 0)
+        if buyout <= 0:
+            continue
+        end_time = lot.get("endTime", "")
+        if end_time:
+            end_ts = _parse_iso_ts(end_time)
+            if end_ts is not None and end_ts <= now_ts:
+                continue
+        amount = max(1, int(lot.get("amount") or 1))
+        unit_buyout = buyout / amount
+        additional = lot.get("additional") or {}
+        tk = _tier_key(additional)
+        if tk != (0, 0):
+            has_nonzero_lot_tier = True
+        active_counts[tk] = active_counts.get(tk, 0) + 1
+        by_tier_units.setdefault(tk, []).append(unit_buyout)
+        active_lots.append((lot, buyout, amount, unit_buyout, additional, tk, end_time))
+
+    if not active_lots:
+        return []
+
+    active_ceilings: dict[tuple[int, int], float] = {}
+    tier_sorted_units: dict[tuple[int, int], list[float]] = {}
+    for tk, units in by_tier_units.items():
+        units.sort()
+        tier_sorted_units[tk] = units
+        n_u = len(units)
+        if n_u == 3:
+            active_ceilings[tk] = float(units[1])
+        elif n_u >= 4:
+            active_ceilings[tk] = _sorted_median(units[1:4])
 
     eff_history_known = (
         history_known
@@ -647,54 +955,48 @@ def evaluate_lots(
         else (bool(history_prices) or target_unit_price is None or target_unit_price <= 0)
     )
     if eff_history_known:
-        sales_24h_total, sales_24h_by_tier, sales_24h_capped, has_nonzero_hist_tier = compute_sales_24h(
-            history_prices,
-            now_utc=now_utc,
-            history_sampled=history_sampled,
+        hist_bundle = (
+            _precomputed_hist
+            if _precomputed_hist is not None
+            else _analyze_history_for_eval(history_prices, now_ts, history_sampled=history_sampled)
         )
-        now_dt_72 = now_utc or datetime.now(timezone.utc)
-        cutoff_72h = now_dt_72 - timedelta(hours=72)
-        sales_72h_total = 0
-        sales_72h_by_tier: dict[tuple[int, int], int] = {}
-        for h_entry in history_prices:
-            if not isinstance(h_entry, dict):
-                continue
-            h_pr = h_entry.get("price")
-            if h_pr is None or float(h_pr) <= 0:
-                continue
-            h_dt = _parse_iso_dt(h_entry.get("time"))
-            if h_dt is not None and h_dt >= cutoff_72h:
-                sales_72h_total += 1
-                htk = _tier_key(h_entry.get("additional"))
-                sales_72h_by_tier[htk] = sales_72h_by_tier.get(htk, 0) + 1
+        tier_stats = hist_bundle["tier_stats"]
+        sales_24h_total: int | None = hist_bundle["sales_24h_total"]
+        sales_24h_by_tier = hist_bundle["sales_24h_by_tier"]
+        sales_24h_capped = hist_bundle["sales_24h_capped"]
+        has_nonzero_hist_tier = hist_bundle["has_nonzero_hist_tier"]
+        sales_72h_total = hist_bundle["sales_72h_total"]
+        sales_72h_by_tier = hist_bundle["sales_72h_by_tier"]
+        units_72h_by_tier = hist_bundle["units_72h_by_tier"]
     else:
+        tier_stats = (
+            _precomputed_hist["tier_stats"]
+            if _precomputed_hist is not None
+            else compute_market_stats(history_prices, now_utc=now_dt)
+        )
         sales_24h_total = None
         sales_24h_by_tier = {}
         sales_24h_capped = False
         has_nonzero_hist_tier = False
         sales_72h_total = 0
         sales_72h_by_tier = {}
+        units_72h_by_tier = {}
 
     deals: list[DealResult] = []
     seen_lot_keys: set[str] = set()
     net_factor = 1.0 - max(0.0, min(50.0, commission_pct)) / 100.0
+    is_art_cat = item.category == "artefact"
 
-    for lot in lots:
-        buyout = int(lot.get("buyoutPrice") or 0)
-        if buyout <= 0:
-            continue
-        amount = max(1, int(lot.get("amount") or 1))
-        unit_buyout = buyout / amount
-        additional = lot.get("additional") or {}
-        is_common_art = item.category == "artefact" and int(additional.get("qlt") or 0) == 0
-        tk = _tier_key(additional)
-
+    for lot, buyout, amount, unit_buyout, additional, tk, end_time in active_lots:
+        is_common_art = is_art_cat and tk[0] == 0
         is_volatile = False
+        crash_capped = False
+        st = tier_stats.get(tk)
+
         if target_unit_price is not None and target_unit_price > 0:
             market_unit = float(target_unit_price)
             market_source = "цель"
         else:
-            st = tier_stats.get(tk)
             active_ref = active_ceilings.get(tk)
             has_active_ref = active_ref is not None and active_ref > 0
 
@@ -719,9 +1021,28 @@ def evaluate_lots(
                 else:
                     base_fair = st["p40"] if (cnt < 4.0 and not has_active_ref and vol > 0.20) else st["p50"]
 
-                # Artifact low-roll conservatism (only when roll is actually low)
-                if item.category == "artefact" and "stats_random" in additional:
-                    if format_roll_pct(float(additional["stats_random"])) < 25:
+                # Recent price crash cap (2+ clustered recent drops below older median)
+                crash_cap = st.get("recent_crash_cap", 0.0)
+                if crash_cap > 0.0 and crash_cap < base_fair:
+                    base_fair = crash_cap
+                    is_volatile = True
+                    crash_capped = True
+
+                # Stale history (>30d with no competing active ceiling) -> conservative P40
+                newest_age_h = st.get("newest_age_hours", -1.0)
+                if newest_age_h > 30.0 * 24.0 and not has_active_ref:
+                    base_fair = min(base_fair, st["p40"])
+                    is_volatile = True
+
+                # Artifact low-roll conservatism (tiered: <10% -> p25, <25% -> p35)
+                if is_art_cat and "stats_random" in additional and additional["stats_random"] is not None:
+                    try:
+                        roll_pct = format_roll_pct(float(additional["stats_random"]))
+                    except (TypeError, ValueError):
+                        roll_pct = 50
+                    if roll_pct < 10:
+                        base_fair = min(base_fair, st["p25"])
+                    elif roll_pct < 25:
                         base_fair = min(base_fair, st["p35"])
 
                 if has_active_ref:
@@ -745,29 +1066,69 @@ def evaluate_lots(
             continue
 
         start_time = lot.get("startTime", "")
-        end_time = lot.get("endTime", "")
         lot_key = make_lot_key(item.item_id, lot)
         if lot_key in seen_lot_keys:
             continue
         seen_lot_keys.add(lot_key)
 
         lot_is_tiered = (
-            item.category == "artefact"
+            is_art_cat
             or tk != (0, 0)
             or has_nonzero_hist_tier
             or has_nonzero_lot_tier
         )
         ob_cnt = active_counts.get(tk, 0)
         s72 = (sales_72h_by_tier.get(tk, 0) if lot_is_tiered else sales_72h_total) if eff_history_known else None
-        vol_val = tier_stats[tk].get("volatility") if tk in tier_stats else None
+        vol_val = st.get("volatility") if st is not None else None
+        newest_age_opt: float | None = None
+        if st is not None:
+            nah = st.get("newest_age_hours", -1.0)
+            if nah >= 0.0:
+                newest_age_opt = nah
+
+        # Compute next competing ask & spread to #2 ask within the same tier
+        t_units = tier_sorted_units.get(tk, ())
+        second_ask: float | None = None
+        spread_2nd: float | None = None
+        if len(t_units) >= 2:
+            # If this lot is the cheapest, #2 is t_units[1]; otherwise compare against cheapest competing lot
+            comp_ask = t_units[1] if abs(unit_buyout - t_units[0]) <= 1e-6 else t_units[0]
+            if comp_ask > 0:
+                second_ask = float(comp_ask)
+                spread_2nd = ((comp_ask - unit_buyout) / unit_buyout) * 100.0
+
+        # Estimate days of supply for multi-unit stacks when we have 72h velocity
+        stack_days: float | None = None
+        if amount >= 5 and eff_history_known and s72 is not None:
+            u72 = units_72h_by_tier.get(tk, 0) if lot_is_tiered else sum(units_72h_by_tier.values())
+            if u72 > 0:
+                daily_units = u72 / 3.0
+                stack_days = amount / max(0.5, daily_units)
+            elif newest_age_opt is not None:
+                stack_days = 10.0
+
+        disc_pct = ((market_unit - unit_buyout) / market_unit) * 100.0 if market_unit > 0 else 0.0
         rel_score, rel_label = compute_reliability_score(
             s72,
             ob_cnt,
             vol_val,
             market_source,
             is_watchlist=is_watchlist,
+            newest_age_hours=newest_age_opt,
+            spread_to_second_pct=spread_2nd,
+            stack_days_supply=stack_days,
+            discount_pct=disc_pct,
         )
-        disc_pct = ((market_unit - unit_buyout) / market_unit) * 100.0 if market_unit > 0 else 0.0
+        reason = _build_deal_reason(
+            market_source=market_source,
+            sales_72h=s72,
+            order_book_count=ob_cnt,
+            spread_to_second_pct=spread_2nd,
+            is_volatile=is_volatile,
+            newest_age_hours=newest_age_opt,
+            stack_days_supply=stack_days,
+            crash_capped=crash_capped,
+        )
         deals.append(
             DealResult(
                 lot_key=lot_key,
@@ -783,7 +1144,7 @@ def evaluate_lots(
                 profit_unit=profit_unit,
                 profit_total=profit_total,
                 profit_pct=profit_pct,
-                end_time_str=format_remaining_time(end_time, now_utc=now_utc),
+                end_time_str=format_remaining_time(end_time, now_utc=now_dt),
                 is_watchlist=is_watchlist,
                 end_time_iso=end_time,
                 volatile=is_volatile,
@@ -801,6 +1162,9 @@ def evaluate_lots(
                 reliability_label=rel_label,
                 discount_pct=disc_pct,
                 start_time_iso=start_time,
+                second_ask_unit=second_ask,
+                spread_to_second_pct=spread_2nd,
+                deal_reason=reason,
             )
         )
 
@@ -1139,12 +1503,12 @@ def analyze_item_market(
     for entry in history_prices:
         if not isinstance(entry, dict):
             continue
-        raw_price = entry.get("price")
-        if raw_price is None or int(raw_price) <= 0:
+        raw_price = _safe_float(entry.get("price"), 0.0)
+        if raw_price <= 0.0:
             continue
-        price = int(raw_price)
-        amount = max(1, int(entry.get("amount") or 1))
-        unit_price = price / amount
+        price = int(round(raw_price))
+        amount = max(1, _safe_int(entry.get("amount"), 1))
+        unit_price = raw_price / amount
         additional = entry.get("additional") or {}
         tk = _tier_key(additional)
         if tk[0] > 0:
@@ -1318,13 +1682,21 @@ def _compact_history_prices(prices: list[dict]) -> tuple[list[dict], bool]:
 
 def _history_entry_sig(entry: dict) -> tuple:
     add = entry.get("additional") or {}
-    qlt = int(add.get("qlt") or 0)
-    ptn = int(add.get("ptn") or add.get("upgrade_level") or 0)
-    sr = round(float(add["stats_random"]), 4) if "stats_random" in add else None
+    if not isinstance(add, dict):
+        add = {}
+    qlt = _safe_int(add.get("qlt"), 0)
+    ptn = _safe_int(add.get("ptn") or add.get("upgrade_level"), 0)
+    sr_raw = add.get("stats_random")
+    sr: float | None = None
+    if sr_raw is not None:
+        try:
+            sr = round(float(sr_raw), 4)
+        except (TypeError, ValueError):
+            sr = None
     return (
         str(entry.get("time") or ""),
-        int(entry.get("price") or 0),
-        max(1, int(entry.get("amount") or 1)),
+        _safe_int(entry.get("price"), 0),
+        max(1, _safe_int(entry.get("amount"), 1)),
         qlt,
         ptn,
         sr,
@@ -1338,8 +1710,6 @@ def merge_history_prices(
     max_entries: int = 4000,
 ) -> list[dict]:
     """Merge history batches using multiset union (deduping overlaps, keeping same-second sales)."""
-    from collections import Counter
-
     slim_ex, _ = _compact_history_prices(existing)
     slim_in, _ = _compact_history_prices(incoming)
 
@@ -1409,18 +1779,27 @@ class DiskCache:
         self._dead_dirty = False
         self._na_dirty = False
         self._history_version: int = 0
+        self._next_rec_gen: int = 1
+        self._history_gen: dict[str, int] = {}
         self._summary_cache: dict[str, tuple[int, tuple[float | None, int, float]]] = {}
         self._card_summary_cache: dict[str, tuple[int, int, MarketCardSummary]] = {}
+        self._eval_hist_cache: dict[str, tuple[int, int, dict]] = {}
+        self._priority_hint_item_cache: dict[str, tuple[int, int, tuple[int, float]]] = {}
+        self._priority_hints_cache: dict[tuple[str, str], tuple[int, int, dict[str, tuple[int, float]]]] = {}
 
-        self._history: dict[str, dict] = self._load_v2_entries(self.history_path)
+        self._history, hist_compacted = self._load_v2_entries_with_flag(self.history_path)
         if self._history:
             self._history_version = 1
-        for rec in self._history.values():
-            if isinstance(rec, dict) and isinstance(rec.get("prices"), list):
-                slim, shrunk = _compact_history_prices(rec["prices"])
-                if shrunk:
-                    rec["prices"] = slim
-                    self._history_dirty = True
+            for k in self._history:
+                self._history_gen[k] = self._next_rec_gen
+                self._next_rec_gen += 1
+        if not hist_compacted:
+            for rec in self._history.values():
+                if isinstance(rec, dict) and isinstance(rec.get("prices"), list):
+                    slim, shrunk = _compact_history_prices(rec["prices"])
+                    if shrunk:
+                        rec["prices"] = slim
+                        self._history_dirty = True
 
         self._dead: dict[str, float] = self._load_v2_entries(self.dead_path)
         self._excluded, self._tradable, na_migrated = self._load_non_auction(self.non_auction_path)
@@ -1483,17 +1862,22 @@ class DiskCache:
         return {}, {}, False
 
     @classmethod
-    def _load_v2_entries(cls, path: Path) -> dict:
+    def _load_v2_entries_with_flag(cls, path: Path) -> tuple[dict, bool]:
         if not path.exists():
-            return {}
+            return {}, False
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("_schema") == cls.SCHEMA_VERSION:
                 entries = data.get("entries")
-                return entries if isinstance(entries, dict) else {}
-            return {}
+                return (entries if isinstance(entries, dict) else {}), bool(data.get("_compacted"))
+            return {}, False
         except Exception:
-            return {}
+            return {}, False
+
+    @classmethod
+    def _load_v2_entries(cls, path: Path) -> dict:
+        entries, _ = cls._load_v2_entries_with_flag(path)
+        return entries
 
     @staticmethod
     def _key(item_id: str, mode: str = "prod", region: str = "ru") -> str:
@@ -1572,30 +1956,31 @@ class DiskCache:
         prefix = f"{mode}:{region.lower()}:"
         plen = len(prefix)
         out: dict[str, tuple[float | None, int, float]] = {}
-        to_compute: list[tuple[str, str, dict]] = []
+        to_compute: list[tuple[str, str, int, dict]] = []
         with self._lock:
             for k, rec in self._history.items():
                 if not k.startswith(prefix) or not isinstance(rec, dict):
                     continue
                 item_id = k[plen:]
+                rec_gen = self._history_gen.get(k, 0)
                 cached = self._summary_cache.get(k)
-                if cached is not None and cached[0] == id(rec):
+                if cached is not None and cached[0] == rec_gen:
                     out[item_id] = cached[1]
                 else:
-                    to_compute.append((k, item_id, rec))
+                    to_compute.append((k, item_id, rec_gen, rec))
 
         computed: list[tuple[str, int, tuple[float | None, int, float]]] = []
-        for full_key, item_id, rec in to_compute:
+        for full_key, item_id, rec_gen, rec in to_compute:
             prices = rec.get("prices") or []
             units: list[float] = []
             for e in prices:
                 if not isinstance(e, dict):
                     continue
-                pr = e.get("price")
-                if pr is None or int(pr) <= 0:
+                pr = _safe_float(e.get("price"), 0.0)
+                if pr <= 0.0:
                     continue
-                amt = max(1, int(e.get("amount") or 1))
-                units.append(float(pr) / amt)
+                amt = max(1, _safe_int(e.get("amount"), 1))
+                units.append(pr / amt)
             med: float | None = float(statistics.median(units)) if units else None
             try:
                 ts_val = float(rec.get("ts") or 0.0)
@@ -1603,14 +1988,13 @@ class DiskCache:
                 ts_val = 0.0
             summary = (med, len(units), ts_val)
             out[item_id] = summary
-            computed.append((full_key, id(rec), summary))
+            computed.append((full_key, rec_gen, summary))
 
         if computed:
             with self._lock:
-                for full_key, rec_id, summary in computed:
-                    cur = self._history.get(full_key)
-                    if id(cur) == rec_id:
-                        self._summary_cache[full_key] = (rec_id, summary)
+                for full_key, rec_gen, summary in computed:
+                    if self._history_gen.get(full_key, -1) == rec_gen:
+                        self._summary_cache[full_key] = (rec_gen, summary)
         return out
 
     @staticmethod
@@ -1627,11 +2011,11 @@ class DiskCache:
         for e in prices:
             if not isinstance(e, dict):
                 continue
-            pr = e.get("price")
-            if pr is None or int(pr) <= 0:
+            pr = _safe_float(e.get("price"), 0.0)
+            if pr <= 0.0:
                 continue
-            amt = max(1, int(e.get("amount") or 1))
-            unit = float(pr) / amt
+            amt = max(1, _safe_int(e.get("amount"), 1))
+            unit = pr / amt
             all_units.append(unit)
             dt = _parse_iso_dt(e.get("time"))
             if dt is not None:
@@ -1714,34 +2098,128 @@ class DiskCache:
         prefix = f"{mode}:{region.lower()}:"
         plen = len(prefix)
         out: dict[str, MarketCardSummary] = {}
-        to_compute: list[tuple[str, str, dict]] = []
+        to_compute: list[tuple[str, str, int, dict]] = []
 
         with self._lock:
             for k, rec in self._history.items():
                 if not k.startswith(prefix) or not isinstance(rec, dict):
                     continue
                 item_id = k[plen:]
+                rec_gen = self._history_gen.get(k, 0)
                 if use_cache:
                     cached = self._card_summary_cache.get(k)
-                    if cached is not None and cached[0] == id(rec) and cached[1] == time_bucket:
+                    if cached is not None and cached[0] == rec_gen and cached[1] == time_bucket:
                         out[item_id] = cached[2]
                         continue
-                to_compute.append((k, item_id, rec))
+                to_compute.append((k, item_id, rec_gen, rec))
 
         computed: list[tuple[str, int, MarketCardSummary]] = []
-        for full_key, item_id, rec in to_compute:
+        for full_key, item_id, rec_gen, rec in to_compute:
             summary = self._build_market_card_summary(rec, now_ts)
             out[item_id] = summary
             if use_cache:
-                computed.append((full_key, id(rec), summary))
+                computed.append((full_key, rec_gen, summary))
 
         if use_cache and computed:
             with self._lock:
-                for full_key, rec_id, summary in computed:
-                    cur = self._history.get(full_key)
-                    if id(cur) == rec_id:
-                        self._card_summary_cache[full_key] = (rec_id, time_bucket, summary)
+                for full_key, rec_gen, summary in computed:
+                    if self._history_gen.get(full_key, -1) == rec_gen:
+                        self._card_summary_cache[full_key] = (rec_gen, time_bucket, summary)
         return out
+
+    def get_eval_history_bundle(
+        self,
+        item_id: str,
+        mode: str = "prod",
+        region: str = "ru",
+        now_utc: datetime | None = None,
+    ) -> tuple[list[dict], dict | None]:
+        """Return (prices, precomputed_eval_bundle) with 5-min caching keyed by record generation."""
+        key = self._key(item_id, mode, region)
+        use_cache = now_utc is None
+        now_ts = (now_utc or datetime.now(timezone.utc)).timestamp()
+        time_bucket = int(now_ts // 300)
+        with self._lock:
+            rec = self._history.get(key)
+            if not isinstance(rec, dict):
+                return [], None
+            prices = rec.get("prices") or []
+            sampled = bool(rec.get("sampled", False))
+            rec_gen = self._history_gen.get(key, 0)
+            if use_cache:
+                cached = self._eval_hist_cache.get(key)
+                if cached is not None and cached[0] == rec_gen and cached[1] == time_bucket:
+                    return prices, cached[2]
+
+        bundle = _analyze_history_for_eval(prices, now_ts, history_sampled=sampled)
+        if use_cache:
+            with self._lock:
+                if self._history_gen.get(key, -1) == rec_gen:
+                    self._eval_hist_cache[key] = (rec_gen, time_bucket, bundle)
+        return prices, bundle
+
+    def get_item_priority_hints(
+        self,
+        mode: str = "prod",
+        region: str = "ru",
+    ) -> dict[str, tuple[int, float]]:
+        """Return {item_id: (sales_24h, max_price)} from cached history for smart Cycle-1 ordering."""
+        reg = region.lower()
+        ns_key = (mode, reg)
+        now_ts = time.time()
+        time_bucket = int(now_ts // 300)
+        prefix = f"{mode}:{reg}:"
+        plen = len(prefix)
+        hints: dict[str, tuple[int, float]] = {}
+        to_compute: list[tuple[str, str, int, list[dict]]] = []
+
+        with self._lock:
+            ver = self._history_version
+            cached = self._priority_hints_cache.get(ns_key)
+            if cached is not None and cached[0] == ver and cached[1] == time_bucket:
+                return dict(cached[2])
+            for k, rec in self._history.items():
+                if not k.startswith(prefix) or not isinstance(rec, dict):
+                    continue
+                item_id = k[plen:]
+                rec_gen = self._history_gen.get(k, 0)
+                item_cached = self._priority_hint_item_cache.get(k)
+                if item_cached is not None and item_cached[0] == rec_gen and item_cached[1] == time_bucket:
+                    val = item_cached[2]
+                    if val[0] > 0 or val[1] > 0.0:
+                        hints[item_id] = val
+                else:
+                    to_compute.append((k, item_id, rec_gen, rec.get("prices") or []))
+
+        computed: list[tuple[str, int, tuple[int, float]]] = []
+        if to_compute:
+            cutoff_24h = now_ts - 86400.0
+            for full_key, item_id, rec_gen, prices in to_compute:
+                s24 = 0
+                max_pr = 0.0
+                for e in prices:
+                    if not isinstance(e, dict):
+                        continue
+                    prf = _safe_float(e.get("price"), 0.0)
+                    if prf <= 0.0:
+                        continue
+                    if prf > max_pr:
+                        max_pr = prf
+                    ts = _parse_iso_ts(e.get("time"))
+                    if ts is not None and ts >= cutoff_24h:
+                        s24 += 1
+                val = (s24, max_pr)
+                computed.append((full_key, rec_gen, val))
+                if s24 > 0 or max_pr > 0.0:
+                    hints[item_id] = val
+
+        with self._lock:
+            for full_key, rec_gen, val in computed:
+                if self._history_gen.get(full_key, -1) == rec_gen:
+                    self._priority_hint_item_cache[full_key] = (rec_gen, time_bucket, val)
+            if self._history_version == ver:
+                self._priority_hints_cache[ns_key] = (ver, time_bucket, hints)
+        return dict(hints)
 
     def set_history(
         self,
@@ -1757,36 +2235,81 @@ class DiskCache:
     ) -> None:
         ts_now = now if now is not None else time.time()
         key = self._key(item_id, mode, region)
-        with self._lock:
-            old_rec = self._history.get(key) if merge else None
-            if merge and isinstance(old_rec, dict):
-                final_prices = merge_history_prices(old_rec.get("prices") or [], prices)
-                eff_total = total if total is not None else old_rec.get("total")
-                if sampled is None:
-                    eff_sampled = bool(old_rec.get("sampled", False))
+        if merge:
+            # Snapshot existing data under lock, run expensive merge outside lock, then swap with version check.
+            for _attempt in range(3):
+                with self._lock:
+                    old_rec = self._history.get(key)
+                    old_gen = self._history_gen.get(key, 0)
+                    old_prices = list(old_rec.get("prices") or []) if isinstance(old_rec, dict) else None
+                    old_total = old_rec.get("total") if isinstance(old_rec, dict) else None
+                    old_sampled = bool(old_rec.get("sampled", False)) if isinstance(old_rec, dict) else False
+
+                if old_prices is not None:
+                    final_prices = merge_history_prices(old_prices, prices)
+                    eff_total = total if total is not None else old_total
+                    eff_sampled = old_sampled if sampled is None else (bool(sampled) or old_sampled)
                 else:
-                    eff_sampled = bool(sampled) or bool(old_rec.get("sampled", False))
-            else:
-                final_prices, _ = _compact_history_prices(prices)
-                eff_total = total
-                eff_sampled = bool(sampled) if sampled is not None else False
-            rec: dict = {"ts": ts_now, "prices": final_prices}
-            if eff_total is not None:
-                rec["total"] = int(eff_total)
-            if eff_sampled:
-                rec["sampled"] = True
-            self._history[key] = rec
-            self._history_dirty = True
-            self._history_version += 1
-            self._summary_cache.pop(key, None)
-            self._card_summary_cache.pop(key, None)
+                    final_prices, _ = _compact_history_prices(prices)
+                    eff_total = total
+                    eff_sampled = bool(sampled) if sampled is not None else False
+
+                na_check_stale = False
+                if mode == "prod" and final_prices:
+                    na_check_stale = is_history_stale_or_empty(final_prices, max_age_days=90)[0]
+
+                with self._lock:
+                    if self._history_gen.get(key, 0) != old_gen and _attempt < 2:
+                        continue
+                    rec: dict = {"ts": ts_now, "prices": final_prices}
+                    if eff_total is not None:
+                        rec["total"] = int(eff_total)
+                    if eff_sampled:
+                        rec["sampled"] = True
+                    self._history[key] = rec
+                    self._history_gen[key] = self._next_rec_gen
+                    self._next_rec_gen += 1
+                    self._history_dirty = True
+                    self._history_version += 1
+                    self._summary_cache.pop(key, None)
+                    self._card_summary_cache.pop(key, None)
+                    self._eval_hist_cache.pop(key, None)
+                    self._priority_hint_item_cache.pop(key, None)
+                    if mode == "prod" and final_prices and not na_check_stale:
+                        na_key = self._na_key(item_id, region)
+                        if na_key not in self._tradable or na_key in self._excluded:
+                            self._tradable[na_key] = ts_now
+                            self._excluded.pop(na_key, None)
+                            self._na_dirty = True
+                    return
+        else:
+            final_prices, _ = _compact_history_prices(prices)
+            eff_total = total
+            eff_sampled = bool(sampled) if sampled is not None else False
+            na_check_stale = False
             if mode == "prod" and final_prices:
-                stale, _ = is_history_stale_or_empty(final_prices, max_age_days=90)
-                if not stale:
+                na_check_stale = is_history_stale_or_empty(final_prices, max_age_days=90)[0]
+            with self._lock:
+                rec = {"ts": ts_now, "prices": final_prices}
+                if eff_total is not None:
+                    rec["total"] = int(eff_total)
+                if eff_sampled:
+                    rec["sampled"] = True
+                self._history[key] = rec
+                self._history_gen[key] = self._next_rec_gen
+                self._next_rec_gen += 1
+                self._history_dirty = True
+                self._history_version += 1
+                self._summary_cache.pop(key, None)
+                self._card_summary_cache.pop(key, None)
+                self._eval_hist_cache.pop(key, None)
+                self._priority_hint_item_cache.pop(key, None)
+                if mode == "prod" and final_prices and not na_check_stale:
                     na_key = self._na_key(item_id, region)
-                    self._tradable[na_key] = ts_now
-                    self._excluded.pop(na_key, None)
-                    self._na_dirty = True
+                    if na_key not in self._tradable or na_key in self._excluded:
+                        self._tradable[na_key] = ts_now
+                        self._excluded.pop(na_key, None)
+                        self._na_dirty = True
 
     def get_history_meta(
         self,
@@ -1952,12 +2475,19 @@ class DiskCache:
                     if stale_keys:
                         for sk in stale_keys:
                             self._history.pop(sk, None)
+                            self._history_gen.pop(sk, None)
                             self._summary_cache.pop(sk, None)
                             self._card_summary_cache.pop(sk, None)
+                            self._eval_hist_cache.pop(sk, None)
+                            self._priority_hint_item_cache.pop(sk, None)
                         self._history_dirty = True
                         self._history_version += 1
                 if force or self._history_dirty:
-                    hist_payload = {"_schema": self.SCHEMA_VERSION, "entries": dict(self._history)}
+                    hist_payload = {
+                        "_schema": self.SCHEMA_VERSION,
+                        "_compacted": True,
+                        "entries": dict(self._history),
+                    }
                     self._history_dirty = False
                 if force or self._dead_dirty:
                     dead_payload = {"_schema": self.SCHEMA_VERSION, "entries": dict(self._dead)}

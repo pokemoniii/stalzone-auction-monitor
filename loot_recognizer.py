@@ -235,20 +235,27 @@ class LootIconIndex:
                         grad_vecs = np.array(data["grad_vecs"], dtype=np.float32)
                     else:
                         comp_vecs, grad_vecs = _build_vecs_from_raw(raw_comps)
+            n = len(cached_ids)
+            if (
+                raw_comps.shape[0] != n
+                or masks.shape[0] != n
+                or comp_vecs.shape[0] != n
+                or grad_vecs.shape[0] != n
+            ):
+                return None
+            if catalog.by_id:
+                keep = [i for i, iid in enumerate(cached_ids) if iid in catalog.by_id]
+                if not keep:
+                    return None
+                if len(keep) < len(cached_ids):
+                    keep_arr = np.array(keep, dtype=np.intp)
+                    cached_ids = [cached_ids[i] for i in keep]
+                    comp_vecs = comp_vecs[keep_arr]
+                    grad_vecs = grad_vecs[keep_arr]
+                    raw_comps = raw_comps[keep_arr]
+                    masks = masks[keep_arr]
         except Exception:
             return None
-
-        if catalog.by_id:
-            keep = [i for i, iid in enumerate(cached_ids) if iid in catalog.by_id]
-            if not keep:
-                return None
-            if len(keep) < len(cached_ids):
-                keep_arr = np.array(keep, dtype=np.intp)
-                cached_ids = [cached_ids[i] for i in keep]
-                comp_vecs = comp_vecs[keep_arr]
-                grad_vecs = grad_vecs[keep_arr]
-                raw_comps = raw_comps[keep_arr]
-                masks = masks[keep_arr]
 
         return cls(
             item_ids=cached_ids,
@@ -289,9 +296,22 @@ class LootIconIndex:
                     else None
                 )
                 if bundled_p is not None and bundled_p.is_file():
-                    bundled_idx = cls._load_npz(bundled_p, catalog, expected_stems=None)
-                    if bundled_idx is not None and bundled_idx.size > len(valid_stems):
-                        return bundled_idx
+                    bundled_count = 0
+                    try:
+                        with open(bundled_p, "rb") as f:
+                            with np.load(f, allow_pickle=False) as bdata:
+                                if "item_ids" in bdata:
+                                    b_ids = bdata["item_ids"]
+                                    if catalog.by_id:
+                                        bundled_count = sum(1 for x in b_ids.tolist() if str(x) in catalog.by_id)
+                                    else:
+                                        bundled_count = int(b_ids.shape[0])
+                    except Exception:
+                        bundled_count = 0
+                    if bundled_count > len(valid_stems):
+                        bundled_idx = cls._load_npz(bundled_p, catalog, expected_stems=None)
+                        if bundled_idx is not None and bundled_idx.size > len(valid_stems):
+                            return bundled_idx
                 if disk_idx is not None:
                     return disk_idx
             else:
@@ -442,7 +462,7 @@ class LootIconIndex:
                     return False
                 try:
                     resp = session.get(url, timeout=6)
-                    if resp.status_code == 200 and resp.content and len(resp.content) > 64:
+                    if resp.status_code == 200 and resp.content and resp.content.startswith(b"\x89PNG\r\n\x1a\n"):
                         tmp = out_path.with_suffix(".tmp")
                         tmp.write_bytes(resp.content)
                         os.replace(tmp, out_path)
@@ -451,20 +471,26 @@ class LootIconIndex:
                     continue
             return False
 
+        pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="loot-icon-dl")
+        cancelled = False
         try:
-            with ThreadPoolExecutor(max_workers=12, thread_name_prefix="loot-icon-dl") as pool:
-                futs = [pool.submit(_dl_one, it) for it in targets]
-                for fut in as_completed(futs):
-                    if stop_event is not None and stop_event.is_set():
-                        break
+            futs = [pool.submit(_dl_one, it) for it in targets]
+            for fut in as_completed(futs):
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+                try:
                     ok = fut.result()
-                    with lock:
-                        done += 1
-                        if ok:
-                            downloaded += 1
-                        if progress_cb is not None:
-                            progress_cb(done, total, downloaded)
+                except Exception:
+                    ok = False
+                with lock:
+                    done += 1
+                    if ok:
+                        downloaded += 1
+                    if progress_cb is not None:
+                        progress_cb(done, total, downloaded)
         finally:
+            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
             for s in sessions:
                 try:
                     s.close()
@@ -528,23 +554,69 @@ class LootIconIndex:
         top_n = min(40, self.size)
         top_indices = np.argpartition(coarse, -top_n)[-top_n:]
 
+        def _grad_mag(img_48: "np.ndarray") -> "np.ndarray":
+            g = cv2.cvtColor(img_48, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+            return np.sqrt(gx * gx + gy * gy)
+
+        def _zncc_pair(
+            af: "np.ndarray",
+            ag: "np.ndarray",
+            bf: "np.ndarray",
+            bg: "np.ndarray",
+            mask: "np.ndarray",
+        ) -> tuple[float, float]:
+            ap = af[mask]
+            bp = bf[mask]
+            if ap.size == 0:
+                return 0.0, 0.0
+            ac = ap - float(ap.mean())
+            bc = bp - float(bp.mean())
+            den = float(np.linalg.norm(ac) * np.linalg.norm(bc))
+            zncc = float(np.sum(ac * bc)) / den if den > 1e-10 else 0.0
+
+            agp = ag[mask]
+            bgp = bg[mask]
+            agc = agp - float(agp.mean())
+            bgc = bgp - float(bgp.mean())
+            gden = float(np.linalg.norm(agc) * np.linalg.norm(bgc))
+            g_zncc = float(np.sum(agc * bgc)) / gden if gden > 1e-10 else 0.0
+            return zncc, g_zncc
+
+        def _grad_zncc(ag: "np.ndarray", bg: "np.ndarray", mask: "np.ndarray") -> float:
+            agp = ag[mask]
+            bgp = bg[mask]
+            if agp.size == 0:
+                return 0.0
+            agc = agp - float(agp.mean())
+            bgc = bgp - float(bgp.mean())
+            gden = float(np.linalg.norm(agc) * np.linalg.norm(bgc))
+            return float(np.sum(agc * bgc)) / gden if gden > 1e-10 else 0.0
+
         q_lab = cv2.cvtColor(q_res, cv2.COLOR_BGR2LAB).astype(np.float32)
-        q_crop_lab = cv2.cvtColor(q_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+        q_f = q_res.astype(np.float32)
+        q_gm_full = _grad_mag(q_res)
+        if q_crop is not q_res:
+            q_crop_lab = cv2.cvtColor(q_crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+            q_crop_f = q_crop.astype(np.float32)
+            q_crop_gm = _grad_mag(q_crop)
+        else:
+            q_crop_lab, q_crop_f, q_crop_gm = q_lab, q_f, q_gm_full
         dil_kernel = np.ones((3, 3), dtype=np.uint8)
 
         def _score_pair(
-            q_img: "np.ndarray",
+            qf_img: "np.ndarray",
+            qg_img: "np.ndarray",
             ql_img: "np.ndarray",
-            tb_img: "np.ndarray",
+            tf_img: "np.ndarray",
+            tg_img: "np.ndarray",
             tl_img: "np.ndarray",
             shifted_m: "np.ndarray",
         ) -> float:
             fg_m = eff_m & (shifted_m > 0)
             if int(fg_m.sum()) >= 48:
-                q_fg, qg_fg = _compute_bgr_grad_vecs(q_img, fg_m)
-                t_fg, tg_fg = _compute_bgr_grad_vecs(tb_img, fg_m)
-                zncc_fg = float(np.dot(t_fg, q_fg))
-                g_zncc_fg = float(np.dot(tg_fg, qg_fg))
+                zncc_fg, g_zncc_fg = _zncc_pair(qf_img, qg_img, tf_img, tg_img, fg_m)
 
                 ql_pts = ql_img[fg_m]
                 tl_pts = tl_img[fg_m]
@@ -556,9 +628,7 @@ class LootIconIndex:
 
                 dil_m = (cv2.dilate(shifted_m, dil_kernel, iterations=1) > 0) & eff_m
                 if int(dil_m.sum()) >= 48:
-                    _, qg_dil = _compute_bgr_grad_vecs(q_img, dil_m)
-                    _, tg_dil = _compute_bgr_grad_vecs(tb_img, dil_m)
-                    dil_g_zncc = float(np.dot(tg_dil, qg_dil))
+                    dil_g_zncc = _grad_zncc(qg_img, tg_img, dil_m)
                 else:
                     dil_g_zncc = g_zncc_fg
 
@@ -572,34 +642,46 @@ class LootIconIndex:
             diff_l = np.abs(ql_img[eff_m] - tl_img[eff_m])
             w_diff = float((0.5 * diff_l[:, 0] + 1.4 * diff_l[:, 1] + 1.4 * diff_l[:, 2]).mean())
             lab_sim = max(0.0, 1.0 - w_diff / 45.0)
-            tv, tgm = _compute_bgr_grad_vecs(tb_img, eff_m)
-            qv_loc, qgm_loc = _compute_bgr_grad_vecs(q_img, eff_m)
-            zncc = float(np.dot(tv, qv_loc))
-            g_zncc = float(np.dot(tgm, qgm_loc))
+            zncc, g_zncc = _zncc_pair(qf_img, qg_img, tf_img, tg_img, eff_m)
             return 0.42 * max(0.0, zncc) + 0.28 * max(0.0, g_zncc) + 0.30 * lab_sim
 
-        scored: list[tuple[str, float, np.ndarray]] = []
+        # Stage 1: fast unshifted (0, 0) score across all top_n candidates
+        stage1: list[tuple[int, float]] = []
         for idx in top_indices:
             t_bgr = self.raw_comps[idx]
             full_m = self.masks[idx]
-            best_s = -1.0
-            for dx in (-2, 0, 2):
-                for dy in (-2, 0, 2):
-                    if dx == 0 and dy == 0:
-                        tb = t_bgr
-                        sm = full_m
-                    else:
+            tf = t_bgr.astype(np.float32)
+            tg = _grad_mag(t_bgr)
+            tl = cv2.cvtColor(t_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+            s = _score_pair(q_f, q_gm_full, q_lab, tf, tg, tl, full_m)
+            if q_crop is not q_res:
+                s_crop = _score_pair(q_crop_f, q_crop_gm, q_crop_lab, tf, tg, tl, full_m)
+                if s_crop > s:
+                    s = s_crop
+            stage1.append((int(idx), s))
+
+        stage1.sort(key=lambda x: x[1], reverse=True)
+        refine_count = min(10, len(stage1))
+
+        # Stage 2: run 3x3 shift neighborhood only for the top candidates
+        scored: list[tuple[str, float, np.ndarray]] = []
+        for rank, (idx, best_s) in enumerate(stage1):
+            t_bgr = self.raw_comps[idx]
+            full_m = self.masks[idx]
+            if rank < refine_count:
+                for dx in (-2, 0, 2):
+                    for dy in (-2, 0, 2):
+                        if dx == 0 and dy == 0:
+                            continue
                         mat = np.float32([[1, 0, dx], [0, 1, dy]])
                         tb = cv2.warpAffine(t_bgr, mat, (sz, sz), borderValue=_SLOT_BG_BGR)
                         sm = cv2.warpAffine(full_m, mat, (sz, sz), borderValue=0)
-                    tl = cv2.cvtColor(tb, cv2.COLOR_BGR2LAB).astype(np.float32)
-                    s = _score_pair(q_res, q_lab, tb, tl, sm)
-                    if s > best_s:
-                        best_s = s
-                    if dx == 0 and dy == 0 and q_crop is not q_res:
-                        s_crop = _score_pair(q_crop, q_crop_lab, tb, tl, sm)
-                        if s_crop > best_s:
-                            best_s = s_crop
+                        tf = tb.astype(np.float32)
+                        tg = _grad_mag(tb)
+                        tl = cv2.cvtColor(tb, cv2.COLOR_BGR2LAB).astype(np.float32)
+                        s = _score_pair(q_f, q_gm_full, q_lab, tf, tg, tl, sm)
+                        if s > best_s:
+                            best_s = s
             scored.append((self.item_ids[idx], float(min(1.0, best_s)), full_m))
 
         scored.sort(key=lambda x: x[1], reverse=True)
@@ -634,6 +716,12 @@ def _find_axis_grid(
                 seen_p.add(q)
                 expanded.append(q)
 
+    # Precompute 3-tap max-pooled signal once so inner loop uses pure NumPy indexing
+    sig_max = sig.copy()
+    if length > 1:
+        sig_max[1:] = np.maximum(sig_max[1:], sig[:-1])
+        sig_max[:-1] = np.maximum(sig_max[:-1], sig[1:])
+
     for p0 in expanded:
         for dp in np.linspace(-2.0, 2.0, 17):
             pf = float(p0 + dp)
@@ -643,17 +731,13 @@ def _find_axis_grid(
                 ks = np.arange(0, int((length - ox) / pf) + 1)
                 xs = np.round(ox + ks * pf).astype(int)
                 xs = xs[(xs >= 0) & (xs < length)]
-                if len(xs) < 2:
+                if xs.size < 2:
                     continue
-                on_sc = float(np.mean([sig[max(0, int(x) - 1) : min(length, int(x) + 2)].max() for x in xs]))
+                on_sc = float(sig_max[xs].mean())
 
                 mids2 = np.round(ox + (ks[:-1] + 0.5) * pf).astype(int)
                 mids2 = mids2[(mids2 >= 0) & (mids2 < length)]
-                mid2_sc = (
-                    float(np.mean([sig[max(0, int(x) - 1) : min(length, int(x) + 2)].max() for x in mids2]))
-                    if len(mids2)
-                    else 0.0
-                )
+                mid2_sc = float(sig_max[mids2].mean()) if mids2.size else 0.0
 
                 mids3 = np.concatenate(
                     [
@@ -662,11 +746,7 @@ def _find_axis_grid(
                     ]
                 )
                 mids3 = mids3[(mids3 >= 0) & (mids3 < length)]
-                mid3_sc = (
-                    float(np.mean([sig[max(0, int(x) - 1) : min(length, int(x) + 2)].max() for x in mids3]))
-                    if len(mids3)
-                    else 0.0
-                )
+                mid3_sc = float(sig_max[mids3].mean()) if mids3.size else 0.0
 
                 sc = on_sc - 0.85 * max(mid2_sc, mid3_sc)
                 if sc > best[0]:
@@ -995,9 +1075,18 @@ def _get_digit_templates() -> dict[str, list["np.ndarray"]]:
                                 continue
                             g = (arr[ry.min() : ry.max() + 1, rx.min() : rx.max() + 1] > 90).astype(np.uint8) * 255
                             templates[ch].append(_fit_glyph(g))
-                qt_ok = len(templates["0"]) > 0
+                qt_ok = (
+                    bool(templates["0"])
+                    and bool(templates["1"])
+                    and bool(templates["x"])
+                    and float(np.sum(templates["0"][0] * templates["1"][0])) < 0.98
+                    and float(np.sum(templates["0"][0] * templates["x"][0])) < 0.98
+                )
+                if not qt_ok:
+                    templates = {ch: [] for ch in "0123456789x"}
             except Exception:
                 qt_ok = False
+                templates = {ch: [] for ch in "0123456789x"}
 
         if not qt_ok:
             for ch in "0123456789x":
@@ -1059,6 +1148,9 @@ def _read_digits_in_roi(roi_bgr: "np.ndarray", *, expect_trailing_x: bool) -> tu
     ref_cy = ref_b[1] + ref_b[3] * 0.5
     aligned = [b for b in boxes if abs((b[1] + b[3] * 0.5) - ref_cy) <= max(12, ref_b[3] * 0.6)]
     if not aligned:
+        return 1, False, False
+
+    if expect_trailing_x and len(aligned) < 2:
         return 1, False, False
 
     templates = _get_digit_templates()
@@ -1239,6 +1331,13 @@ def recognize_screenshot_vision(
     if not key:
         raise RuntimeError("Не задан API-ключ для Vision API в настройках оценки лута.")
 
+    if img_bytes.startswith(b"\xff\xd8\xff"):
+        mime_type = "image/jpeg"
+    elif len(img_bytes) >= 12 and img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+        mime_type = "image/webp"
+    else:
+        mime_type = "image/png"
+
     b64 = base64.b64encode(img_bytes).decode("ascii")
     prompt = (
         "Ты распознаёшь предметы на скриншоте инвентаря игры STALCRAFT: X. "
@@ -1260,7 +1359,7 @@ def recognize_screenshot_vision(
                         {
                             "parts": [
                                 {"text": prompt},
-                                {"inline_data": {"mime_type": "image/png", "data": b64}},
+                                {"inline_data": {"mime_type": mime_type, "data": b64}},
                             ]
                         }
                     ],
@@ -1296,7 +1395,7 @@ def recognize_screenshot_vision(
                             "role": "user",
                             "content": [
                                 {"type": "text", "text": prompt},
-                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
                             ],
                         }
                     ],

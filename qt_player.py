@@ -11,7 +11,6 @@ from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -24,7 +23,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -70,23 +68,46 @@ from player_engine import (
     toggle_pin_player,
 )
 from qt_market import FlowLayout, make_inline_group
+from ui_helpers import (
+    UI_ANIM_MS,
+    UI_COLORS,
+    AnimatedStackedWidget,
+    EmptyStateCard,
+    StatusPulseDot,
+    fade_in_widget,
+    format_rich_tooltip,
+    make_pill_style,
+    show_toast,
+)
+
+
+def _clear_layout(lay) -> None:
+    """Immediately detach, hide, and schedule deletion of all child widgets in a layout."""
+    while lay.count():
+        it = lay.takeAt(0)
+        if it is not None:
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
 
 _CATEGORY_ACCENTS: dict[str, str] = {
-    "hidden": "#f59e0b",
-    "pvp": "#f87171",
-    "pve": "#4ade80",
-    "survival": "#38bdf8",
-    "economy": "#fbbf24",
-    "modes": "#c084fc",
+    "hidden": UI_COLORS["amber_soft"],
+    "pvp": UI_COLORS["red_soft"],
+    "pve": UI_COLORS["green_soft"],
+    "survival": UI_COLORS["blue_soft"],
+    "economy": UI_COLORS["amber_soft"],
+    "modes": UI_COLORS["purple_soft"],
 }
 
 _EVENT_BADGES: dict[str, tuple[str, str]] = {
-    "joined": ("Вступил", "#4ade80"),
-    "changed": ("Сменил клан", "#fbbf24"),
-    "rank_changed": ("Сменил ранг", "#38bdf8"),
-    "left": ("Вышел из клана", "#f87171"),
-    "snapshot": ("Зафиксировано", "#94a3b8"),
+    "joined": ("Вступил", UI_COLORS["green_soft"]),
+    "changed": ("Сменил клан", UI_COLORS["amber_soft"]),
+    "rank_changed": ("Сменил ранг", UI_COLORS["blue_soft"]),
+    "left": ("Вышел из клана", UI_COLORS["red_soft"]),
+    "snapshot": ("Зафиксировано", UI_COLORS["text_secondary"]),
 }
 
 
@@ -243,20 +264,21 @@ class _CollapsibleTextBox(QFrame):
 
     def __init__(self, title: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        c = UI_COLORS
         self._full_text = ""
         self._expanded = False
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setStyleSheet(
-            "QFrame { background-color: #090d16; border: 1px solid #181f30; border-radius: 8px; }"
+            f"QFrame {{ background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 9px; }}"
         )
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setContentsMargins(12, 9, 12, 9)
         lay.setSpacing(4)
 
         if title:
             t_lbl = QLabel(title.upper())
             t_lbl.setStyleSheet(
-                "color: #64748b; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; "
+                f"color: {c['text_muted']}; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; "
                 "border: none; background: transparent;"
             )
             lay.addWidget(t_lbl)
@@ -266,7 +288,7 @@ class _CollapsibleTextBox(QFrame):
         self.text_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.text_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.text_lbl.setStyleSheet(
-            "color: #cbd5e1; font-size: 12px; font-weight: 500; border: none; background: transparent;"
+            f"color: {c['text_secondary']}; font-size: 12px; font-weight: 500; border: none; background: transparent;"
         )
         lay.addWidget(self.text_lbl)
 
@@ -274,9 +296,9 @@ class _CollapsibleTextBox(QFrame):
         self.toggle_btn.setVisible(False)
         self.toggle_btn.setCursor(Qt.PointingHandCursor)
         self.toggle_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #38bdf8; "
+            f"QPushButton {{ background: transparent; border: none; color: {c['blue_soft']}; "
             "font-size: 11px; font-weight: 700; padding: 2px 0; text-align: left; }"
-            "QPushButton:hover { color: #7dd3fc; }"
+            "QPushButton:hover { color: #e8cb92; }"
         )
         self.toggle_btn.clicked.connect(self._toggle)
         lay.addWidget(self.toggle_btn, 0, Qt.AlignLeft)
@@ -315,38 +337,50 @@ class _CollapsibleTextBox(QFrame):
     def _toggle(self) -> None:
         self._expanded = not self._expanded
         self._apply_text()
+        fade_in_widget(self.text_lbl, duration_ms=UI_ANIM_MS["fast"], start_opacity=0.65)
 
 
 class _KpiTile(QFrame):
-    """Compact metric card with title, prominent value, and optional muted subtitle."""
+    """Compact metric card with top accent bar, title, prominent value, and optional muted subtitle."""
 
-    def __init__(self, title: str, accent: str = "#eef2f9", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        accent: str = UI_COLORS["text_primary"],
+        tooltip: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        c = UI_COLORS
         self._accent = accent
+        self.setObjectName("kpiTile")
         self.setStyleSheet(
-            "QFrame { background-color: #090d16; border: 1px solid #1a2236; border-radius: 9px; }"
+            f"QFrame#kpiTile {{ background-color: {c['bg_card']}; border: 1px solid {c['border']}; "
+            f"border-top: 2px solid {accent}; border-radius: 10px; }}"
         )
+        if tooltip:
+            self.setToolTip(tooltip)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(13, 10, 13, 10)
+        lay.setContentsMargins(14, 11, 14, 11)
         lay.setSpacing(3)
 
         self.title_lbl = QLabel(title.upper())
         self.title_lbl.setStyleSheet(
-            "color: #7c879e; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; border: none; background: transparent;"
+            f"color: {c['text_muted']}; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; border: none; background: transparent;"
         )
         lay.addWidget(self.title_lbl)
 
         self.val_lbl = QLabel("—")
         self.val_lbl.setStyleSheet(
-            f"color: {accent}; font-size: 17px; font-weight: 800; border: none; background: transparent;"
+            f"color: {accent}; font-size: 18px; font-weight: 800; border: none; background: transparent;"
         )
         self.val_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.val_lbl)
 
         self.sub_lbl = QLabel("")
         self.sub_lbl.setStyleSheet(
-            "color: #64748b; font-size: 11px; font-weight: 600; border: none; background: transparent;"
+            f"color: {c['text_secondary']}; font-size: 11px; font-weight: 500; border: none; background: transparent;"
         )
         lay.addWidget(self.sub_lbl)
 
@@ -354,7 +388,7 @@ class _KpiTile(QFrame):
         col = accent or self._accent
         self.val_lbl.setText(value)
         self.val_lbl.setStyleSheet(
-            f"color: {col}; font-size: 17px; font-weight: 800; border: none; background: transparent;"
+            f"color: {col}; font-size: 18px; font-weight: 800; border: none; background: transparent;"
         )
         self.sub_lbl.setText(sub)
         self.sub_lbl.setVisible(bool(sub))
@@ -365,13 +399,14 @@ class _StatTile(QFrame):
 
     def __init__(self, entry: StatEntry, accent: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        c = UI_COLORS
         self.setObjectName("statTile")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setMinimumHeight(68)
-        self.setToolTip(f"Ключ API: {entry.stat_id}")
+        self.setMinimumHeight(70)
+        self.setToolTip(format_rich_tooltip(entry.label_ru, f"Значение: {entry.formatted_value}", f"Ключ API: {entry.stat_id}"))
         self.setStyleSheet(
-            "QFrame#statTile { background-color: #0d121d; border: 1px solid #1b2438; border-radius: 9px; }"
-            "QFrame#statTile:hover { background-color: #111827; border-color: #2e3d5c; }"
+            f"QFrame#statTile {{ background-color: {c['bg_card']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
+            f"QFrame#statTile:hover {{ background-color: {c['bg_card_hover']}; border-color: {c['border_strong']}; }}"
         )
 
         lay = QVBoxLayout(self)
@@ -381,35 +416,44 @@ class _StatTile(QFrame):
         lbl = QLabel(entry.label_ru)
         lbl.setWordWrap(True)
         lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        lbl_col = "#64748b" if entry.is_zero else "#94a3b8"
+        lbl_col = c["text_disabled"] if entry.is_zero else c["text_secondary"]
         lbl.setStyleSheet(
             f"color: {lbl_col}; font-size: 11px; font-weight: 600; border: none; background: transparent;"
         )
         lay.addWidget(lbl)
 
         # Pick semantic value color for K/D, KDA, winrates, percentages
-        val_col = "#475569" if entry.is_zero else "#f8fafc"
+        val_col = c["text_disabled"] if entry.is_zero else c["text_primary"]
         pct_val: float | None = None
         if not entry.is_zero:
             if entry.formatted_value.endswith("%"):
-                try:
-                    pct_val = max(0.0, min(100.0, float(entry.formatted_value.rstrip("%").replace(" ", ""))))
-                except ValueError:
-                    pct_val = None
+                if isinstance(entry.raw_value, (int, float)):
+                    pct_val = max(0.0, min(100.0, float(entry.raw_value)))
+                else:
+                    try:
+                        cleaned = (
+                            entry.formatted_value.rstrip("%")
+                            .replace("\u00a0", "")
+                            .replace(" ", "")
+                            .replace(",", ".")
+                        )
+                        pct_val = max(0.0, min(100.0, float(cleaned)))
+                    except ValueError:
+                        pct_val = None
             sid = entry.stat_id.lower()
             if any(tok in sid for tok in ("kda", "-kd", "dmg-ratio")) and isinstance(entry.raw_value, (int, float)):
                 v = float(entry.raw_value)
-                val_col = "#4ade80" if v >= 1.5 else ("#38bdf8" if v >= 1.0 else "#fbbf24")
+                val_col = c["green_soft"] if v >= 1.5 else (c["blue_soft"] if v >= 1.0 else c["amber_soft"])
             elif "wr" in sid and pct_val is not None:
-                val_col = "#4ade80" if pct_val >= 55.0 else ("#38bdf8" if pct_val >= 45.0 else "#fbbf24")
+                val_col = c["green_soft"] if pct_val >= 55.0 else (c["blue_soft"] if pct_val >= 45.0 else c["amber_soft"])
             elif entry.formatted_value.endswith("₽"):
-                val_col = "#fbbf24"
+                val_col = c["amber_soft"]
 
         val_lbl = QLabel(entry.formatted_value)
         val_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         val_lbl.setStyleSheet(
             f"color: {val_col}; font-family: 'Segoe UI', Consolas, sans-serif; "
-            f"font-size: 16px; font-weight: 800; border: none; background: transparent;"
+            "font-size: 16px; font-weight: 800; border: none; background: transparent;"
         )
         lay.addWidget(val_lbl)
 
@@ -419,9 +463,9 @@ class _StatTile(QFrame):
             bar.setValue(int(round(pct_val)))
             bar.setTextVisible(False)
             bar.setFixedHeight(4)
-            bar_col = val_col if val_col != "#f8fafc" else accent
+            bar_col = val_col if val_col != c["text_primary"] else accent
             bar.setStyleSheet(
-                "QProgressBar { background-color: #182135; border: none; border-radius: 2px; }"
+                f"QProgressBar {{ background-color: {c['border_subtle']}; border: none; border-radius: 2px; }}"
                 f"QProgressBar::chunk {{ background-color: {bar_col}; border-radius: 2px; }}"
             )
             lay.addWidget(bar)
@@ -432,7 +476,8 @@ class _StatSectionWidget(QWidget):
 
     def __init__(self, cat_key: str, entries: list[StatEntry], parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        accent = _CATEGORY_ACCENTS.get(cat_key, "#38bdf8")
+        c = UI_COLORS
+        accent = _CATEGORY_ACCENTS.get(cat_key, c["blue_soft"])
         title = STAT_CATEGORY_LABELS.get(cat_key, "Статистика")
         self.setStyleSheet("background: transparent;")
 
@@ -451,14 +496,11 @@ class _StatSectionWidget(QWidget):
         hdr.addWidget(bar)
 
         t_lbl = QLabel(title)
-        t_lbl.setStyleSheet(f"color: #f1f5f9; font-size: 13px; font-weight: 800; border: none;")
+        t_lbl.setStyleSheet(f"color: {c['text_primary']}; font-size: 13px; font-weight: 700; border: none;")
         hdr.addWidget(t_lbl)
 
         cnt_lbl = QLabel(str(len(entries)))
-        cnt_lbl.setStyleSheet(
-            f"background-color: #141c2e; border: 1px solid #24304a; color: {accent}; "
-            "font-size: 11px; font-weight: 800; padding: 1px 8px; border-radius: 9px;"
-        )
+        cnt_lbl.setStyleSheet(make_pill_style(accent, bg_alpha=0.14, border_alpha=0.35, radius=9, padding="1px 8px", font_size=11))
         hdr.addWidget(cnt_lbl)
         hdr.addStretch(1)
         outer.addLayout(hdr)
@@ -472,8 +514,8 @@ class _StatSectionWidget(QWidget):
         for idx, entry in enumerate(entries):
             tile = _StatTile(entry, accent, parent=self)
             grid.addWidget(tile, idx // cols, idx % cols)
-        for c in range(cols):
-            grid.setColumnStretch(c, 1)
+        for col_i in range(cols):
+            grid.setColumnStretch(col_i, 1)
         outer.addLayout(grid)
 
 
@@ -483,14 +525,15 @@ class _KeyValueCard(QFrame):
     def __init__(
         self,
         title: str,
-        accent: str = "#38bdf8",
+        accent: str = UI_COLORS["blue_soft"],
         count_badge: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        c = UI_COLORS
         self.setObjectName("kvCard")
         self.setStyleSheet(
-            "QFrame#kvCard { background-color: #0c101a; border: 1px solid #1a2236; border-radius: 10px; }"
+            f"QFrame#kvCard {{ background-color: {c['bg_card']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
         )
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
@@ -500,7 +543,7 @@ class _KeyValueCard(QFrame):
 
         hdr = QFrame()
         hdr.setStyleSheet(
-            f"QFrame {{ background-color: #101625; border-bottom: 1px solid #1b2438; "
+            f"QFrame {{ background-color: {c['bg_surface_alt']}; border-bottom: 1px solid {c['border']}; "
             f"border-top: 2px solid {accent}; border-top-left-radius: 9px; border-top-right-radius: 9px; }}"
         )
         hl = QHBoxLayout(hdr)
@@ -508,15 +551,15 @@ class _KeyValueCard(QFrame):
         hl.setSpacing(8)
 
         t_lbl = QLabel(title)
-        t_lbl.setStyleSheet(f"color: {accent}; font-size: 12px; font-weight: 800; border: none; background: transparent;")
+        t_lbl.setStyleSheet(f"color: {accent}; font-size: 12px; font-weight: 700; border: none; background: transparent;")
         hl.addWidget(t_lbl)
         hl.addStretch(1)
 
         self._badge_lbl = QLabel(count_badge)
         self._badge_lbl.setVisible(bool(count_badge))
         self._badge_lbl.setStyleSheet(
-            "background-color: #182135; color: #94a3b8; font-size: 10px; font-weight: 700; "
-            "padding: 1px 7px; border-radius: 8px; border: none;"
+            f"background-color: {c['bg_input']}; color: {c['text_secondary']}; font-size: 10px; font-weight: 700; "
+            "padding: 2px 8px; border-radius: 8px; border: none;"
         )
         hl.addWidget(self._badge_lbl)
         self._outer.addWidget(hdr)
@@ -530,36 +573,32 @@ class _KeyValueCard(QFrame):
 
     def set_rows(self, rows: list[tuple[str, str, str, bool]]) -> None:
         """Populate rows: list of (label, value, tooltip, is_muted)."""
-        while self._rows_lay.count():
-            item = self._rows_lay.takeAt(0)
-            if item is not None:
-                w = item.widget()
-                if w is not None:
-                    w.deleteLater()
+        c = UI_COLORS
+        _clear_layout(self._rows_lay)
 
         for idx, (label, value, tooltip, is_muted) in enumerate(rows):
             row_w = QWidget()
-            bg = "#0d121d" if idx % 2 == 1 else "transparent"
+            bg = c["bg_input"] if idx % 2 == 1 else "transparent"
             row_w.setStyleSheet(f"background-color: {bg}; border: none;")
             if tooltip:
                 row_w.setToolTip(tooltip)
             rl = QHBoxLayout(row_w)
-            rl.setContentsMargins(14, 6, 14, 6)
+            rl.setContentsMargins(14, 7, 14, 7)
             rl.setSpacing(10)
 
             k_lbl = QLabel(label)
             k_lbl.setWordWrap(True)
             k_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            k_color = "#64748b" if is_muted else "#cbd5e1"
+            k_color = c["text_muted"] if is_muted else c["text_secondary"]
             k_lbl.setStyleSheet(f"color: {k_color}; font-size: 12px; font-weight: 500; border: none; background: transparent;")
             rl.addWidget(k_lbl, 1)
 
             v_lbl = QLabel(value)
             v_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            v_color = "#475569" if is_muted else "#f8fafc"
+            v_color = c["text_disabled"] if is_muted else c["text_primary"]
             v_lbl.setStyleSheet(
                 f"color: {v_color}; font-family: 'Segoe UI', Consolas, sans-serif; "
-                f"font-size: 12px; font-weight: 700; border: none; background: transparent;"
+                "font-size: 12px; font-weight: 700; border: none; background: transparent;"
             )
             v_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
             rl.addWidget(v_lbl, 0)
@@ -598,11 +637,22 @@ class QtPlayerViewerPage(QWidget):
         self._profile_worker: _ProfileFetchWorker | None = None
         self._clan_worker: _ClanFetchWorker | None = None
         self._members_worker: _ClanMembersWorker | None = None
+        self._dying_workers: list[QThread] = []
         self._current_profile: PlayerProfile | None = None
         self._current_clan_history: list[ClanHistoryEvent] = []
         self._selected_stat_cat = "all"
         self._visible_stat_count = 0
         self._recent_entries: list[RecentPlayerEntry] = load_recent_players(self._history_path)
+
+        self._stat_filter_timer = QTimer(self)
+        self._stat_filter_timer.setSingleShot(True)
+        self._stat_filter_timer.setInterval(120)
+        self._stat_filter_timer.timeout.connect(self._render_stats_cards)
+
+        self._copy_uuid_timer = QTimer(self)
+        self._copy_uuid_timer.setSingleShot(True)
+        self._copy_uuid_timer.setInterval(1400)
+        self._copy_uuid_timer.timeout.connect(lambda: self._copy_uuid_btn.setText("📋 Копировать"))
 
         self._build_ui()
         self._sync_region_from_config()
@@ -612,6 +662,7 @@ class QtPlayerViewerPage(QWidget):
     # ── UI Construction ──────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
+        c = UI_COLORS
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -621,50 +672,56 @@ class QtPlayerViewerPage(QWidget):
         sbar.setObjectName("filterBar")
         sbar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         sl = FlowLayout(sbar, h_spacing=10, v_spacing=6)
-        sl.setContentsMargins(14, 8, 14, 8)
+        sl.setContentsMargins(14, 9, 14, 9)
 
         def _flbl(text: str) -> QLabel:
             lbl = QLabel(text)
-            lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #7c879e; letter-spacing: 0.6px;")
+            lbl.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {c['text_muted']}; letter-spacing: 0.6px;")
             return lbl
 
         self._region_cb = QComboBox()
-        self._region_cb.setFixedWidth(74)
+        self._region_cb.setFixedWidth(76)
         for reg in REGIONS:
             self._region_cb.addItem(reg.upper(), reg)
+        self._region_cb.setToolTip(
+            format_rich_tooltip("Регион сервера", "Выберите игровой сервер, на котором создан персонаж (обычно RU).")
+        )
         sl.addWidget(make_inline_group(_flbl("РЕГИОН"), self._region_cb))
 
         self._nick_inp = QLineEdit()
-        self._nick_inp.setPlaceholderText("Введите ник игрока...")
-        self._nick_inp.setMinimumWidth(220)
-        self._nick_inp.setMaximumWidth(320)
+        self._nick_inp.setPlaceholderText("Введите ник игрока и нажмите Enter...")
+        self._nick_inp.setMinimumWidth(240)
+        self._nick_inp.setMaximumWidth(340)
         self._nick_inp.setClearButtonEnabled(True)
+        self._nick_inp.setToolTip("Точный никнейм персонажа в STALCRAFT")
         self._nick_inp.returnPressed.connect(self.search_player)
         sl.addWidget(make_inline_group(_flbl("ИГРОК"), self._nick_inp))
 
-        self._search_btn = QPushButton("🔍 Найти")
-        self._search_btn.setObjectName("accentBtn")
-        self._search_btn.setMinimumWidth(96)
+        self._search_btn = QPushButton("🔍 Найти игрока")
+        self._search_btn.setObjectName("primaryBtn")
+        self._search_btn.setCursor(Qt.PointingHandCursor)
+        self._search_btn.setMinimumWidth(120)
+        self._search_btn.setToolTip("Загрузить профиль, клан и статистику персонажа (Enter)")
         self._search_btn.clicked.connect(self.search_player)
         sl.addWidget(self._search_btn)
 
         self._refresh_btn = QPushButton("↻ Обновить")
-        self._refresh_btn.setToolTip("Обновить текущий профиль (F5)")
+        self._refresh_btn.setCursor(Qt.PointingHandCursor)
+        self._refresh_btn.setToolTip("Повторно загрузить свежие данные текущего профиля (F5)")
         self._refresh_btn.setEnabled(False)
         self._refresh_btn.clicked.connect(self.refresh_current)
         sl.addWidget(self._refresh_btn)
 
         self._pin_btn = QPushButton("☆ В закладки")
+        self._pin_btn.setObjectName("pillBtn")
         self._pin_btn.setCheckable(True)
         self._pin_btn.setEnabled(False)
-        self._pin_btn.setToolTip("Закрепить игрока в быстрых закладках")
+        self._pin_btn.setCursor(Qt.PointingHandCursor)
+        self._pin_btn.setToolTip("Закрепить игрока в быстрых закладках сверху (не исчезнет при очистке истории)")
         self._pin_btn.clicked.connect(self._toggle_current_pin)
         sl.addWidget(self._pin_btn)
 
         self._mode_badge = QLabel("")
-        self._mode_badge.setStyleSheet(
-            "font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 6px;"
-        )
         sl.addWidget(self._mode_badge)
 
         root.addWidget(sbar)
@@ -672,15 +729,17 @@ class QtPlayerViewerPage(QWidget):
         # 2. Recent Searches & Bookmarks Strip
         self._recent_bar = QFrame()
         self._recent_bar.setStyleSheet(
-            "QFrame { background-color: #080b12; border-bottom: 1px solid #141a29; }"
+            f"QFrame {{ background-color: {c['bg_app']}; border-bottom: 1px solid {c['border_subtle']}; }}"
         )
         r_outer = QHBoxLayout(self._recent_bar)
-        r_outer.setContentsMargins(14, 5, 14, 5)
+        r_outer.setContentsMargins(14, 6, 14, 6)
         r_outer.setSpacing(8)
 
         r_lbl = QLabel("НЕДАВНИЕ:")
-        r_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #545f76; letter-spacing: 0.6px; border: none;")
-        r_outer.addWidget(r_lbl, 0, Qt.AlignTop)
+        r_lbl.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; color: {c['text_muted']}; letter-spacing: 0.6px; border: none;"
+        )
+        r_outer.addWidget(r_lbl, 0, Qt.AlignVCenter)
 
         self._recent_host = QWidget()
         self._recent_host.setStyleSheet("background: transparent;")
@@ -688,41 +747,70 @@ class QtPlayerViewerPage(QWidget):
         r_outer.addWidget(self._recent_host, 1)
 
         self._clear_hist_btn = QPushButton("Очистить")
-        self._clear_hist_btn.setToolTip("Очистить незакреплённую историю поиска")
-        self._clear_hist_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: 1px solid #1d263a; color: #7c879e; "
-            "font-size: 10px; padding: 2px 7px; border-radius: 5px; }"
-            "QPushButton:hover { color: #eef2f9; border-color: #364566; }"
-        )
+        self._clear_hist_btn.setObjectName("ghostBtn")
+        self._clear_hist_btn.setCursor(Qt.PointingHandCursor)
+        self._clear_hist_btn.setToolTip("Удалить незакреплённые поиски (закладки ★ сохранятся)")
         self._clear_hist_btn.clicked.connect(self._clear_unpinned_history)
-        r_outer.addWidget(self._clear_hist_btn, 0, Qt.AlignTop)
+        r_outer.addWidget(self._clear_hist_btn, 0, Qt.AlignVCenter)
 
         root.addWidget(self._recent_bar)
 
-        # 3. Main Content Stack (Empty / Loading / Error / Profile)
-        self._stack = QStackedWidget()
+        # 3. Main Content Stack (Empty=0 / Loading=1 / Error=2 / Profile=3) with smooth fade
+        self._stack = AnimatedStackedWidget(duration_ms=UI_ANIM_MS["fast"], start_opacity=0.86)
         root.addWidget(self._stack, 1)
 
         # Page 0: Empty State
-        self._empty_page = self._build_message_page(
-            icon_text="👤",
-            title="Просмотр профиля игрока",
-            subtitle=(
-                "Введите никнейм и выберите регион (RU / EU / NA / SEA), чтобы открыть сводку, "
-                "историю кланов и подробную статистику персонажа."
-            ),
-            accent="#eef2f9",
+        self._empty_page = QWidget()
+        ep_lay = QVBoxLayout(self._empty_page)
+        ep_lay.setAlignment(Qt.AlignCenter)
+        ep_lay.setContentsMargins(28, 28, 28, 28)
+        empty_card = EmptyStateCard(
+            "👤",
+            "Поиск профиля игрока STALCRAFT",
+            "Выберите регион (RU / EU / NA / SEA), введите точный никнейм в поле сверху и нажмите Enter. "
+            "Вы увидите сводку K/D и активности, клан, локальную историю смен клана и всю подробную статистику.",
+            action_text="🔍 Ввести никнейм",
+            on_action=self._nick_inp.setFocus,
         )
+        empty_card.setMaximumWidth(600)
+        ep_lay.addWidget(empty_card)
         self._stack.addWidget(self._empty_page)
 
         # Page 1: Loading State
         self._loading_page = QWidget()
         ll = QVBoxLayout(self._loading_page)
         ll.setAlignment(Qt.AlignCenter)
+        ll.setContentsMargins(24, 24, 24, 24)
+
+        load_card = QFrame()
+        load_card.setObjectName("cardFrame")
+        load_card.setMaximumWidth(460)
+        lc_lay = QVBoxLayout(load_card)
+        lc_lay.setContentsMargins(24, 22, 24, 22)
+        lc_lay.setSpacing(12)
+
+        l_top = QHBoxLayout()
+        l_top.setAlignment(Qt.AlignCenter)
+        l_top.setSpacing(8)
+        self._load_dot = StatusPulseDot(size=12)
+        self._load_dot.set_state("paused")
+        l_top.addWidget(self._load_dot)
         self._loading_lbl = QLabel("⏳ Загрузка профиля...")
         self._loading_lbl.setAlignment(Qt.AlignCenter)
-        self._loading_lbl.setStyleSheet("color: #f5b82e; font-size: 14px; font-weight: 700;")
-        ll.addWidget(self._loading_lbl)
+        self._loading_lbl.setStyleSheet(f"color: {c['amber_soft']}; font-size: 14px; font-weight: 700;")
+        l_top.addWidget(self._loading_lbl)
+        lc_lay.addLayout(l_top)
+
+        l_bar = QProgressBar()
+        l_bar.setRange(0, 0)
+        l_bar.setFixedHeight(5)
+        lc_lay.addWidget(l_bar)
+
+        l_hint = QLabel("Запрашиваем данные персонажа из официального EXBO API...")
+        l_hint.setAlignment(Qt.AlignCenter)
+        l_hint.setStyleSheet(f"color: {c['text_muted']}; font-size: 11px;")
+        lc_lay.addWidget(l_hint)
+        ll.addWidget(load_card)
         self._stack.addWidget(self._loading_page)
 
         # Page 2: Error / Notice State
@@ -731,27 +819,43 @@ class QtPlayerViewerPage(QWidget):
         el.setAlignment(Qt.AlignCenter)
         el.setContentsMargins(24, 24, 24, 24)
         err_card = QFrame()
-        err_card.setObjectName("panelFrame")
-        err_card.setMaximumWidth(540)
+        err_card.setObjectName("cardFrame")
+        err_card.setMaximumWidth(560)
         ec_lay = QVBoxLayout(err_card)
-        ec_lay.setContentsMargins(24, 20, 24, 20)
+        ec_lay.setContentsMargins(26, 22, 26, 22)
         ec_lay.setSpacing(10)
 
         self._err_icon_lbl = QLabel("⚠")
         self._err_icon_lbl.setAlignment(Qt.AlignCenter)
-        self._err_icon_lbl.setStyleSheet("font-size: 28px; border: none;")
+        self._err_icon_lbl.setStyleSheet("font-size: 30px; border: none;")
         ec_lay.addWidget(self._err_icon_lbl)
 
         self._err_title_lbl = QLabel("Не удалось загрузить профиль")
         self._err_title_lbl.setAlignment(Qt.AlignCenter)
-        self._err_title_lbl.setStyleSheet("font-size: 15px; font-weight: 800; color: #f87171; border: none;")
+        self._err_title_lbl.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {c['red_soft']}; border: none;")
         ec_lay.addWidget(self._err_title_lbl)
 
         self._err_msg_lbl = QLabel("")
         self._err_msg_lbl.setAlignment(Qt.AlignCenter)
         self._err_msg_lbl.setWordWrap(True)
-        self._err_msg_lbl.setStyleSheet("font-size: 12px; color: #cbd5e1; border: none;")
+        self._err_msg_lbl.setStyleSheet(f"font-size: 12px; color: {c['text_secondary']}; border: none;")
         ec_lay.addWidget(self._err_msg_lbl)
+
+        err_btns = QHBoxLayout()
+        err_btns.setAlignment(Qt.AlignCenter)
+        err_btns.setSpacing(8)
+        retry_btn = QPushButton("↻ Попробовать снова")
+        retry_btn.setObjectName("primaryBtn")
+        retry_btn.setCursor(Qt.PointingHandCursor)
+        retry_btn.clicked.connect(self.search_player)
+        err_btns.addWidget(retry_btn)
+
+        back_btn = QPushButton("← Изменить ник")
+        back_btn.setCursor(Qt.PointingHandCursor)
+        back_btn.clicked.connect(self._focus_search_box)
+        err_btns.addWidget(back_btn)
+        ec_lay.addSpacing(4)
+        ec_lay.addLayout(err_btns)
 
         el.addWidget(err_card)
         self._stack.addWidget(self._error_page)
@@ -766,8 +870,8 @@ class QtPlayerViewerPage(QWidget):
         self._header_card = QFrame()
         self._header_card.setObjectName("heroCard")
         self._header_card.setStyleSheet(
-            "QFrame#heroCard { background-color: #0c101a; border: 1px solid #1b2438; "
-            "border-left: 4px solid #38bdf8; border-radius: 10px; }"
+            f"QFrame#heroCard {{ background-color: {c['bg_card']}; border: 1px solid {c['border']}; "
+            f"border-left: 4px solid {c['blue_soft']}; border-radius: 11px; }}"
         )
         hc_lay = QVBoxLayout(self._header_card)
         hc_lay.setContentsMargins(16, 12, 16, 12)
@@ -779,37 +883,37 @@ class QtPlayerViewerPage(QWidget):
         self._clan_tag_pill = QPushButton("")
         self._clan_tag_pill.setVisible(False)
         self._clan_tag_pill.setCursor(Qt.PointingHandCursor)
-        self._clan_tag_pill.setToolTip("Открыть вкладку «Клан и история»")
+        self._clan_tag_pill.setToolTip("Нажмите, чтобы перейти на вкладку «🏰 Клан и история»")
         self._clan_tag_pill.setStyleSheet(
-            "QPushButton { background-color: rgba(245, 184, 46, 0.14); border: 1px solid rgba(245, 184, 46, 0.5); "
-            "border-radius: 6px; color: #fbbf24; font-size: 13px; font-weight: 800; padding: 2px 8px; }"
-            "QPushButton:hover { background-color: rgba(245, 184, 46, 0.28); }"
+            f"QPushButton {{ background-color: {c['amber_bg']}; border: 1px solid {c['amber_border']}; "
+            f"border-radius: 7px; color: {c['amber_soft']}; font-size: 13px; font-weight: 800; padding: 3px 9px; }}"
+            "QPushButton:hover { background-color: rgba(245, 158, 11, 0.28); }"
         )
         self._clan_tag_pill.clicked.connect(lambda: self._switch_subtab(1))
         top_row.addWidget(self._clan_tag_pill)
 
         self._name_lbl = QLabel("—")
-        self._name_lbl.setStyleSheet("font-size: 21px; font-weight: 800; color: #f8fafc; border: none;")
+        self._name_lbl.setStyleSheet(f"font-size: 21px; font-weight: 800; color: {c['text_primary']}; border: none;")
         self._name_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         top_row.addWidget(self._name_lbl)
 
         self._region_pill = QLabel("RU")
         self._region_pill.setStyleSheet(
-            "background-color: #151c2e; border: 1px solid #2b3854; border-radius: 6px; "
-            "color: #cbd5e1; font-size: 11px; font-weight: 800; padding: 3px 8px;"
+            f"background-color: {c['bg_surface_alt']}; border: 1px solid {c['border_strong']}; border-radius: 7px; "
+            f"color: {c['text_secondary']}; font-size: 11px; font-weight: 700; padding: 3px 9px;"
         )
         top_row.addWidget(self._region_pill)
 
         self._alliance_pill = QLabel("Без группировки")
         self._alliance_pill.setStyleSheet(
-            "background-color: #141c2c; border: 1px solid #334155; border-radius: 6px; "
-            "color: #94a3b8; font-size: 11px; font-weight: 700; padding: 3px 10px;"
+            f"background-color: {c['bg_surface_alt']}; border: 1px solid {c['border_strong']}; border-radius: 7px; "
+            f"color: {c['text_secondary']}; font-size: 11px; font-weight: 700; padding: 3px 10px;"
         )
         top_row.addWidget(self._alliance_pill)
         top_row.addStretch(1)
 
         self._status_lbl = QLabel("")
-        self._status_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #94a3b8; border: none;")
+        self._status_lbl.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {c['text_secondary']}; border: none;")
         top_row.addWidget(self._status_lbl)
         hc_lay.addLayout(top_row)
 
@@ -817,27 +921,25 @@ class QtPlayerViewerPage(QWidget):
         meta_row.setSpacing(10)
 
         self._reg_date_lbl = QLabel("")
-        self._reg_date_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 600; border: none;")
+        self._reg_date_lbl.setStyleSheet(f"color: {c['text_secondary']}; font-size: 11px; font-weight: 600; border: none;")
         self._reg_date_lbl.setVisible(False)
         meta_row.addWidget(self._reg_date_lbl)
 
         uuid_t = QLabel("UUID:")
-        uuid_t.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 700; border: none;")
+        uuid_t.setStyleSheet(f"color: {c['text_muted']}; font-size: 11px; font-weight: 700; border: none;")
         meta_row.addWidget(uuid_t)
 
         self._uuid_lbl = QLabel("—")
         self._uuid_lbl.setStyleSheet(
-            "color: #94a3b8; font-family: Consolas, monospace; font-size: 11px; border: none;"
+            f"color: {c['text_secondary']}; font-family: Consolas, monospace; font-size: 11px; border: none;"
         )
         self._uuid_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         meta_row.addWidget(self._uuid_lbl)
 
         self._copy_uuid_btn = QPushButton("📋 Копировать")
-        self._copy_uuid_btn.setStyleSheet(
-            "QPushButton { background-color: #121826; border: 1px solid #26314a; border-radius: 5px; "
-            "color: #cbd5e1; font-size: 11px; padding: 2px 8px; }"
-            "QPushButton:hover { background-color: #1b253a; color: #ffffff; }"
-        )
+        self._copy_uuid_btn.setObjectName("ghostBtn")
+        self._copy_uuid_btn.setCursor(Qt.PointingHandCursor)
+        self._copy_uuid_btn.setToolTip("Скопировать уникальный идентификатор (UUID) персонажа в буфер обмена")
         self._copy_uuid_btn.clicked.connect(self._copy_uuid)
         meta_row.addWidget(self._copy_uuid_btn)
         meta_row.addStretch(1)
@@ -849,33 +951,37 @@ class QtPlayerViewerPage(QWidget):
 
         pc_lay.addWidget(self._header_card)
 
-        # 3b. Clean Sub-Tab Navigation Strip
-        sub_bar = QHBoxLayout()
-        sub_bar.setSpacing(6)
+        # 3b. Clean Segmented Sub-Tab Navigation Strip
+        sub_wrap = QFrame()
+        sub_wrap.setObjectName("segWrap")
+        sub_bar = QHBoxLayout(sub_wrap)
+        sub_bar.setContentsMargins(4, 4, 4, 4)
+        sub_bar.setSpacing(4)
         self._subtab_btns: list[QPushButton] = []
         subtab_defs = [
-            ("📊 Обзор", 0),
-            ("🏰 Клан и история", 1),
-            ("📈 Все показатели", 2),
+            ("📊 Обзор", 0, "Главные показатели, боевая сводка и активность в Зоне"),
+            ("🏰 Клан и история", 1, "Информация о клане, состав и локальная история переходов игрока"),
+            ("📈 Все показатели", 2, "Полная статистика игрока по всем категориям с поиском и фильтрами"),
         ]
-        for label, idx in subtab_defs:
+        for label, idx, tip in subtab_defs:
             btn = QPushButton(label)
+            btn.setObjectName("segBtn")
             btn.setCheckable(True)
             btn.setChecked(idx == 0)
-            btn.setStyleSheet(
-                "QPushButton { background-color: #0c101a; border: 1px solid #1b2438; border-radius: 8px; "
-                "color: #94a3b8; font-size: 12px; font-weight: 700; padding: 7px 16px; }"
-                "QPushButton:hover { background-color: #131a2b; color: #eef2f9; }"
-                "QPushButton:checked { background-color: #18233a; border-color: #f5b82e; color: #f8fafc; }"
-            )
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(tip)
             btn.clicked.connect(lambda _c=False, i=idx: self._switch_subtab(i))
             sub_bar.addWidget(btn)
             self._subtab_btns.append(btn)
-        sub_bar.addStretch(1)
-        pc_lay.addLayout(sub_bar)
 
-        # 3c. Sub-Pages Stack
-        self._sub_stack = QStackedWidget()
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.addWidget(sub_wrap)
+        nav_row.addStretch(1)
+        pc_lay.addLayout(nav_row)
+
+        # 3c. Sub-Pages Animated Stack (0=Overview, 1=Clan, 2=All Stats)
+        self._sub_stack = AnimatedStackedWidget(duration_ms=UI_ANIM_MS["fast"], start_opacity=0.86)
         pc_lay.addWidget(self._sub_stack, 1)
 
         self._sub_stack.addWidget(self._build_overview_subtab())
@@ -885,15 +991,18 @@ class QtPlayerViewerPage(QWidget):
         self._stack.addWidget(profile_container)
         self._stack.setCurrentIndex(0)
 
+    def _focus_search_box(self) -> None:
+        self._nick_inp.setFocus()
+        self._nick_inp.selectAll()
+
     def _make_scroll_page(self) -> tuple[QScrollArea, QVBoxLayout]:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background-color: #080a10; border: none; }")
-        scroll.viewport().setStyleSheet("background-color: #080a10;")
+        scroll.setFrameShape(QFrame.NoFrame)
         host = QWidget()
         host.setMinimumWidth(0)
-        host.setStyleSheet("background-color: #080a10;")
+        host.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(host)
         lay.setContentsMargins(0, 4, 6, 14)
         lay.setSpacing(12)
@@ -901,6 +1010,7 @@ class QtPlayerViewerPage(QWidget):
         return scroll, lay
 
     def _build_overview_subtab(self) -> QWidget:
+        c = UI_COLORS
         scroll, lay = self._make_scroll_page()
 
         # 6 Highlight KPI Tiles (3x2 grid)
@@ -908,12 +1018,36 @@ class QtPlayerViewerPage(QWidget):
         kpi_grid.setHorizontalSpacing(10)
         kpi_grid.setVerticalSpacing(10)
 
-        self._kpi_playtime = _KpiTile("Наиграно", "#f5b82e")
-        self._kpi_kills = _KpiTile("Убийства / Смерти", "#f8fafc")
-        self._kpi_kd = _KpiTile("Соотношение K/D", "#38bdf8")
-        self._kpi_accuracy = _KpiTile("Стрельба", "#60a5fa")
-        self._kpi_pve = _KpiTile("PvE активность", "#4ade80")
-        self._kpi_economy = _KpiTile("Макс. баланс", "#fbbf24")
+        self._kpi_playtime = _KpiTile(
+            "Наиграно",
+            c["amber_soft"],
+            format_rich_tooltip("Время в игре", "Общее проведённое время персонажем в Зоне."),
+        )
+        self._kpi_kills = _KpiTile(
+            "Убийства / Смерти",
+            c["text_primary"],
+            format_rich_tooltip("PvP статистика", "Всего убийств игроков и смертей, ниже — помощь в убийствах."),
+        )
+        self._kpi_kd = _KpiTile(
+            "Соотношение K/D",
+            c["blue_soft"],
+            format_rich_tooltip("Коэффициент K/D", "Отношение убийств к смертям. Зелёный ≥ 1.5, голубой ≥ 1.0, жёлтый < 1.0."),
+        )
+        self._kpi_accuracy = _KpiTile(
+            "Точность стрельбы",
+            c["blue_soft"],
+            format_rich_tooltip("Стрельба", "Процент попаданий из всех выстрелов и доля попаданий в голову."),
+        )
+        self._kpi_pve = _KpiTile(
+            "PvE активность",
+            c["green_soft"],
+            format_rich_tooltip("PvE в Зоне", "Количество убитых мутантов и собранных артефактов."),
+        )
+        self._kpi_economy = _KpiTile(
+            "Макс. баланс",
+            c["amber_soft"],
+            format_rich_tooltip("Экономика и достижения", "Максимальная сумма на счету персонажа за всё время."),
+        )
 
         kpi_grid.addWidget(self._kpi_playtime, 0, 0)
         kpi_grid.addWidget(self._kpi_kills, 0, 1)
@@ -931,8 +1065,8 @@ class QtPlayerViewerPage(QWidget):
         self._overview_private_banner.setAlignment(Qt.AlignCenter)
         self._overview_private_banner.setWordWrap(True)
         self._overview_private_banner.setStyleSheet(
-            "background-color: #101522; border: 1px solid #2b3854; border-radius: 10px; "
-            "color: #fbbf24; font-size: 13px; font-weight: 600; padding: 24px;"
+            f"background-color: {c['amber_bg']}; border: 1px solid {c['amber_border']}; border-radius: 10px; "
+            f"color: {c['amber_soft']}; font-size: 13px; font-weight: 600; padding: 20px;"
         )
         self._overview_private_banner.setVisible(False)
         lay.addWidget(self._overview_private_banner)
@@ -945,8 +1079,8 @@ class QtPlayerViewerPage(QWidget):
         oc_grid.setHorizontalSpacing(12)
         oc_grid.setVerticalSpacing(12)
 
-        self._ov_combat_card = _KeyValueCard("⚔ Боевая сводка", "#f87171")
-        self._ov_activity_card = _KeyValueCard("☣ Активность и Зона", "#4ade80")
+        self._ov_combat_card = _KeyValueCard("⚔ Боевая сводка", c["red_soft"])
+        self._ov_activity_card = _KeyValueCard("☣ Активность и Зона", c["green_soft"])
         oc_grid.addWidget(self._ov_combat_card, 0, 0, Qt.AlignTop)
         oc_grid.addWidget(self._ov_activity_card, 0, 1, Qt.AlignTop)
         oc_grid.setColumnStretch(0, 1)
@@ -955,7 +1089,7 @@ class QtPlayerViewerPage(QWidget):
 
         # Quick Clan Summary Strip on Overview
         self._ov_clan_bar = QFrame()
-        self._ov_clan_bar.setObjectName("panelFrame")
+        self._ov_clan_bar.setObjectName("cardFrame")
         ocb = QHBoxLayout(self._ov_clan_bar)
         ocb.setContentsMargins(14, 10, 14, 10)
         ocb.setSpacing(10)
@@ -963,14 +1097,16 @@ class QtPlayerViewerPage(QWidget):
         self._ov_clan_lbl = QLabel("Клан: —")
         self._ov_clan_lbl.setWordWrap(True)
         self._ov_clan_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self._ov_clan_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 600; border: none;")
+        self._ov_clan_lbl.setStyleSheet(f"color: {c['text_primary']}; font-size: 12px; font-weight: 600; border: none;")
         ocb.addWidget(self._ov_clan_lbl, 1)
 
         open_clan_btn = QPushButton("🏰 Клан и история →")
+        open_clan_btn.setCursor(Qt.PointingHandCursor)
         open_clan_btn.clicked.connect(lambda: self._switch_subtab(1))
         ocb.addWidget(open_clan_btn)
 
         open_all_btn = QPushButton("📈 Все показатели →")
+        open_all_btn.setCursor(Qt.PointingHandCursor)
         open_all_btn.clicked.connect(lambda: self._switch_subtab(2))
         ocb.addWidget(open_all_btn)
         lay.addWidget(self._ov_clan_bar)
@@ -979,11 +1115,12 @@ class QtPlayerViewerPage(QWidget):
         return scroll
 
     def _build_clan_subtab(self) -> QWidget:
+        c = UI_COLORS
         scroll, lay = self._make_scroll_page()
 
         # 1. Current Clan Hero Card
         self._clan_card = QFrame()
-        self._clan_card.setObjectName("panelFrame")
+        self._clan_card.setObjectName("cardFrame")
         cc_lay = QVBoxLayout(self._clan_card)
         cc_lay.setContentsMargins(16, 14, 16, 14)
         cc_lay.setSpacing(10)
@@ -992,33 +1129,30 @@ class QtPlayerViewerPage(QWidget):
         clan_top.setSpacing(10)
 
         self._clan_title_lbl = QLabel("Игрок не состоит в клане")
-        self._clan_title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; color: #f8fafc; border: none;")
+        self._clan_title_lbl.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {c['text_primary']}; border: none;")
         self._clan_title_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         clan_top.addWidget(self._clan_title_lbl)
 
         self._clan_rank_pill = QLabel("")
         self._clan_rank_pill.setVisible(False)
-        self._clan_rank_pill.setStyleSheet(
-            "background-color: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.45); "
-            "border-radius: 6px; color: #7dd3fc; font-size: 11px; font-weight: 700; padding: 2px 9px;"
-        )
+        self._clan_rank_pill.setStyleSheet(make_pill_style(c["blue_soft"], bg_alpha=0.14, border_alpha=0.40, radius=7, padding="2px 9px"))
         clan_top.addWidget(self._clan_rank_pill)
         clan_top.addStretch(1)
 
         self._clan_tenure_lbl = QLabel("")
-        self._clan_tenure_lbl.setStyleSheet("font-size: 12px; color: #94a3b8; font-weight: 600; border: none;")
+        self._clan_tenure_lbl.setStyleSheet(f"font-size: 12px; color: {c['text_secondary']}; font-weight: 600; border: none;")
         clan_top.addWidget(self._clan_tenure_lbl)
         cc_lay.addLayout(clan_top)
 
         self._clan_details_status = QLabel("")
-        self._clan_details_status.setStyleSheet("color: #94a3b8; font-size: 11px; border: none;")
+        self._clan_details_status.setStyleSheet(f"color: {c['text_secondary']}; font-size: 11px; border: none;")
         self._clan_details_status.setVisible(False)
         cc_lay.addWidget(self._clan_details_status)
 
         # Clan metadata grid
         self._clan_details_box = QFrame()
         self._clan_details_box.setStyleSheet(
-            "QFrame { background-color: #090d16; border: 1px solid #181f30; border-radius: 8px; }"
+            f"QFrame {{ background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 9px; }}"
         )
         cd_lay = QVBoxLayout(self._clan_details_box)
         cd_lay.setContentsMargins(14, 10, 14, 10)
@@ -1031,15 +1165,15 @@ class QtPlayerViewerPage(QWidget):
 
         # Row 0: Leader (clickable button to open leader profile!) + Level
         k_lead = QLabel("Лидер:")
-        k_lead.setStyleSheet("color: #7c879e; font-size: 11px; font-weight: 700; border: none;")
+        k_lead.setStyleSheet(f"color: {c['text_muted']}; font-size: 11px; font-weight: 700; border: none;")
         self._clan_leader_btn = QPushButton("—")
         self._clan_leader_btn.setCursor(Qt.PointingHandCursor)
-        self._clan_leader_btn.setToolTip("Открыть профиль лидера клана")
+        self._clan_leader_btn.setToolTip("Нажмите, чтобы открыть профиль лидера этого клана")
         self._clan_leader_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #38bdf8; "
+            f"QPushButton {{ background: transparent; border: none; color: {c['blue_soft']}; "
             "font-size: 12px; font-weight: 700; padding: 0; text-align: left; }"
-            "QPushButton:hover { color: #7dd3fc; text-decoration: underline; }"
-            "QPushButton:disabled { color: #94a3b8; }"
+            "QPushButton:hover { color: #e8cb92; text-decoration: underline; }"
+            f"QPushButton:disabled {{ color: {c['text_secondary']}; }}"
         )
         self._clan_leader_btn.clicked.connect(self._open_clan_leader)
         grid.addWidget(k_lead, 0, 0)
@@ -1054,9 +1188,9 @@ class QtPlayerViewerPage(QWidget):
         ]
         for key, label_txt, row, col in clan_fields:
             k_lbl = QLabel(label_txt)
-            k_lbl.setStyleSheet("color: #7c879e; font-size: 11px; font-weight: 700; border: none;")
+            k_lbl.setStyleSheet(f"color: {c['text_muted']}; font-size: 11px; font-weight: 700; border: none;")
             v_lbl = QLabel("—")
-            v_lbl.setStyleSheet("color: #eef2f9; font-size: 12px; font-weight: 600; border: none;")
+            v_lbl.setStyleSheet(f"color: {c['text_primary']}; font-size: 12px; font-weight: 600; border: none;")
             v_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
             grid.addWidget(k_lbl, row, col)
             grid.addWidget(v_lbl, row, col + 1)
@@ -1077,14 +1211,14 @@ class QtPlayerViewerPage(QWidget):
         mid_grid.setHorizontalSpacing(12)
         mid_grid.setVerticalSpacing(12)
 
-        self._clan_activity_card = _KeyValueCard("⚔ Клановая активность (API)", "#f5b82e")
+        self._clan_activity_card = _KeyValueCard("⚔ Клановая активность (API)", c["amber_soft"])
         mid_grid.addWidget(self._clan_activity_card, 0, 0, Qt.AlignTop)
 
         # Clan History Timeline Card
         hist_card = QFrame()
         hist_card.setObjectName("kvCard")
         hist_card.setStyleSheet(
-            "QFrame#kvCard { background-color: #0c101a; border: 1px solid #1a2236; border-radius: 10px; }"
+            f"QFrame#kvCard {{ background-color: {c['bg_card']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
         )
         hc_outer = QVBoxLayout(hist_card)
         hc_outer.setContentsMargins(0, 0, 0, 10)
@@ -1092,29 +1226,29 @@ class QtPlayerViewerPage(QWidget):
 
         h_hdr = QFrame()
         h_hdr.setStyleSheet(
-            "QFrame { background-color: #101625; border-bottom: 1px solid #1b2438; "
-            "border-top: 2px solid #38bdf8; border-top-left-radius: 9px; border-top-right-radius: 9px; }"
+            f"QFrame {{ background-color: {c['bg_surface_alt']}; border-bottom: 1px solid {c['border']}; "
+            f"border-top: 2px solid {c['blue_soft']}; border-top-left-radius: 9px; border-top-right-radius: 9px; }}"
         )
         hhl = QHBoxLayout(h_hdr)
         hhl.setContentsMargins(14, 9, 14, 9)
         h_title = QLabel("🕒 История кланов игрока")
-        h_title.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: 800; border: none; background: transparent;")
+        h_title.setStyleSheet(f"color: {c['blue_soft']}; font-size: 12px; font-weight: 700; border: none; background: transparent;")
         hhl.addWidget(h_title)
         hhl.addStretch(1)
         hc_outer.addWidget(h_hdr)
 
         self._clan_hist_lay = QVBoxLayout()
-        self._clan_hist_lay.setContentsMargins(12, 8, 12, 4)
+        self._clan_hist_lay.setContentsMargins(12, 10, 12, 6)
         self._clan_hist_lay.setSpacing(6)
         hc_outer.addLayout(self._clan_hist_lay)
 
         hist_note = QLabel(
-            "ℹ EXBO API отдаёт только текущий клан. История смен клана и ранга автоматически "
+            "ℹ EXBO API отдаёт только текущий клан. История переходов и смены ранга автоматически "
             "сохраняется локально при каждой проверке игрока."
         )
         hist_note.setWordWrap(True)
         hist_note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        hist_note.setStyleSheet("color: #64748b; font-size: 11px; padding: 4px 12px 2px 12px; border: none;")
+        hist_note.setStyleSheet(f"color: {c['text_muted']}; font-size: 11px; padding: 4px 12px 2px 12px; border: none;")
         hc_outer.addWidget(hist_note)
 
         mid_grid.addWidget(hist_card, 0, 1, Qt.AlignTop)
@@ -1124,29 +1258,32 @@ class QtPlayerViewerPage(QWidget):
 
         # 3. Clan Roster Section (lazy load via GET /{region}/clan/{clan-id}/members)
         self._roster_card = QFrame()
-        self._roster_card.setObjectName("panelFrame")
+        self._roster_card.setObjectName("cardFrame")
         rc_lay = QVBoxLayout(self._roster_card)
         rc_lay.setContentsMargins(14, 12, 14, 12)
         rc_lay.setSpacing(8)
 
         r_top = QHBoxLayout()
         r_lbl = QLabel("👥 СОСТАВ КЛАНА")
-        r_lbl.setStyleSheet("color: #f5b82e; font-size: 11px; font-weight: 800; letter-spacing: 0.8px; border: none;")
+        r_lbl.setStyleSheet(f"color: {c['amber_soft']}; font-size: 11px; font-weight: 800; letter-spacing: 0.8px; border: none;")
         r_top.addWidget(r_lbl)
         r_top.addStretch(1)
 
         self._load_roster_btn = QPushButton("Загрузить состав клана")
+        self._load_roster_btn.setCursor(Qt.PointingHandCursor)
+        self._load_roster_btn.setToolTip("Запросить список участников клана (двойной клик откроет профиль участника)")
         self._load_roster_btn.clicked.connect(self._fetch_clan_members)
         r_top.addWidget(self._load_roster_btn)
         rc_lay.addLayout(r_top)
 
         self._roster_status_lbl = QLabel("")
         self._roster_status_lbl.setWordWrap(True)
-        self._roster_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; border: none;")
+        self._roster_status_lbl.setStyleSheet(f"color: {c['text_secondary']}; font-size: 11px; border: none;")
         self._roster_status_lbl.setVisible(False)
         rc_lay.addWidget(self._roster_status_lbl)
 
         self._roster_table = QTableWidget(0, 4)
+        self._roster_table.setAlternatingRowColors(True)
         self._roster_table.setHorizontalHeaderLabels(["Игрок", "Ранг", "В клане с", "Стаж"])
         self._roster_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._roster_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1165,51 +1302,43 @@ class QtPlayerViewerPage(QWidget):
         return scroll
 
     def _build_all_stats_subtab(self) -> QWidget:
+        c = UI_COLORS
         scroll, lay = self._make_scroll_page()
 
         # Clean Filter Toolbar with high-contrast category pills
         stats_bar = QFrame()
-        stats_bar.setObjectName("panelFrame")
-        sb_lay = FlowLayout(stats_bar, h_spacing=8, v_spacing=6)
+        stats_bar.setObjectName("cardFrame")
+        sb_lay = FlowLayout(stats_bar, h_spacing=7, v_spacing=6)
         sb_lay.setContentsMargins(12, 9, 12, 9)
 
-        pill_qss = (
-            "QPushButton { background-color: #0e1422; border: 1px solid #1f2a40; border-radius: 7px; "
-            "color: #94a3b8; font-size: 11px; font-weight: 700; padding: 4px 9px; }"
-            "QPushButton:hover { background-color: #162035; border-color: #334566; color: #f8fafc; }"
-            "QPushButton:checked { background-color: #f5b82e; border-color: #f5b82e; color: #090b10; }"
-        )
         self._cat_btns: dict[str, QPushButton] = {}
         cat_defs = [("all", "Все")] + [(k, STAT_CATEGORY_SHORT[k]) for k in STAT_CATEGORY_ORDER]
         for key, lbl in cat_defs:
             btn = QPushButton(lbl)
+            btn.setObjectName("pillBtn")
             btn.setCheckable(True)
             btn.setChecked(key == "all")
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(pill_qss)
+            btn.setToolTip(f"Показать категорию: {STAT_CATEGORY_LABELS.get(key, 'Все категории')}")
             btn.clicked.connect(lambda _c=False, k=key: self._set_stat_category(k))
             sb_lay.addWidget(btn)
             self._cat_btns[key] = btn
 
         self._hide_zeros_chk = QPushButton("👁 Скрыть нулевые")
+        self._hide_zeros_chk.setObjectName("pillBtn")
         self._hide_zeros_chk.setCheckable(True)
         self._hide_zeros_chk.setChecked(True)
         self._hide_zeros_chk.setCursor(Qt.PointingHandCursor)
-        self._hide_zeros_chk.setToolTip("Скрыть показатели со значением 0, чтобы не захламлять экран")
-        self._hide_zeros_chk.setStyleSheet(
-            "QPushButton { background-color: #0e1422; border: 1px solid #1f2a40; border-radius: 7px; "
-            "color: #7c879e; font-size: 11px; font-weight: 700; padding: 5px 11px; }"
-            "QPushButton:hover { border-color: #334566; color: #eef2f9; }"
-            "QPushButton:checked { background-color: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc; }"
-        )
+        self._hide_zeros_chk.setToolTip("Скрыть показатели со значением 0, чтобы легче находить важные цифры")
         self._hide_zeros_chk.toggled.connect(self._render_stats_cards)
         sb_lay.addWidget(self._hide_zeros_chk)
 
         self._stat_filter_inp = QLineEdit()
         self._stat_filter_inp.setPlaceholderText("Поиск показателя...")
-        self._stat_filter_inp.setFixedWidth(165)
+        self._stat_filter_inp.setFixedWidth(180)
         self._stat_filter_inp.setClearButtonEnabled(True)
-        self._stat_filter_inp.textChanged.connect(self._render_stats_cards)
+        self._stat_filter_inp.setToolTip("Мгновенный поиск по названию показателя или ключу API")
+        self._stat_filter_inp.textChanged.connect(lambda _t: self._stat_filter_timer.start())
         sb_lay.addWidget(self._stat_filter_inp)
 
         lay.addWidget(stats_bar)
@@ -1220,8 +1349,8 @@ class QtPlayerViewerPage(QWidget):
         self._private_banner.setAlignment(Qt.AlignCenter)
         self._private_banner.setWordWrap(True)
         self._private_banner.setStyleSheet(
-            "background-color: #101522; border: 1px solid #2b3854; border-radius: 10px; "
-            "color: #fbbf24; font-size: 13px; font-weight: 600; padding: 28px;"
+            f"background-color: {c['amber_bg']}; border: 1px solid {c['amber_border']}; border-radius: 10px; "
+            f"color: {c['amber_soft']}; font-size: 13px; font-weight: 600; padding: 26px;"
         )
         self._private_banner.setVisible(False)
         lay.addWidget(self._private_banner)
@@ -1233,38 +1362,31 @@ class QtPlayerViewerPage(QWidget):
         self._cards_lay.setSpacing(14)
         lay.addWidget(self._cards_host)
 
+        self._no_match_wrap = QFrame()
+        self._no_match_wrap.setObjectName("emptyCard")
+        nm_lay = QVBoxLayout(self._no_match_wrap)
+        nm_lay.setContentsMargins(20, 20, 20, 20)
+        nm_lay.setSpacing(8)
+        nm_lay.setAlignment(Qt.AlignCenter)
         self._no_match_lbl = QLabel("По выбранному фильтру показателей не найдено.")
         self._no_match_lbl.setAlignment(Qt.AlignCenter)
-        self._no_match_lbl.setStyleSheet("color: #64748b; font-size: 12px; padding: 20px;")
-        self._no_match_lbl.setVisible(False)
-        lay.addWidget(self._no_match_lbl)
+        self._no_match_lbl.setStyleSheet(f"color: {c['text_secondary']}; font-size: 12px;")
+        nm_lay.addWidget(self._no_match_lbl)
+        reset_f_btn = QPushButton("Сбросить фильтры")
+        reset_f_btn.setObjectName("pillBtn")
+        reset_f_btn.setCursor(Qt.PointingHandCursor)
+        reset_f_btn.clicked.connect(self._reset_stat_filters)
+        nm_lay.addWidget(reset_f_btn, 0, Qt.AlignCenter)
+        self._no_match_wrap.setVisible(False)
+        lay.addWidget(self._no_match_wrap)
 
         lay.addStretch(1)
         return scroll
 
-    def _build_message_page(self, icon_text: str, title: str, subtitle: str, accent: str) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setAlignment(Qt.AlignCenter)
-        lay.setContentsMargins(24, 24, 24, 24)
-
-        ico = QLabel(icon_text)
-        ico.setAlignment(Qt.AlignCenter)
-        ico.setStyleSheet("font-size: 34px;")
-        lay.addWidget(ico)
-
-        t_lbl = QLabel(title)
-        t_lbl.setAlignment(Qt.AlignCenter)
-        t_lbl.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {accent}; margin-top: 6px;")
-        lay.addWidget(t_lbl)
-
-        s_lbl = QLabel(subtitle)
-        s_lbl.setAlignment(Qt.AlignCenter)
-        s_lbl.setWordWrap(True)
-        s_lbl.setMaximumWidth(480)
-        s_lbl.setStyleSheet("font-size: 12px; color: #7c879e; margin-top: 4px;")
-        lay.addWidget(s_lbl)
-        return page
+    def _reset_stat_filters(self) -> None:
+        self._stat_filter_inp.clear()
+        self._hide_zeros_chk.setChecked(False)
+        self._set_stat_category("all")
 
     def _switch_subtab(self, idx: int) -> None:
         self._sub_stack.setCurrentIndex(idx)
@@ -1283,6 +1405,8 @@ class QtPlayerViewerPage(QWidget):
         self._update_mode_badge()
 
     def shutdown(self) -> None:
+        self._stat_filter_timer.stop()
+        self._copy_uuid_timer.stop()
         self._stop_workers()
 
     def _sync_region_from_config(self) -> None:
@@ -1292,32 +1416,77 @@ class QtPlayerViewerPage(QWidget):
             self._region_cb.setCurrentIndex(idx)
 
     def _update_mode_badge(self) -> None:
+        c = UI_COLORS
         if self.config.mode == "demo":
             self._mode_badge.setText("DEMO API")
             self._mode_badge.setToolTip(
-                "Активен Demo API. Для реальных профилей игроков переключитесь на Prod API в «⚙ API»."
+                format_rich_tooltip(
+                    "Режим Demo API",
+                    "В демо-режиме профили реальных игроков недоступны. Переключитесь на Prod API в «⚙ API» вверху окна.",
+                )
             )
             self._mode_badge.setStyleSheet(
-                "background-color: rgba(245, 184, 46, 0.14); border: 1px solid rgba(245, 184, 46, 0.45); "
-                "color: #fbbf24; font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 6px;"
+                make_pill_style(c["amber_soft"], bg_alpha=0.14, border_alpha=0.42, radius=7, padding="3px 9px", font_size=10)
             )
         else:
             self._mode_badge.setText("PROD API")
-            self._mode_badge.setToolTip("Используется Prod API с вашими OAuth-ключами.")
+            self._mode_badge.setToolTip(
+                format_rich_tooltip("Режим Prod API", "Подключён боевой EXBO API — доступны все публичные профили и кланы.")
+            )
             self._mode_badge.setStyleSheet(
-                "background-color: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.45); "
-                "color: #4ade80; font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 6px;"
+                make_pill_style(c["green_soft"], bg_alpha=0.14, border_alpha=0.42, radius=7, padding="3px 9px", font_size=10)
             )
 
+    def _retire_worker(self, w: QThread | None) -> None:
+        if w is None:
+            return
+        if hasattr(w, "cancel"):
+            w.cancel()  # type: ignore[attr-defined]
+        if w.isRunning():
+            self._dying_workers.append(w)
+            w.finished.connect(lambda wk=w: self._dying_workers.remove(wk) if wk in self._dying_workers else None)
+        else:
+            w.deleteLater()
+
     def _stop_workers(self) -> None:
+        import time
+
+        active: list[QThread] = []
         for w in (self._profile_worker, self._clan_worker, self._members_worker):
             if w is not None:
-                w.cancel()
+                if hasattr(w, "cancel"):
+                    w.cancel()  # type: ignore[attr-defined]
                 if w.isRunning():
-                    w.wait(1500)
+                    active.append(w)
+                else:
+                    w.deleteLater()
         self._profile_worker = None
         self._clan_worker = None
         self._members_worker = None
+        # Also include any previously cancelled threads still finishing
+        for w in list(self._dying_workers):
+            if w.isRunning() and w not in active:
+                active.append(w)
+        # Single shared short deadline instead of serial 1500ms * 3 UI freeze
+        deadline = time.monotonic() + 0.45
+        for w in active:
+            rem_ms = int(max(0.0, (deadline - time.monotonic()) * 1000.0))
+            if rem_ms > 0:
+                w.wait(rem_ms)
+            if not w.isRunning() and w in self._dying_workers:
+                self._dying_workers.remove(w)
+
+    def _save_recent_async(self) -> None:
+        snapshot = list(self._recent_entries)
+        path = self._history_path
+
+        def _write() -> None:
+            try:
+                save_recent_players(path, snapshot)
+            except Exception:
+                pass
+
+        threading.Thread(target=_write, name="player-history-save", daemon=True).start()
 
     # ── Search & Fetch ───────────────────────────────────────────────────────
 
@@ -1332,7 +1501,7 @@ class QtPlayerViewerPage(QWidget):
         char_name = self._nick_inp.text().strip()
         reg = str(self._region_cb.currentData() or self.config.region or "ru").strip().lower()
         if not char_name:
-            self._show_error("error", "Укажите никнейм", "Введите никнейм игрока в поле поиска.")
+            self._show_error("error", "Укажите никнейм", "Введите никнейм игрока в поле поиска сверху.")
             return
 
         if self.config.mode == "prod" and self._on_ensure_credentials is not None:
@@ -1349,15 +1518,20 @@ class QtPlayerViewerPage(QWidget):
 
     def _start_profile_fetch(self, region: str, character: str) -> None:
         for w in (self._profile_worker, self._clan_worker, self._members_worker):
-            if w is not None:
-                w.cancel()
+            self._retire_worker(w)
+        self._profile_worker = None
+        self._clan_worker = None
+        self._members_worker = None
 
         self._request_seq += 1
+        self._clan_request_seq += 1
+        self._members_request_seq += 1
         req_id = self._request_seq
 
         self._search_btn.setEnabled(False)
         self._refresh_btn.setEnabled(False)
-        self._loading_lbl.setText(f"⏳ Загрузка профиля «{character}» ({region.upper()})...")
+        self._loading_lbl.setText(f"Загрузка профиля «{character}» ({region.upper()})...")
+        self._load_dot.set_state("paused")
         self._stack.setCurrentIndex(1)
         if self._on_status is not None:
             self._on_status(f"Игрок: запрос профиля «{character}» ({region.upper()})...")
@@ -1365,6 +1539,7 @@ class QtPlayerViewerPage(QWidget):
         worker = _ProfileFetchWorker(req_id, self.api, region, character, parent=self)
         worker.finished_profile.connect(self._on_profile_loaded)
         worker.failed_profile.connect(self._on_profile_failed)
+        worker.finished.connect(worker.deleteLater)
         self._profile_worker = worker
         worker.start()
 
@@ -1373,6 +1548,7 @@ class QtPlayerViewerPage(QWidget):
             return
         self._search_btn.setEnabled(True)
         self._refresh_btn.setEnabled(True)
+        self._load_dot.set_state("idle")
         self._current_profile = profile
 
         clan_tag = profile.clan.tag if profile.clan else ""
@@ -1383,7 +1559,7 @@ class QtPlayerViewerPage(QWidget):
             alliance_ru=profile.alliance_ru,
             clan_tag=clan_tag,
         )
-        save_recent_players(self._history_path, self._recent_entries)
+        self._save_recent_async()
         self._rebuild_recent_chips()
 
         self._current_clan_history = record_player_clan_snapshot(self._clan_history_path, profile)
@@ -1408,6 +1584,7 @@ class QtPlayerViewerPage(QWidget):
             return
         self._search_btn.setEnabled(True)
         self._refresh_btn.setEnabled(self._current_profile is not None)
+        self._load_dot.set_state("error")
 
         titles = {
             "not_found": "Игрок не найден",
@@ -1422,14 +1599,15 @@ class QtPlayerViewerPage(QWidget):
             self._on_status(f"Игрок: {message}")
 
     def _show_error(self, error_kind: str, title: str, message: str) -> None:
+        c = UI_COLORS
         icons = {
-            "not_found": ("🔎", "#f5b82e"),
-            "private": ("🔒", "#fbbf24"),
-            "auth": ("🔑", "#f87171"),
-            "rate_limit": ("⏱", "#fb923c"),
-            "error": ("⚠", "#f87171"),
+            "not_found": ("🔎", c["amber_soft"]),
+            "private": ("🔒", c["amber_soft"]),
+            "auth": ("🔑", c["red_soft"]),
+            "rate_limit": ("⏱", "#d9a452"),
+            "error": ("⚠", c["red_soft"]),
         }
-        ico, color = icons.get(error_kind, ("⚠", "#f87171"))
+        ico, color = icons.get(error_kind, ("⚠", c["red_soft"]))
         self._err_icon_lbl.setText(ico)
         self._err_title_lbl.setText(title)
         self._err_title_lbl.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {color}; border: none;")
@@ -1439,11 +1617,12 @@ class QtPlayerViewerPage(QWidget):
     # ── Profile Rendering ────────────────────────────────────────────────────
 
     def _render_profile(self, profile: PlayerProfile) -> None:
+        c = UI_COLORS
         # 1. Hero Header
         ac = profile.alliance_color
         self._header_card.setStyleSheet(
-            f"QFrame#heroCard {{ background-color: #0c101a; border: 1px solid #1b2438; "
-            f"border-left: 4px solid {ac}; border-radius: 10px; }}"
+            f"QFrame#heroCard {{ background-color: {c['bg_card']}; border: 1px solid {c['border']}; "
+            f"border-left: 4px solid {ac}; border-radius: 11px; }}"
         )
 
         if profile.clan and profile.clan.tag:
@@ -1457,8 +1636,7 @@ class QtPlayerViewerPage(QWidget):
 
         self._alliance_pill.setText(profile.alliance_ru)
         self._alliance_pill.setStyleSheet(
-            f"background-color: #111827; border: 1px solid {ac}; border-radius: 6px; "
-            f"color: {ac}; font-size: 11px; font-weight: 700; padding: 3px 10px;"
+            make_pill_style(ac, bg_alpha=0.14, border_alpha=0.45, radius=7, padding="3px 10px", font_size=11)
         )
 
         st_text, st_color = format_status_display(profile.status, profile.last_login)
@@ -1496,7 +1674,7 @@ class QtPlayerViewerPage(QWidget):
         if profile.is_private or not profile.has_stats:
             self._private_banner.setVisible(True)
             self._cards_host.setVisible(False)
-            self._no_match_lbl.setVisible(False)
+            self._no_match_wrap.setVisible(False)
             self._clear_stat_cards()
             self._visible_stat_count = 0
         else:
@@ -1505,6 +1683,7 @@ class QtPlayerViewerPage(QWidget):
             self._render_stats_cards()
 
     def _render_overview(self, profile: PlayerProfile) -> None:
+        c = UI_COLORS
         if profile.playtime_ms is not None:
             total_h = int(max(0, profile.playtime_ms) // 3_600_000)
             days, rem_h = divmod(total_h, 24)
@@ -1528,7 +1707,7 @@ class QtPlayerViewerPage(QWidget):
         kd = profile.kd_ratio
         max_ser = profile.find_numeric_stat(frozenset({"max-kil-ser"}))
         if kd is not None:
-            kd_col = "#4ade80" if kd >= 1.5 else ("#38bdf8" if kd >= 1.0 else "#fbbf24")
+            kd_col = c["green_soft"] if kd >= 1.5 else (c["blue_soft"] if kd >= 1.0 else c["amber_soft"])
             ser_sub = f"Макс. серия: {format_number(int(max_ser))}" if max_ser is not None and max_ser > 0 else ""
             self._kpi_kd.set_data(f"{kd:.2f}", ser_sub, accent=kd_col)
         else:
@@ -1622,6 +1801,7 @@ class QtPlayerViewerPage(QWidget):
             self._ov_clan_lbl.setText("🏰 Игрок сейчас не состоит в клане")
 
     def _render_clan_tab(self, profile: PlayerProfile) -> None:
+        c = UI_COLORS
         # Reset roster table for new player
         self._roster_table.setVisible(False)
         self._roster_table.setRowCount(0)
@@ -1669,32 +1849,26 @@ class QtPlayerViewerPage(QWidget):
             self._clan_activity_card.set_rows([("Нет данных о клановой активности", "—", "", True)])
 
         # Local Clan History Timeline
-        while self._clan_hist_lay.count():
-            item = self._clan_hist_lay.takeAt(0)
-            if item is not None:
-                w = item.widget()
-                if w is not None:
-                    w.deleteLater()
+        _clear_layout(self._clan_hist_lay)
 
         if not self._current_clan_history:
             empty_h = QLabel("Пока нет записей в истории.")
-            empty_h.setStyleSheet("color: #64748b; font-size: 12px; padding: 6px; border: none;")
+            empty_h.setStyleSheet(f"color: {c['text_muted']}; font-size: 12px; padding: 6px; border: none;")
             self._clan_hist_lay.addWidget(empty_h)
         else:
             for ev in self._current_clan_history[:12]:
                 row_f = QFrame()
                 row_f.setStyleSheet(
-                    "QFrame { background-color: #090d16; border: 1px solid #181f30; border-radius: 7px; }"
+                    f"QFrame {{ background-color: {c['bg_input']}; border: 1px solid {c['border']}; border-radius: 8px; }}"
                 )
                 rl = QHBoxLayout(row_f)
                 rl.setContentsMargins(10, 7, 10, 7)
                 rl.setSpacing(8)
 
-                badge_txt, badge_col = _EVENT_BADGES.get(ev.event_type, ("Запись", "#94a3b8"))
+                badge_txt, badge_col = _EVENT_BADGES.get(ev.event_type, ("Запись", c["text_secondary"]))
                 b_lbl = QLabel(badge_txt)
                 b_lbl.setStyleSheet(
-                    f"background-color: #111827; border: 1px solid {badge_col}; border-radius: 5px; "
-                    f"color: {badge_col}; font-size: 10px; font-weight: 800; padding: 1px 6px;"
+                    make_pill_style(badge_col, bg_alpha=0.14, border_alpha=0.45, radius=6, padding="1px 7px", font_size=10)
                 )
                 rl.addWidget(b_lbl, 0, Qt.AlignTop)
 
@@ -1709,12 +1883,12 @@ class QtPlayerViewerPage(QWidget):
                 d_lbl = QLabel(desc)
                 d_lbl.setWordWrap(True)
                 d_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-                d_lbl.setStyleSheet("color: #eef2f9; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+                d_lbl.setStyleSheet(f"color: {c['text_primary']}; font-size: 12px; font-weight: 600; border: none; background: transparent;")
                 rl.addWidget(d_lbl, 1)
 
                 dt_txt = format_iso_date(ev.observed_at, include_time=False)
                 dt_lbl = QLabel(dt_txt)
-                dt_lbl.setStyleSheet("color: #64748b; font-size: 11px; border: none; background: transparent;")
+                dt_lbl.setStyleSheet(f"color: {c['text_muted']}; font-size: 11px; border: none; background: transparent;")
                 rl.addWidget(dt_lbl, 0, Qt.AlignTop)
 
                 self._clan_hist_lay.addWidget(row_f)
@@ -1728,58 +1902,57 @@ class QtPlayerViewerPage(QWidget):
         self._render_stats_cards()
 
     def _clear_stat_cards(self) -> None:
-        while self._cards_lay.count():
-            item = self._cards_lay.takeAt(0)
-            if item is not None:
-                w = item.widget()
-                if w is not None:
-                    w.deleteLater()
+        _clear_layout(self._cards_lay)
 
     def _render_stats_cards(self) -> None:
-        self._clear_stat_cards()
-        profile = self._current_profile
-        if profile is None or not profile.has_stats:
-            self._visible_stat_count = 0
-            self._no_match_lbl.setVisible(False)
-            return
+        self._cards_host.setUpdatesEnabled(False)
+        try:
+            self._clear_stat_cards()
+            profile = self._current_profile
+            if profile is None or not profile.has_stats:
+                self._visible_stat_count = 0
+                self._no_match_wrap.setVisible(False)
+                return
 
-        hide_zeros = self._hide_zeros_chk.isChecked()
-        query = self._stat_filter_inp.text().strip().lower()
-        grouped = profile.stats_by_category(hide_zeros=hide_zeros)
-        cats = STAT_CATEGORY_ORDER if self._selected_stat_cat == "all" else (self._selected_stat_cat,)
+            hide_zeros = self._hide_zeros_chk.isChecked()
+            query = self._stat_filter_inp.text().strip().lower()
+            grouped = profile.stats_by_category(hide_zeros=hide_zeros)
+            cats = STAT_CATEGORY_ORDER if self._selected_stat_cat == "all" else (self._selected_stat_cat,)
 
-        active_sections: list[tuple[str, list[StatEntry]]] = []
-        total_rows = 0
-        for cat in cats:
-            entries = grouped.get(cat, [])
-            if query:
-                entries = [
-                    e
-                    for e in entries
-                    if query in f"{e.label_ru} {e.stat_id} {e.formatted_value}".lower()
-                ]
-            if entries:
-                active_sections.append((cat, entries))
-                total_rows += len(entries)
+            active_sections: list[tuple[str, list[StatEntry]]] = []
+            total_rows = 0
+            for cat in cats:
+                entries = grouped.get(cat, [])
+                if query:
+                    entries = [
+                        e
+                        for e in entries
+                        if query in f"{e.label_ru} {e.stat_id} {e.formatted_value}".lower()
+                    ]
+                if entries:
+                    active_sections.append((cat, entries))
+                    total_rows += len(entries)
 
-        self._visible_stat_count = total_rows
-        if not active_sections:
-            self._cards_host.setVisible(False)
-            self._no_match_lbl.setVisible(True)
-            return
+            self._visible_stat_count = total_rows
+            if not active_sections:
+                self._cards_host.setVisible(False)
+                self._no_match_wrap.setVisible(True)
+                return
 
-        self._no_match_lbl.setVisible(False)
-        self._cards_host.setVisible(True)
+            self._no_match_wrap.setVisible(False)
+            self._cards_host.setVisible(True)
 
-        for cat_key, entries in active_sections:
-            section = _StatSectionWidget(cat_key, entries, parent=self._cards_host)
-            self._cards_lay.addWidget(section)
+            for cat_key, entries in active_sections:
+                section = _StatSectionWidget(cat_key, entries, parent=self._cards_host)
+                self._cards_lay.addWidget(section)
+        finally:
+            self._cards_host.setUpdatesEnabled(True)
 
     # ── Clan Info & Roster Async Fetches ─────────────────────────────────────
 
     def _fetch_clan_info_bg(self, region: str, clan_id: str) -> None:
-        if self._clan_worker is not None:
-            self._clan_worker.cancel()
+        self._retire_worker(self._clan_worker)
+        self._clan_worker = None
         self._clan_request_seq += 1
         req_id = self._clan_request_seq
         self._clan_details_status.setText("⏳ Загрузка подробностей о клане...")
@@ -1788,6 +1961,7 @@ class QtPlayerViewerPage(QWidget):
         worker = _ClanFetchWorker(req_id, self.api, region, clan_id, parent=self)
         worker.finished_clan.connect(self._on_clan_loaded)
         worker.failed_clan.connect(self._on_clan_failed)
+        worker.finished.connect(worker.deleteLater)
         self._clan_worker = worker
         worker.start()
 
@@ -1843,8 +2017,8 @@ class QtPlayerViewerPage(QWidget):
         cid = self._current_profile.clan.clan_id
         if not cid:
             return
-        if self._members_worker is not None:
-            self._members_worker.cancel()
+        self._retire_worker(self._members_worker)
+        self._members_worker = None
         self._members_request_seq += 1
         req_id = self._members_request_seq
         self._load_roster_btn.setEnabled(False)
@@ -1854,10 +2028,12 @@ class QtPlayerViewerPage(QWidget):
         worker = _ClanMembersWorker(req_id, self.api, self._current_profile.region, cid, parent=self)
         worker.finished_members.connect(self._on_members_loaded)
         worker.failed_members.connect(self._on_members_failed)
+        worker.finished.connect(worker.deleteLater)
         self._members_worker = worker
         worker.start()
 
     def _on_members_loaded(self, request_id: int, members: list[ClanMemberRecord]) -> None:
+        c = UI_COLORS
         if request_id != self._members_request_seq:
             return
         self._load_roster_btn.setEnabled(True)
@@ -1872,25 +2048,30 @@ class QtPlayerViewerPage(QWidget):
             f"Участников: {len(members)} • Двойной клик по игроку открывает его профиль."
         )
         self._roster_status_lbl.setVisible(True)
-        self._roster_table.setRowCount(len(members))
-        for r_idx, m in enumerate(members):
-            c0 = QTableWidgetItem(m.name)
-            c0.setForeground(QColor("#f8fafc"))
-            self._roster_table.setItem(r_idx, 0, c0)
+        self._roster_table.setUpdatesEnabled(False)
+        try:
+            self._roster_table.setRowCount(len(members))
+            for r_idx, m in enumerate(members):
+                c0 = QTableWidgetItem(m.name)
+                c0.setForeground(QColor(c["text_primary"]))
+                self._roster_table.setItem(r_idx, 0, c0)
 
-            c1 = QTableWidgetItem(m.rank_ru)
-            c1.setForeground(QColor("#fbbf24" if m.rank.upper() == "LEADER" else "#cbd5e1"))
-            self._roster_table.setItem(r_idx, 1, c1)
+                c1 = QTableWidgetItem(m.rank_ru)
+                c1.setForeground(QColor(c["amber_soft"] if m.rank.upper() == "LEADER" else c["text_secondary"]))
+                self._roster_table.setItem(r_idx, 1, c1)
 
-            jt = format_iso_date(m.join_time, include_time=False) if m.join_time else "—"
-            self._roster_table.setItem(r_idx, 2, QTableWidgetItem(jt))
+                jt = format_iso_date(m.join_time, include_time=False) if m.join_time else "—"
+                self._roster_table.setItem(r_idx, 2, QTableWidgetItem(jt))
 
-            ten = format_elapsed_since(m.join_time) if m.join_time else "—"
-            self._roster_table.setItem(r_idx, 3, QTableWidgetItem(ten))
-            self._roster_table.setRowHeight(r_idx, 27)
+                ten = format_elapsed_since(m.join_time) if m.join_time else "—"
+                self._roster_table.setItem(r_idx, 3, QTableWidgetItem(ten))
+                self._roster_table.setRowHeight(r_idx, 29)
+        finally:
+            self._roster_table.setUpdatesEnabled(True)
 
-        self._roster_table.setMinimumHeight(min(360, max(160, 34 + len(members) * 27)))
+        self._roster_table.setMinimumHeight(min(360, max(160, 36 + len(members) * 29)))
         self._roster_table.setVisible(True)
+        fade_in_widget(self._roster_table, duration_ms=UI_ANIM_MS["fast"], start_opacity=0.82)
 
     def _on_members_failed(self, request_id: int, message: str) -> None:
         if request_id != self._members_request_seq:
@@ -1915,9 +2096,11 @@ class QtPlayerViewerPage(QWidget):
         if cb is not None:
             cb.setText(self._current_profile.uuid)
         self._copy_uuid_btn.setText("✓ Скопировано")
-        QTimer.singleShot(1400, lambda: self._copy_uuid_btn.setText("📋 Копировать"))
+        self._copy_uuid_timer.start()
+        msg = f"UUID игрока «{self._current_profile.username}» скопирован в буфер обмена."
         if self._on_status is not None:
-            self._on_status(f"UUID игрока «{self._current_profile.username}» скопирован в буфер обмена.")
+            self._on_status(msg)
+        show_toast(self, "UUID скопирован", kind="success")
 
     def _toggle_current_pin(self) -> None:
         if self._current_profile is None:
@@ -1937,27 +2120,29 @@ class QtPlayerViewerPage(QWidget):
         self._pin_btn.setChecked(is_pinned)
         self._pin_btn.setText("★ В закладках" if is_pinned else "☆ В закладки")
         self._rebuild_recent_chips()
+        show_toast(
+            self,
+            f"«{self._current_profile.username}» {'добавлен в закладки' if is_pinned else 'убран из закладок'}",
+            kind="info",
+        )
 
     def _clear_unpinned_history(self) -> None:
         self._recent_entries = [e for e in self._recent_entries if e.pinned]
-        save_recent_players(self._history_path, self._recent_entries)
+        self._save_recent_async()
         self._rebuild_recent_chips()
+        show_toast(self, "Незакреплённая история поиска очищена", kind="info")
 
     def _remove_recent_entry(self, name: str, region: str) -> None:
         key = (name.lower(), region.lower())
         self._recent_entries = [
             e for e in self._recent_entries if (e.name.lower(), e.region.lower()) != key
         ]
-        save_recent_players(self._history_path, self._recent_entries)
+        self._save_recent_async()
         self._rebuild_recent_chips()
 
     def _rebuild_recent_chips(self) -> None:
-        while self._recent_flow.count():
-            item = self._recent_flow.takeAt(0)
-            if item is not None:
-                w = item.widget()
-                if w is not None:
-                    w.deleteLater()
+        c = UI_COLORS
+        _clear_layout(self._recent_flow)
 
         has_entries = bool(self._recent_entries)
         self._recent_bar.setVisible(has_entries)
@@ -1968,19 +2153,20 @@ class QtPlayerViewerPage(QWidget):
             prefix = "★ " if entry.pinned else ""
             tag_txt = f"[{entry.clan_tag}] " if entry.clan_tag else ""
             btn = QPushButton(f"{prefix}{tag_txt}{entry.name} · {entry.region.upper()}")
-            btn.setToolTip("ЛКМ — открыть профиль • ПКМ — закрепить / удалить")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip("ЛКМ — открыть профиль • ПКМ — закрепить в закладках / удалить")
             if entry.pinned:
                 btn.setStyleSheet(
-                    "QPushButton { background-color: rgba(245, 184, 46, 0.14); "
-                    "border: 1px solid rgba(245, 184, 46, 0.45); border-radius: 6px; "
-                    "color: #fde68a; font-size: 11px; font-weight: 700; padding: 2px 8px; }"
-                    "QPushButton:hover { background-color: rgba(245, 184, 46, 0.25); }"
+                    f"QPushButton {{ background-color: {c['amber_bg']}; "
+                    f"border: 1px solid {c['amber_border']}; border-radius: 10px; "
+                    f"color: #fde68a; font-size: 11px; font-weight: 700; padding: 3px 10px; }}"
+                    "QPushButton:hover { background-color: rgba(245, 158, 11, 0.26); }"
                 )
             else:
                 btn.setStyleSheet(
-                    "QPushButton { background-color: #101522; border: 1px solid #202a40; "
-                    "border-radius: 6px; color: #cbd5e1; font-size: 11px; font-weight: 600; padding: 2px 8px; }"
-                    "QPushButton:hover { background-color: #182034; border-color: #364566; color: #ffffff; }"
+                    f"QPushButton {{ background-color: {c['bg_surface']}; border: 1px solid {c['border']}; "
+                    f"border-radius: 10px; color: {c['text_secondary']}; font-size: 11px; font-weight: 600; padding: 3px 10px; }}"
+                    f"QPushButton:hover {{ background-color: {c['bg_hover']}; border-color: {c['border_strong']}; color: {c['text_primary']}; }}"
                 )
             btn.clicked.connect(
                 lambda _c=False, n=entry.name, r=entry.region: self.search_player(n, r)
@@ -2004,5 +2190,5 @@ class QtPlayerViewerPage(QWidget):
 
     def _toggle_entry_pin(self, entry: RecentPlayerEntry) -> None:
         self._recent_entries = toggle_pin_player(self._recent_entries, entry.name, entry.region)
-        save_recent_players(self._history_path, self._recent_entries)
+        self._save_recent_async()
         self._rebuild_recent_chips()

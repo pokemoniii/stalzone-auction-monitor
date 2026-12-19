@@ -1,7 +1,8 @@
 """Background multi-threaded auction monitor and config persistence."""
 
+from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -28,12 +29,12 @@ from analyzer import (
     is_history_stale_or_empty,
 )
 from api_client import SPEED_PRESETS, ApiAuthError, ApiError, StalzoneApiClient
-from catalog import DEEP_QLT_SCAN_IDS, ItemCatalog, ItemInfo
+from catalog import DEEP_QLT_SCAN_IDS, GEAR_CATEGORIES, ItemCatalog, ItemInfo, resolve_quality_level
 
 
 _SECRET_FIELDS = ("client_id", "client_secret", "bearer_token", "loot_vision_api_key")
-DEEP_QLT_MAX_LOTS = 6000
-DEEP_QLT_HISTORY_PAGES = 6
+DEEP_QLT_MAX_LOTS = 1200
+DEEP_QLT_HISTORY_PAGES = 3
 
 
 def _default_credentials_path() -> Path:
@@ -169,6 +170,44 @@ class MonitorConfig:
 
         cfg.min_upgrade_level = _clamp_upgrade(cfg.min_upgrade_level, MIN_UPGRADE_LEVEL)
         cfg.max_upgrade_level = _clamp_upgrade(cfg.max_upgrade_level, MAX_UPGRADE_LEVEL)
+        try:
+            comm = float(cfg.commission_pct)
+            cfg.commission_pct = max(0.0, min(50.0, comm)) if comm == comm else 5.0
+        except (TypeError, ValueError):
+            cfg.commission_pct = 5.0
+        try:
+            mp = float(cfg.min_profit_pct)
+            cfg.min_profit_pct = max(0.0, min(10000.0, mp)) if mp == mp else 8.0
+        except (TypeError, ValueError):
+            cfg.min_profit_pct = 8.0
+        try:
+            mpt = float(cfg.min_profit_total)
+            cfg.min_profit_total = max(0.0, mpt) if mpt == mpt else 0.0
+        except (TypeError, ValueError):
+            cfg.min_profit_total = 0.0
+        if isinstance(cfg.cycle_delay_sec, bool):
+            cfg.cycle_delay_sec = 1
+        else:
+            try:
+                cfg.cycle_delay_sec = max(1, min(3600, int(cfg.cycle_delay_sec)))
+            except (TypeError, ValueError):
+                cfg.cycle_delay_sec = 1
+        if isinstance(cfg.watchlist, dict):
+            clean_wl: dict[str, float | None] = {}
+            for wk, wv in cfg.watchlist.items():
+                if not isinstance(wk, str) or not wk.strip():
+                    continue
+                if wv is None or isinstance(wv, bool):
+                    clean_wl[wk.strip()] = None
+                else:
+                    try:
+                        fv = float(wv)
+                        clean_wl[wk.strip()] = fv if (fv == fv and fv > 0.0) else None
+                    except (TypeError, ValueError):
+                        clean_wl[wk.strip()] = None
+            cfg.watchlist = clean_wl
+        else:
+            cfg.watchlist = {}
         if cfg.min_upgrade_level > cfg.max_upgrade_level:
             cfg.max_upgrade_level = cfg.min_upgrade_level
         if has_allowed_upgrades:
@@ -327,12 +366,65 @@ class AuctionMonitor:
         self._seen_lot_keys: set[str] = set()
         self._item_tier: dict[str, int] = {}
         self._item_lot_sig: dict[str, tuple] = {}
+        self._item_unchanged_streak: dict[str, int] = {}
+        self._item_sales_24h: dict[str, int] = {}
+        self._item_deal_hits: dict[str, int] = {}
         self._item_max_value: dict[str, float] = {}
         self._lots_cache: dict[tuple[str, str, str], tuple[float, int, list[dict]]] = {}
         self._save_lock = threading.Lock()
         self._save_in_progress = False
+        self._na_save_in_progress = False
         self._last_cache_save_mono = 0.0
         self._newly_classified_count = 0
+        self._aux_pool_lock = threading.Lock()
+        self._page_pool: ThreadPoolExecutor | None = None
+        self._hist_pool: ThreadPoolExecutor | None = None
+        self._last_queue_filtered: int = 0
+        self._last_selected_cat_ids: set[str] = set()
+        self._cycle_hist_hits: int = 0
+        self._cycle_hist_fetches: int = 0
+        self._eval_cache: OrderedDict[str, tuple[tuple, list[DealResult]]] = OrderedDict()
+        self._scan_metrics: dict[str, object] = {
+            "items_per_sec": 0.0,
+            "eta_sec": None,
+            "skipped_dead": 0,
+            "skipped_cold": 0,
+            "skipped_cheap": 0,
+            "skipped_filtered": 0,
+            "skipped_total": 0,
+            "cache_hit_pct": 0.0,
+            "cycle_num": 0,
+            "cycle_elapsed_sec": 0.0,
+        }
+
+    def _get_page_pool(self) -> ThreadPoolExecutor:
+        with self._aux_pool_lock:
+            if self._page_pool is None:
+                self._page_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="scan-page")
+            return self._page_pool
+
+    def _get_hist_pool(self) -> ThreadPoolExecutor:
+        with self._aux_pool_lock:
+            if self._hist_pool is None:
+                self._hist_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="scan-hist")
+            return self._hist_pool
+
+    def _shutdown_aux_pools(self) -> None:
+        with self._aux_pool_lock:
+            page_pool = self._page_pool
+            hist_pool = self._hist_pool
+            self._page_pool = None
+            self._hist_pool = None
+        if page_pool is not None:
+            page_pool.shutdown(wait=False, cancel_futures=True)
+        if hist_pool is not None:
+            hist_pool.shutdown(wait=False, cancel_futures=True)
+
+    @property
+    def scan_metrics(self) -> dict[str, object]:
+        """Thread-safe snapshot of live scanner throughput, ETA, and fast-skip metrics."""
+        with self._state_lock:
+            return dict(self._scan_metrics)
 
     def _save_cache_async(self, *, min_interval_sec: float = 60.0) -> None:
         now_mono = time.monotonic()
@@ -362,11 +454,23 @@ class AuctionMonitor:
             if self._newly_classified_count >= 25:
                 self._newly_classified_count = 0
                 should_flush = True
-        if should_flush:
+        if not should_flush:
+            return
+        with self._save_lock:
+            if self._na_save_in_progress:
+                return
+            self._na_save_in_progress = True
+
+        def _flush_na() -> None:
             try:
                 self.cache.save_non_auction()
             except Exception:
                 pass
+            finally:
+                with self._save_lock:
+                    self._na_save_in_progress = False
+
+        threading.Thread(target=_flush_na, daemon=True).start()
 
     def set_cached_lots(
         self,
@@ -423,7 +527,12 @@ class AuctionMonitor:
             self._hot_ids.clear()
             self._item_tier.clear()
             self._item_lot_sig.clear()
+            self._item_unchanged_streak.clear()
+            self._item_sales_24h.clear()
+            self._item_deal_hits.clear()
             self._item_max_value.clear()
+            self._cycle_hist_hits = 0
+            self._cycle_hist_fetches = 0
         cfg_snap = config.snapshot()
         self.update_config(cfg_snap)
         self.api.configure(
@@ -464,6 +573,16 @@ class AuctionMonitor:
             config.category_selected_items,
         )
         tradable_ids = self.cache.get_tradable_ids(region=config.region)
+        priority_hints = self.cache.get_item_priority_hints(mode=config.mode, region=config.region)
+        allowed_q = set(config.allowed_qualities)
+        filter_gear_quality = len(allowed_q) < len(ALL_QUALITIES)
+        net_factor = 1.0 - max(0.0, min(50.0, config.commission_pct)) / 100.0
+        cheap_threshold = (
+            config.min_profit_total * max(1.15, 1.0 / max(0.5, net_factor))
+            if config.min_profit_total > 0
+            else 0.0
+        )
+
         active_deal_items: list[tuple[ItemInfo, bool]] = []
         hot_items: list[tuple[ItemInfo, bool]] = []
         warm_items: list[tuple[ItemInfo, bool]] = []
@@ -472,13 +591,18 @@ class AuctionMonitor:
         skipped_dead = 0
         skipped_cold = 0
         skipped_cheap = 0
+        skipped_filtered = 0
+        selected_cat_ids: set[str] = set()
 
         with self._state_lock:
             hot_ids = set(self._hot_ids)
             item_tier = dict(self._item_tier)
             item_max_value = dict(self._item_max_value)
+            item_sales_24h = dict(self._item_sales_24h)
+            item_deal_hits = dict(self._item_deal_hits)
 
         for it in cat_items:
+            selected_cat_ids.add(it.item_id)
             if it.item_id in seen_ids:
                 continue
             seen_ids.add(it.item_id)
@@ -492,18 +616,29 @@ class AuctionMonitor:
                 skipped_dead += 1
                 continue
 
+            # Skip gear whose static rarity is excluded by user's quality filter (0 API calls wasted)
+            if filter_gear_quality and it.category in GEAR_CATEGORIES:
+                static_q = resolve_quality_level(it.category, it.color)
+                if static_q is not None and static_q not in allowed_q:
+                    skipped_filtered += 1
+                    continue
+
             is_verified = (config.mode != "prod") or (it.item_id in tradable_ids)
             if not is_verified:
                 unclassified_items.append((it, False))
                 continue
 
-            if cycle_num >= 2:
-                if config.min_profit_total > 0 and it.item_id in item_max_value:
-                    max_val = item_max_value[it.item_id]
-                    if 0.0 < max_val < config.min_profit_total * 1.15:
-                        skipped_cheap += 1
-                        continue
+            if cheap_threshold > 0.0:
+                known_max = item_max_value.get(it.item_id)
+                if known_max is None:
+                    hint = priority_hints.get(it.item_id)
+                    if hint is not None and hint[1] > 0.0:
+                        known_max = hint[1]
+                if known_max is not None and 0.0 < known_max < cheap_threshold:
+                    skipped_cheap += 1
+                    continue
 
+            if cycle_num >= 2:
                 tier = item_tier.get(it.item_id, 0)
                 if tier == 1 and (cycle_num % 3) != 0:
                     skipped_cold += 1
@@ -519,6 +654,25 @@ class AuctionMonitor:
                 warm_items.append((it, False))
             else:
                 cold_items.append((it, False))
+
+        def _prio_key(pair: tuple[ItemInfo, bool]) -> tuple[int, int, int, float]:
+            iid = pair[0].item_id
+            hint = priority_hints.get(iid)
+            hits = item_deal_hits.get(iid, 0)
+            s24 = item_sales_24h.get(iid, hint[0] if hint is not None else 0)
+            val = item_max_value.get(iid, hint[1] if hint is not None else 0.0)
+            # Defer heavy multi-page DEEP_QLT items behind normal hot items so scan starts fast
+            not_deep = 0 if iid in DEEP_QLT_SCAN_IDS else 1
+            return (not_deep, hits, s24, val)
+
+        if len(hot_items) > 1:
+            hot_items.sort(key=_prio_key, reverse=True)
+        if len(warm_items) > 1:
+            warm_items.sort(key=_prio_key, reverse=True)
+
+        with self._state_lock:
+            self._last_queue_filtered = skipped_filtered
+            self._last_selected_cat_ids = selected_cat_ids
 
         return (
             watchlist_items + active_deal_items + hot_items + warm_items + cold_items + unclassified_items,
@@ -550,9 +704,12 @@ class AuctionMonitor:
                 non_common_p1 = sum(
                     1 for lt in buyout_p1 if int((lt.get("additional") or {}).get("qlt") or 0) > 0
                 )
-                if len(buyout_p1) >= 120 and non_common_p1 >= 60:
+                if (len(buyout_p1) >= 40 and non_common_p1 >= 10) or len(buyout_p1) >= 120:
                     return first
-            elif len(buyout_p1) >= 100:
+            elif category in GEAR_CATEGORIES:
+                if len(buyout_p1) >= 25:
+                    return first
+            elif len(buyout_p1) >= 35:
                 return first
 
         offsets = list(range(200, min(total, max_lots), 200))
@@ -567,15 +724,30 @@ class AuctionMonitor:
             return {"total": total, "lots": lots}
 
         page_results: dict[int, list[dict]] = {}
-        with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as page_pool:
-            futs = {
-                page_pool.submit(self.api.get_lots, region, item_id, limit=200, offset=off, stop_event=ev): off
-                for off in offsets
-            }
+        page_pool = self._get_page_pool()
+        futs = {
+            page_pool.submit(self.api.get_lots, region, item_id, limit=200, offset=off, stop_event=ev): off
+            for off in offsets
+        }
+        try:
             for fut in as_completed(futs):
                 off = futs[fut]
-                resp = fut.result()
-                page_results[off] = list(resp.get("lots") or [])
+                if ev.is_set():
+                    break
+                try:
+                    resp = fut.result()
+                    if isinstance(resp, dict):
+                        page_results[off] = list(resp.get("lots") or [])
+                except ApiAuthError:
+                    for pf in futs:
+                        pf.cancel()
+                    raise
+                except Exception:
+                    continue
+        finally:
+            if ev.is_set():
+                for pf in futs:
+                    pf.cancel()
 
         if ev.is_set():
             return {}
@@ -604,22 +776,37 @@ class AuctionMonitor:
             return prices, total
 
         page_results: dict[int, list[dict]] = {}
-        with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as pool:
-            futs = {
-                pool.submit(
-                    self.api.get_history,
-                    region,
-                    item_id,
-                    limit=200,
-                    offset=off,
-                    stop_event=ev,
-                ): off
-                for off in offsets
-            }
+        page_pool = self._get_page_pool()
+        futs = {
+            page_pool.submit(
+                self.api.get_history,
+                region,
+                item_id,
+                limit=200,
+                offset=off,
+                stop_event=ev,
+            ): off
+            for off in offsets
+        }
+        try:
             for fut in as_completed(futs):
                 off = futs[fut]
-                resp = fut.result()
-                page_results[off] = list(resp.get("prices") or [])
+                if ev.is_set():
+                    break
+                try:
+                    resp = fut.result()
+                    if isinstance(resp, dict):
+                        page_results[off] = list(resp.get("prices") or [])
+                except ApiAuthError:
+                    for pf in futs:
+                        pf.cancel()
+                    raise
+                except Exception:
+                    continue
+        finally:
+            if ev.is_set():
+                for pf in futs:
+                    pf.cancel()
 
         if ev.is_set():
             return prices, total
@@ -806,19 +993,29 @@ class AuctionMonitor:
                     break
 
                 chunk_res: dict[int, list[dict]] = {}
-                with ThreadPoolExecutor(max_workers=len(chunk_offsets)) as pool:
-                    futs = {pool.submit(_call_hist, 200, off): off for off in chunk_offsets}
+                pool_seq = ThreadPoolExecutor(max_workers=len(chunk_offsets))
+                futs = {pool_seq.submit(_call_hist, 200, off): off for off in chunk_offsets}
+                try:
                     for fut in as_completed(futs):
+                        if ev.is_set():
+                            break
                         off = futs[fut]
                         try:
                             r = fut.result()
                             chunk_res[off] = list(r.get("prices") or [])
                         except ApiAuthError:
+                            for pf in futs:
+                                pf.cancel()
                             raise
                         except Exception:
                             chunk_res[off] = []
                         requests_used += 1
                         _report(requests_used, max_requests, f"Загрузка истории ({requests_used}/{max_requests})...")
+                finally:
+                    if ev.is_set():
+                        for pf in futs:
+                            pf.cancel()
+                    pool_seq.shutdown(wait=not ev.is_set(), cancel_futures=True)
 
                 stop_seq = False
                 for off in chunk_offsets:
@@ -895,8 +1092,9 @@ class AuctionMonitor:
                         sample_offsets.append(off)
 
                 if sample_offsets:
-                    with ThreadPoolExecutor(max_workers=min(6, len(sample_offsets))) as pool:
-                        futs = {pool.submit(_call_hist, 50, off): off for off in sample_offsets}
+                    pool_samp = ThreadPoolExecutor(max_workers=min(6, len(sample_offsets)))
+                    futs = {pool_samp.submit(_call_hist, 50, off): off for off in sample_offsets}
+                    try:
                         for fut in as_completed(futs):
                             if ev.is_set():
                                 break
@@ -906,6 +1104,8 @@ class AuctionMonitor:
                                 if s_batch:
                                     collected.extend(s_batch)
                             except ApiAuthError:
+                                for pf in futs:
+                                    pf.cancel()
                                 raise
                             except Exception:
                                 pass
@@ -915,6 +1115,11 @@ class AuctionMonitor:
                                 max_requests,
                                 f"Догрузка выборки ({requests_used}/{max_requests})...",
                             )
+                    finally:
+                        if ev.is_set():
+                            for pf in futs:
+                                pf.cancel()
+                        pool_samp.shutdown(wait=not ev.is_set(), cancel_futures=True)
 
         if ev.is_set():
             return self.cache.get_history_any_age(item_id, mode=config.mode, region=config.region), existing_meta
@@ -1006,57 +1211,51 @@ class AuctionMonitor:
         stale_hist: list[dict] = []
         if need_history and cached_hist is None:
             stale_ts = self.cache.get_history_ts(item.item_id, mode=config.mode, region=config.region)
-            if stale_ts is not None and (time.time() - stale_ts) < 86400.0:
+            if stale_ts is not None and (time.time() - stale_ts) < 604800.0:
                 stale_hist = self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
 
         with self._state_lock:
             is_hot = item.item_id in self._hot_ids
 
-        # If item is already known hot/watchlist and neither fresh nor <24h history is cached, fetch both concurrently
+        # If item is already known hot/watchlist and neither fresh nor <72h history is cached, fetch both concurrently
         prefetched_hist: list[dict] | None = None
         if need_history and cached_hist is None and not stale_hist and (is_watchlist or is_hot):
-            hist_holder: dict = {}
-            hist_errors: list[BaseException] = []
-
-            def _fetch_hist() -> None:
-                try:
-                    fetched_prices, fetched_total = self._fetch_item_history(
-                        config.region,
-                        item.item_id,
-                        stop_event=self._stop_event,
-                    )
-                    if not self._stop_event.is_set():
-                        hist_holder["prices"] = fetched_prices
-                        if fetched_total is not None:
-                            hist_holder["total"] = fetched_total
-                except BaseException as exc:
-                    hist_errors.append(exc)
-
-            t_hist = threading.Thread(target=_fetch_hist, daemon=True)
-            t_hist.start()
-            lots_resp = self._fetch_lots_paginated(
+            hist_pool = self._get_hist_pool()
+            hist_fut = hist_pool.submit(
+                self._fetch_item_history,
                 config.region,
                 item.item_id,
-                max_lots=max_lots,
-                category=item.category,
+                self._stop_event,
             )
-            t_hist.join()
+            try:
+                lots_resp = self._fetch_lots_paginated(
+                    config.region,
+                    item.item_id,
+                    max_lots=max_lots,
+                    category=item.category,
+                )
+            except BaseException:
+                hist_fut.cancel()
+                raise
+            if self._stop_event.is_set():
+                hist_fut.cancel()
+                return []
+            fetched_prices, fetched_total = hist_fut.result()
             if self._stop_event.is_set():
                 return []
-            if hist_errors:
-                raise hist_errors[0]
-            if "prices" in hist_holder:
-                prefetched_hist = hist_holder["prices"]
-                self.cache.set_history(
-                    item.item_id,
-                    prefetched_hist,
-                    mode=config.mode,
-                    region=config.region,
-                    merge=is_deep,
-                    total=hist_holder.get("total"),
-                )
-                if is_deep:
-                    prefetched_hist = self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
+            with self._state_lock:
+                self._cycle_hist_fetches += 1
+            prefetched_hist = fetched_prices
+            self.cache.set_history(
+                item.item_id,
+                prefetched_hist,
+                mode=config.mode,
+                region=config.region,
+                merge=is_deep,
+                total=fetched_total,
+            )
+            if is_deep:
+                prefetched_hist = self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
         else:
             lots_resp = self._fetch_lots_paginated(
                 config.region,
@@ -1066,6 +1265,9 @@ class AuctionMonitor:
             )
 
         if self._stop_event.is_set():
+            return []
+        was_404_fn = getattr(self.api, "was_recent_404", None)
+        if not lots_resp and callable(was_404_fn) and was_404_fn(config.region, item.item_id):
             return []
 
         lots = lots_resp.get("lots") or []
@@ -1097,15 +1299,26 @@ class AuctionMonitor:
         self.cache.unmark_dead(item.item_id, mode=config.mode, region=config.region)
 
         history_prices: list[dict] = []
+        precomputed_bundle: dict | None = None
         history_known = True
         used_stale_fastpath = False
         if need_history:
             if prefetched_hist is not None:
-                history_prices = prefetched_hist
+                history_prices, precomputed_bundle = self.cache.get_eval_history_bundle(
+                    item.item_id, mode=config.mode, region=config.region
+                )
             elif cached_hist is not None:
-                history_prices = cached_hist
+                with self._state_lock:
+                    self._cycle_hist_hits += 1
+                history_prices, precomputed_bundle = self.cache.get_eval_history_bundle(
+                    item.item_id, mode=config.mode, region=config.region
+                )
             elif stale_hist:
-                history_prices = stale_hist
+                with self._state_lock:
+                    self._cycle_hist_hits += 1
+                history_prices, precomputed_bundle = self.cache.get_eval_history_bundle(
+                    item.item_id, mode=config.mode, region=config.region
+                )
                 used_stale_fastpath = True
             else:
                 fetched_prices, fetched_total = self._fetch_item_history(
@@ -1115,6 +1328,8 @@ class AuctionMonitor:
                 )
                 if self._stop_event.is_set():
                     return []
+                with self._state_lock:
+                    self._cycle_hist_fetches += 1
                 self.cache.set_history(
                     item.item_id,
                     fetched_prices,
@@ -1123,88 +1338,185 @@ class AuctionMonitor:
                     merge=is_deep,
                     total=fetched_total,
                 )
-                history_prices = (
-                    self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
-                    if is_deep
-                    else fetched_prices
+                history_prices, precomputed_bundle = self.cache.get_eval_history_bundle(
+                    item.item_id, mode=config.mode, region=config.region
                 )
         else:
             fresh_hist = self.cache.get_history(item.item_id, mode=config.mode, region=config.region)
             if fresh_hist is not None:
-                history_prices = fresh_hist
+                history_prices, precomputed_bundle = self.cache.get_eval_history_bundle(
+                    item.item_id, mode=config.mode, region=config.region
+                )
             else:
                 history_known = False
 
-        deals = evaluate_lots(
-            item=item,
-            lots=buyout_lots,
-            history_prices=history_prices,
-            commission_pct=config.commission_pct,
-            min_profit_pct=config.min_profit_pct,
-            min_profit_total=config.min_profit_total,
-            target_unit_price=target_price,
-            is_watchlist=is_watchlist,
-            history_known=history_known,
-            history_sampled=self.cache.is_history_sampled(item.item_id, mode=config.mode, region=config.region),
+        eval_min_pct = (
+            max(0.0, config.min_profit_pct - 3.0)
+            if used_stale_fastpath
+            else config.min_profit_pct
         )
+        # Fast evaluation memoization: skip expensive evaluate_lots() when lots, history_ts, and pricing params are unchanged
+        hist_ts_cur = self.cache.get_history_ts(item.item_id, mode=config.mode, region=config.region)
+        buyout_sig = (
+            len(buyout_lots),
+            tuple(
+                (
+                    int(lt.get("amount") or 1),
+                    int(lt.get("buyoutPrice") or 0),
+                    lt.get("endTime", ""),
+                    (lt.get("additional") or {}).get("qlt"),
+                    (lt.get("additional") or {}).get("ptn") or (lt.get("additional") or {}).get("upgrade_level"),
+                )
+                for lt in buyout_lots
+            ),
+        )
+        eval_key = (
+            config.mode,
+            config.region,
+            buyout_sig,
+            hist_ts_cur,
+            used_stale_fastpath,
+            config.commission_pct,
+            eval_min_pct,
+            config.min_profit_total,
+            target_price,
+            is_watchlist,
+            history_known,
+        )
+        cached_eval = None
+        with self._state_lock:
+            entry = self._eval_cache.get(item.item_id)
+            if entry is not None and entry[0] == eval_key:
+                self._eval_cache.move_to_end(item.item_id)
+                cached_eval = [replace(d) for d in entry[1]]
 
-        # Confirm candidate deals against fresh /history when we skipped it via stale-history fastpath
-        if used_stale_fastpath and deals and not self._stop_event.is_set():
-            fetched_prices, fetched_total = self._fetch_item_history(
-                config.region,
-                item.item_id,
-                stop_event=self._stop_event,
-            )
-            if self._stop_event.is_set():
-                return []
-            self.cache.set_history(
-                item.item_id,
-                fetched_prices,
-                mode=config.mode,
-                region=config.region,
-                merge=is_deep,
-                total=fetched_total,
-            )
-            history_prices = (
-                self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
-                if is_deep
-                else fetched_prices
-            )
+        if cached_eval is not None:
+            deals = cached_eval
+        else:
             deals = evaluate_lots(
                 item=item,
                 lots=buyout_lots,
                 history_prices=history_prices,
                 commission_pct=config.commission_pct,
-                min_profit_pct=config.min_profit_pct,
+                min_profit_pct=eval_min_pct,
                 min_profit_total=config.min_profit_total,
                 target_unit_price=target_price,
                 is_watchlist=is_watchlist,
                 history_known=history_known,
                 history_sampled=self.cache.is_history_sampled(item.item_id, mode=config.mode, region=config.region),
+                _precomputed_hist=precomputed_bundle,
             )
+            if (not used_stale_fastpath) or (not deals):
+                with self._state_lock:
+                    self._eval_cache[item.item_id] = (eval_key, [replace(d) for d in deals])
+                    self._eval_cache.move_to_end(item.item_id)
+                    while len(self._eval_cache) > 1500:
+                        self._eval_cache.popitem(last=False)
 
-        # Update liquidity tier & max lot value for smart scheduling
+        # Confirm candidate deals against fresh /history when we skipped it via stale-history fastpath,
+        # but only if at least one candidate passes the user's active quality/upgrade/profit filters.
+        if used_stale_fastpath and deals and not self._stop_event.is_set():
+            allowed_q = set(config.allowed_qualities)
+            allowed_u = set(config.allowed_upgrades) if config.allowed_upgrades is not None else None
+            rel_floor = max(0, int(config.min_reliability) - 15)
+            has_visible_candidate = any(
+                deal_matches_filters(
+                    d,
+                    allowed_qualities=allowed_q,
+                    min_upgrade=config.min_upgrade_level,
+                    max_upgrade=config.max_upgrade_level,
+                    allowed_upgrades=allowed_u,
+                    item=item,
+                )
+                and d.profit_total >= config.min_profit_total
+                and d.reliability_score >= rel_floor
+                for d in deals
+            )
+            if has_visible_candidate:
+                fetched_prices, fetched_total = self._fetch_item_history(
+                    config.region,
+                    item.item_id,
+                    stop_event=self._stop_event,
+                )
+                if self._stop_event.is_set():
+                    return []
+                with self._state_lock:
+                    self._cycle_hist_fetches += 1
+                self.cache.set_history(
+                    item.item_id,
+                    fetched_prices,
+                    mode=config.mode,
+                    region=config.region,
+                    merge=is_deep,
+                    total=fetched_total,
+                )
+                history_prices, precomputed_bundle = self.cache.get_eval_history_bundle(
+                    item.item_id, mode=config.mode, region=config.region
+                )
+                deals = evaluate_lots(
+                    item=item,
+                    lots=buyout_lots,
+                    history_prices=history_prices,
+                    commission_pct=config.commission_pct,
+                    min_profit_pct=config.min_profit_pct,
+                    min_profit_total=config.min_profit_total,
+                    target_unit_price=target_price,
+                    is_watchlist=is_watchlist,
+                    history_known=history_known,
+                    history_sampled=self.cache.is_history_sampled(item.item_id, mode=config.mode, region=config.region),
+                    _precomputed_hist=precomputed_bundle,
+                )
+            else:
+                deals = [d for d in deals if d.profit_pct >= config.min_profit_pct]
+
+        # Update liquidity tier, stagnation streak & max lot value for smart scheduling
         lot_sig = (
             total_lots,
             tuple((int(lt.get("amount") or 1), int(lt.get("buyoutPrice") or 0)) for lt in buyout_lots[:5]),
         )
-        hist_for_liq = (
-            history_prices
-            if history_prices
-            else self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
-        )
-        sales_24h, max_val = compute_liquidity_and_max_lot(hist_for_liq, buyout_lots)
+        if precomputed_bundle is not None:
+            sales_24h = int(precomputed_bundle["sales_24h_total"])
+            max_val = float(precomputed_bundle["max_hist_price"])
+            for lt in buyout_lots:
+                bo = float(lt.get("buyoutPrice") or 0)
+                if bo > max_val:
+                    max_val = bo
+        else:
+            hist_for_liq = (
+                history_prices
+                if history_prices
+                else self.cache.get_history_any_age(item.item_id, mode=config.mode, region=config.region)
+            )
+            sales_24h, max_val = compute_liquidity_and_max_lot(hist_for_liq, buyout_lots)
 
         with self._state_lock:
             prev_sig = self._item_lot_sig.get(item.item_id)
             changed = prev_sig is not None and lot_sig != prev_sig
             self._item_lot_sig[item.item_id] = lot_sig
+            self._item_sales_24h[item.item_id] = sales_24h
+            if deals:
+                self._item_deal_hits[item.item_id] = self._item_deal_hits.get(item.item_id, 0) + 1
+                unchanged_streak = 0
+            elif changed:
+                unchanged_streak = 0
+            elif prev_sig is not None:
+                unchanged_streak = self._item_unchanged_streak.get(item.item_id, 0) + 1
+            else:
+                unchanged_streak = 0
+            self._item_unchanged_streak[item.item_id] = unchanged_streak
             if max_val > 0:
                 self._item_max_value[item.item_id] = max(self._item_max_value.get(item.item_id, 0.0), max_val)
-            if is_watchlist or deals or changed or total_lots >= 15 or sales_24h >= 8:
+            if is_watchlist or deals or changed or sales_24h >= 8:
                 self._item_tier[item.item_id] = 0
+            elif total_lots >= 15:
+                if unchanged_streak >= 5 and sales_24h == 0:
+                    self._item_tier[item.item_id] = 2
+                elif unchanged_streak >= 2 and sales_24h < 4:
+                    self._item_tier[item.item_id] = 1
+                else:
+                    self._item_tier[item.item_id] = 0
             elif total_lots >= 3 or sales_24h >= 2:
-                self._item_tier[item.item_id] = 1
+                self._item_tier[item.item_id] = 2 if (unchanged_streak >= 4 and sales_24h == 0) else 1
             else:
                 self._item_tier[item.item_id] = 2
 
@@ -1212,12 +1524,13 @@ class AuctionMonitor:
 
     @staticmethod
     def _flatten_active_deals(deals_by_item: dict[str, list[DealResult]]) -> list[DealResult]:
+        now_utc = datetime.now(timezone.utc)
         active: list[DealResult] = []
         for item_id, item_deals in list(deals_by_item.items()):
             kept: list[DealResult] = []
             for d in item_deals:
                 if d.end_time_iso:
-                    d.end_time_str = format_remaining_time(d.end_time_iso)
+                    d.end_time_str = format_remaining_time(d.end_time_iso, now_utc=now_utc)
                     if d.end_time_str == "истёк":
                         continue
                 kept.append(d)
@@ -1228,6 +1541,31 @@ class AuctionMonitor:
                 deals_by_item.pop(item_id, None)
         active.sort(key=lambda d: (d.profit_total, d.profit_pct), reverse=True)
         return active
+
+    @staticmethod
+    def _visible_deal_item_ids(
+        deals_by_item: dict[str, list[DealResult]],
+        cfg: MonitorConfig,
+    ) -> set[str]:
+        allowed_q = set(cfg.allowed_qualities)
+        allowed_u = set(cfg.allowed_upgrades) if cfg.allowed_upgrades is not None else None
+        out: set[str] = set()
+        for item_id, item_deals in deals_by_item.items():
+            for d in item_deals:
+                if (
+                    deal_matches_filters(
+                        d,
+                        allowed_qualities=allowed_q,
+                        min_upgrade=cfg.min_upgrade_level,
+                        max_upgrade=cfg.max_upgrade_level,
+                        allowed_upgrades=allowed_u,
+                    )
+                    and d.reliability_score >= cfg.min_reliability
+                    and d.profit_total >= cfg.min_profit_total
+                ):
+                    out.add(item_id)
+                    break
+        return out
 
     def _run_loop(self, initial_config: MonitorConfig) -> None:
         cycle_num = 0
@@ -1275,20 +1613,20 @@ class AuctionMonitor:
                     self._build_scan_queue(
                         config,
                         cycle_num,
-                        active_deal_ids=set(deals_by_item.keys()),
+                        active_deal_ids=self._visible_deal_item_ids(deals_by_item, config),
                     )
                 )
+                with self._state_lock:
+                    skipped_filtered = self._last_queue_filtered
+                    selected_cat_ids = set(self._last_selected_cat_ids)
+                    self._cycle_hist_hits = 0
+                    self._cycle_hist_fetches = 0
                 total = len(items_queue)
+                skipped_total = skipped_dead + skipped_cold + skipped_cheap + skipped_filtered
 
                 # Prune deals ONLY for unchecked categories or permanently excluded items
                 # (keep deals for warm/cold items skipped in this cycle!)
-                all_selected_ids = set(config.watchlist.keys()) | {
-                    it.item_id
-                    for it in self.catalog.items_by_categories(
-                        config.selected_categories,
-                        config.category_selected_items,
-                    )
-                }
+                all_selected_ids = set(config.watchlist.keys()) | selected_cat_ids
                 pruned = False
                 for old_id in [k for k in deals_by_item if k not in all_selected_ids]:
                     del deals_by_item[old_id]
@@ -1310,6 +1648,8 @@ class AuctionMonitor:
                     skip_parts.append(f"{skipped_cold} холодн.")
                 if skipped_cheap:
                     skip_parts.append(f"{skipped_cheap} дешёвых")
+                if skipped_filtered:
+                    skip_parts.append(f"{skipped_filtered} по фильтру")
                 if skipped_dead:
                     skip_parts.append(f"{skipped_dead} пустых")
                 skip_txt = f" (пропущено: {', '.join(skip_parts)})" if skip_parts else ""
@@ -1318,23 +1658,52 @@ class AuctionMonitor:
                 )
 
                 checked = 0
+                cycle_start_mono = time.monotonic()
                 last_ui_push = 0.0
                 last_deals_push = 0.0
-                last_recheck_mono = time.monotonic()
+                last_recheck_mono = cycle_start_mono
                 item_last_scan_mono: dict[str, float] = {}
                 deals_dirty = False
+                urgent_deal_dirty = False
                 last_item_name = items_queue[0][0].name_ru
-                max_in_flight = max(workers, workers * 2)
+                max_in_flight = max(workers, workers + 6)
                 queue_iter = iter(items_queue)
                 pending: dict[Future, ItemInfo] = {}
                 recheck_futs: set[Future] = set()
 
+                def _build_metrics(now_mono: float) -> dict[str, object]:
+                    elapsed = max(0.001, now_mono - cycle_start_mono)
+                    ips = checked / elapsed if checked > 0 else 0.0
+                    eta = ((total - checked) / ips) if (ips > 0.05 and checked < total) else (0.0 if checked >= total else None)
+                    with self._state_lock:
+                        hits = self._cycle_hist_hits
+                        fetches = self._cycle_hist_fetches
+                        hit_pct = (hits * 100.0 / (hits + fetches)) if (hits + fetches) > 0 else 0.0
+                        m: dict[str, object] = {
+                            "items_per_sec": round(ips, 2),
+                            "eta_sec": round(eta, 1) if eta is not None else None,
+                            "skipped_dead": skipped_dead,
+                            "skipped_cold": skipped_cold,
+                            "skipped_cheap": skipped_cheap,
+                            "skipped_filtered": skipped_filtered,
+                            "skipped_total": skipped_total,
+                            "cache_hit_pct": round(hit_pct, 1),
+                            "cycle_num": cycle_num,
+                            "cycle_elapsed_sec": round(elapsed, 2),
+                        }
+                        self._scan_metrics = m
+                        return dict(m)
+
                 def _flush_deals_if_dirty(now_mono: float) -> None:
-                    nonlocal last_deals_push, deals_dirty
-                    if not deals_dirty or (last_deals_push > 0.0 and (now_mono - last_deals_push < 0.60)):
+                    nonlocal last_deals_push, deals_dirty, urgent_deal_dirty
+                    if not deals_dirty:
+                        return
+                    min_gap = 0.35 if urgent_deal_dirty else 0.75
+                    if last_deals_push > 0.0 and (now_mono - last_deals_push < min_gap):
                         return
                     last_deals_push = now_mono
                     deals_dirty = False
+                    urgent_deal_dirty = False
                     snapshot = self._flatten_active_deals(deals_by_item)
                     live_cfg = self._get_config_snapshot()
                     allowed_q = set(live_cfg.allowed_qualities)
@@ -1386,6 +1755,7 @@ class AuctionMonitor:
                                     self.api.limiter.last_remaining,
                                     self.api.limiter.last_limit,
                                     cd,
+                                    _build_metrics(now),
                                 )
                             )
                         continue
@@ -1409,6 +1779,8 @@ class AuctionMonitor:
                                 del deals_by_item[it.item_id]
                             if old_keys != new_keys_list:
                                 deals_dirty = True
+                                if any(k not in self._seen_lot_keys for k in new_keys_list):
+                                    urgent_deal_dirty = True
                         except ApiAuthError as exc:
                             self.event_queue.put(("error", str(exc)))
                             self._stop_event.set()
@@ -1430,17 +1802,19 @@ class AuctionMonitor:
                         break
 
                     now = time.monotonic()
-                    # Mid-cycle re-check of items currently showing deals so bought/sold lots clear quickly
-                    if cd < 0.5 and (now - last_recheck_mono >= 30.0) and deals_by_item:
+                    # Mid-cycle re-check of items currently showing visible deals so bought/sold lots clear quickly
+                    if cd < 0.5 and (now - last_recheck_mono >= 20.0) and deals_by_item:
                         last_recheck_mono = now
                         pending_ids = {p_it.item_id for p_it in pending.values()}
+                        live_recheck_cfg = self._get_config_snapshot()
+                        visible_ids = self._visible_deal_item_ids(deals_by_item, live_recheck_cfg)
                         recheck_count = 0
-                        for active_id in list(deals_by_item.keys()):
-                            if recheck_count >= 2:
+                        for active_id in list(visible_ids):
+                            if recheck_count >= 3:
                                 break
                             if active_id in pending_ids:
                                 continue
-                            if (now - item_last_scan_mono.get(active_id, 0.0)) < 25.0:
+                            if (now - item_last_scan_mono.get(active_id, 0.0)) < 18.0:
                                 continue
                             active_it = self.catalog.by_id.get(active_id)
                             if active_it is not None:
@@ -1468,7 +1842,7 @@ class AuctionMonitor:
 
                     _flush_deals_if_dirty(now)
 
-                    if now - last_ui_push >= 0.15 or checked == total:
+                    if now - last_ui_push >= 0.35 or checked == total:
                         last_ui_push = now
                         total_active = sum(len(v) for v in deals_by_item.values())
                         self.event_queue.put(
@@ -1483,6 +1857,7 @@ class AuctionMonitor:
                                 self.api.limiter.last_remaining,
                                 self.api.limiter.last_limit,
                                 cd,
+                                _build_metrics(now),
                             )
                         )
 
@@ -1514,7 +1889,7 @@ class AuctionMonitor:
                 self.event_queue.put(("deals_update", cycle_deals, new_count))
                 self._save_cache_async()
 
-                delay = max(1, int(config.cycle_delay_sec))
+                delay = max(1, int(live_cfg.cycle_delay_sec))
                 self.event_queue.put(
                     (
                         "status",
@@ -1527,5 +1902,6 @@ class AuctionMonitor:
         finally:
             if pool is not None:
                 pool.shutdown(wait=not self._stop_event.is_set(), cancel_futures=True)
+            self._shutdown_aux_pools()
             self.cache.save()
             self.event_queue.put(("stopped",))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 from datetime import datetime
 import math
 import os
@@ -20,7 +21,19 @@ try:
 except ImportError:  # pragma: no cover
     winsound = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEasingCurve,
+    QEvent,
+    QModelIndex,
+    QPointF,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -33,6 +46,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QRadialGradient,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -42,23 +56,23 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFrame,
-    QGraphicsOpacityEffect,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
-    QStackedWidget,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -103,10 +117,27 @@ from catalog import (
 )
 from ui_helpers import (
     CATEGORY_RU_TO_KEY,
+    UI_ANIM_MS,
+    UI_COLORS,
+    AnimatedProgressBar,
+    AnimatedStackedWidget,
+    EmptyStateCard,
+    InfoBanner,
+    MetricPill,
+    PresetPillBar,
+    StatusPulseDot,
+    apply_dark_palette,
+    build_shared_qss,
+    fade_in_widget,
     filter_deals,
     fmt_rub,
+    format_rich_tooltip,
+    get_cached_font,
+    make_pill_style,
     parse_target_price,
+    reliability_badge_info,
     resolve_app_icon_path,
+    show_toast,
     sort_deals,
 )
 from icon_loader import ItemIconLoader, make_fallback_pixmap
@@ -116,7 +147,21 @@ from monitor import AuctionMonitor, MonitorConfig
 from qt_builds import QtBuildCalculatorPage
 from qt_buyout import QtBuyoutCalculatorPage
 from qt_loot import QtLootCalculatorPage
-from qt_market import FlowLayout, QtMarketExplorerPage, make_inline_group
+from qt_market import FlowLayout, QtMarketExplorerPage
+
+
+def _make_inline_group(*widgets: QWidget, spacing: int = 6) -> QWidget:
+    """Group related label/input widgets without overriding descendant QSS backgrounds."""
+    box = QWidget()
+    box.setObjectName("inlineGroup")
+    box.setStyleSheet("QWidget#inlineGroup { background: transparent; }")
+    box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(spacing)
+    for w in widgets:
+        lay.addWidget(w)
+    return box
 from qt_player import QtPlayerViewerPage
 from updater import (
     APP_VERSION,
@@ -148,294 +193,22 @@ CAT_SHORT_MAP: dict[str, str] = {
 }
 
 RARITY_PALETTE: dict[str, dict[str, str]] = {
-    "DEFAULT": {"border": "#64748b", "glow": "#1e293b", "text": "#cbd5e1"},
-    "RANK_NEWBIE": {"border": "#22c55e", "glow": "#0f3822", "text": "#4ade80"},
-    "RANK_STALKER": {"border": "#6366f1", "glow": "#1b204d", "text": "#818cf8"},
-    "RANK_VETERAN": {"border": "#ec4899", "glow": "#441535", "text": "#f472b6"},
-    "RANK_MASTER": {"border": "#ef4444", "glow": "#451319", "text": "#f87171"},
-    "RANK_LEGEND": {"border": "#f59e0b", "glow": "#422b0b", "text": "#fbbf24"},
+    "DEFAULT": {"border": "#687590", "glow": "#232a3a", "text": "#bcc6db"},
+    "RANK_NEWBIE": {"border": "#56c596", "glow": "#19332b", "text": "#78dba9"},
+    "RANK_STALKER": {"border": "#7aa2f7", "glow": "#1c2842", "text": "#9dbbfa"},
+    "RANK_VETERAN": {"border": "#d484b5", "glow": "#331f30", "text": "#e6a3cb"},
+    "RANK_MASTER": {"border": "#e06c75", "glow": "#381e24", "text": "#f09098"},
+    "RANK_LEGEND": {"border": "#e5a96b", "glow": "#362a1c", "text": "#f3c591"},
 }
 
 _ROLL_RE = re.compile(r"ролл\s+(\d+)%")
-_FONT_CACHE: dict[tuple[str, int, int], QFont] = {}
 
 
 def _get_font(family: str, size: int, weight: int = QFont.Normal) -> QFont:
-    key = (family, size, int(weight))
-    f = _FONT_CACHE.get(key)
-    if f is None:
-        f = QFont(family, size, weight)
-        _FONT_CACHE[key] = f
-    return f
+    return get_cached_font(family, size, int(weight))
 
 
-APP_QSS = """
-QMainWindow, QDialog {
-    background-color: #080a10;
-    color: #eef2f9;
-    font-family: 'Segoe UI', system-ui, sans-serif;
-    font-size: 12px;
-}
-QWidget {
-    color: #eef2f9;
-    font-family: 'Segoe UI', system-ui, sans-serif;
-}
-QFrame#navbar {
-    background-color: #0b0e17;
-    border-bottom: 1px solid #181f30;
-}
-QFrame#filterBar {
-    background-color: #090c14;
-    border-bottom: 1px solid #141a29;
-}
-QFrame#panelFrame {
-    background-color: #0c101a;
-    border: 1px solid #181f30;
-    border-radius: 9px;
-}
-QFrame#segWrap {
-    background-color: #0d111b;
-    border: 1px solid #232c40;
-    border-radius: 8px;
-}
-QFrame#statusFooter {
-    background-color: #090c14;
-    border-top: 1px solid #181f30;
-}
-QPushButton {
-    background-color: #101522;
-    border: 1px solid #232c40;
-    border-radius: 7px;
-    color: #eef2f9;
-    padding: 4px 10px;
-    font-size: 12px;
-    font-weight: 600;
-}
-QPushButton:hover {
-    background-color: #182034;
-    border-color: #364566;
-}
-QPushButton:disabled {
-    color: #545f76;
-    border-color: #181f30;
-}
-QPushButton:checked {
-    background-color: #1d4ed8;
-    border-color: #3b82f6;
-    color: #ffffff;
-}
-QPushButton#navTab {
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 7px;
-    color: #7c879e;
-    padding: 5px 12px;
-}
-QPushButton#navTab:hover {
-    color: #eef2f9;
-    background-color: #121826;
-}
-QPushButton#navTab:checked {
-    background-color: #151b2b;
-    border-color: #26314a;
-    color: #eef2f9;
-}
-QPushButton#scanBtn {
-    border-radius: 14px;
-    padding: 4px 14px;
-    background-color: rgba(22, 101, 52, 0.45);
-    border: 1px solid rgba(34, 197, 94, 0.55);
-    color: #bbf7d0;
-    font-weight: 700;
-}
-QPushButton#scanBtn[running="true"] {
-    background-color: rgba(127, 29, 29, 0.55);
-    border: 1px solid rgba(239, 68, 68, 0.65);
-    color: #fecaca;
-}
-QPushButton#segBtn {
-    background-color: transparent;
-    border: none;
-    border-radius: 6px;
-    color: #7c879e;
-    padding: 4px 10px;
-    font-weight: 700;
-    font-size: 11px;
-}
-QPushButton#segBtn:hover {
-    color: #eef2f9;
-}
-QPushButton#segBtn:checked {
-    background-color: #f5b82e;
-    color: #090b10;
-}
-QPushButton#accentBtn {
-    background-color: rgba(22, 101, 52, 0.48);
-    border: 1px solid rgba(34, 197, 94, 0.60);
-    color: #bbf7d0;
-}
-QPushButton#accentBtn:hover {
-    background-color: rgba(22, 101, 52, 0.72);
-}
-QLineEdit, QComboBox {
-    background-color: #0a0d15;
-    border: 1px solid #232c40;
-    border-radius: 7px;
-    color: #eef2f9;
-    padding: 4px 8px;
-    min-height: 20px;
-}
-QLineEdit:focus, QComboBox:focus {
-    border-color: #4b5d86;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 18px;
-}
-QComboBox QAbstractItemView {
-    background-color: #0e1320;
-    border: 1px solid #26314a;
-    color: #eef2f9;
-    selection-background-color: #1e3a5f;
-}
-QScrollArea {
-    background-color: transparent;
-    border: none;
-}
-QScrollArea > QWidget > QWidget {
-    background-color: transparent;
-}
-QScrollArea#catScroll {
-    background-color: #0a0d15;
-    border: 1px solid #181f30;
-    border-radius: 7px;
-}
-QTreeWidget#catTree {
-    background-color: #0a0d15;
-    border: 1px solid #181f30;
-    border-radius: 7px;
-    color: #eef2f9;
-    outline: none;
-    padding: 4px;
-}
-QTreeWidget#catTree::item {
-    padding: 3px 4px;
-    border-radius: 5px;
-}
-QTreeWidget#catTree::item:hover {
-    background-color: #121826;
-}
-QTreeWidget#catTree::item:selected {
-    background-color: #162338;
-    color: #eef2f9;
-}
-QCheckBox {
-    color: #eef2f9;
-    spacing: 8px;
-    padding: 4px 6px;
-    border-radius: 6px;
-    background-color: transparent;
-}
-QCheckBox:hover {
-    background-color: #121826;
-}
-QCheckBox:disabled {
-    color: #545f76;
-}
-QSplitter::handle {
-    background-color: #181f30;
-}
-QSplitter::handle:horizontal {
-    width: 3px;
-}
-QSplitter::handle:vertical {
-    height: 3px;
-}
-QSplitter::handle:hover {
-    background-color: #2c3852;
-}
-QToolTip {
-    background-color: #0e1320;
-    color: #eef2f9;
-    border: 1px solid #26314a;
-    padding: 4px 6px;
-}
-QMessageBox {
-    background-color: #080a10;
-    color: #eef2f9;
-}
-QScrollBar:vertical {
-    background: #080a10;
-    width: 8px;
-    margin: 0;
-}
-QScrollBar::handle:vertical {
-    background: #1e2638;
-    border-radius: 4px;
-    min-height: 24px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #2c3852;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0;
-}
-QTableView, QTableWidget, QListWidget {
-    background-color: #0a0d15;
-    border: 1px solid #181f30;
-    border-radius: 7px;
-    color: #eef2f9;
-    gridline-color: #141a29;
-    selection-background-color: #143627;
-}
-QHeaderView::section {
-    background-color: #0e1320;
-    color: #f5b82e;
-    border: none;
-    border-bottom: 1px solid #181f30;
-    padding: 5px 8px;
-    font-weight: 700;
-    font-size: 11px;
-}
-QTabWidget::pane {
-    border: 1px solid #181f30;
-    background-color: #0c101a;
-    border-radius: 7px;
-}
-QTabBar::tab {
-    background-color: #0b0e17;
-    color: #7c879e;
-    padding: 6px 14px;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-    margin-right: 2px;
-    font-weight: 600;
-}
-QTabBar::tab:selected {
-    background-color: #0c101a;
-    color: #eef2f9;
-    border-bottom: 2px solid #22c55e;
-}
-QProgressBar {
-    background-color: #141a29;
-    border: none;
-    border-radius: 2px;
-    height: 4px;
-}
-QProgressBar::chunk {
-    background-color: #22c55e;
-    border-radius: 2px;
-}
-QMenu {
-    background-color: #0e1320;
-    border: 1px solid #26314a;
-    color: #eef2f9;
-    padding: 4px;
-}
-QMenu::item:selected {
-    background-color: #171f33;
-}
-"""
+APP_QSS = build_shared_qss()
 
 
 def _parse_shorthand_profit(raw: str) -> float:
@@ -470,28 +243,7 @@ def _fmt_shorthand_profit(val: float) -> str:
 
 def _apply_dark_palette(app: QApplication) -> None:
     """Ensure Fusion style + dark QPalette so Windows light theme never bleeds into viewports/checkmarks."""
-    if app.property("_sz_dark_applied"):
-        return
-    app.setProperty("_sz_dark_applied", True)
-    app.setStyle("Fusion")
-    pal = QPalette()
-    pal.setColor(QPalette.Window, QColor("#080a10"))
-    pal.setColor(QPalette.WindowText, QColor("#eef2f9"))
-    pal.setColor(QPalette.Base, QColor("#0a0d15"))
-    pal.setColor(QPalette.AlternateBase, QColor("#0e1320"))
-    pal.setColor(QPalette.ToolTipBase, QColor("#0e1320"))
-    pal.setColor(QPalette.ToolTipText, QColor("#eef2f9"))
-    pal.setColor(QPalette.Text, QColor("#eef2f9"))
-    pal.setColor(QPalette.Button, QColor("#101522"))
-    pal.setColor(QPalette.ButtonText, QColor("#eef2f9"))
-    pal.setColor(QPalette.BrightText, QColor("#ffffff"))
-    pal.setColor(QPalette.Link, QColor("#60a5fa"))
-    pal.setColor(QPalette.Highlight, QColor("#22c55e"))
-    pal.setColor(QPalette.HighlightedText, QColor("#080a10"))
-    pal.setColor(QPalette.PlaceholderText, QColor("#7c879e"))
-    pal.setColor(QPalette.Disabled, QPalette.Text, QColor("#545f76"))
-    pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#545f76"))
-    app.setPalette(pal)
+    apply_dark_palette(app)
 
 
 def _apply_dark_titlebar(win: QWidget) -> None:
@@ -528,7 +280,7 @@ class SnowOverlayWidget(QWidget):
         ]
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.CoarseTimer)
-        self._timer.setInterval(66)
+        self._timer.setInterval(100)
         self._timer.timeout.connect(self._step)
         self._timer.start()
 
@@ -568,12 +320,895 @@ class SnowOverlayWidget(QWidget):
         if not self._enabled:
             return
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         for f in self._flakes:
             p.setBrush(f[5])
             p.drawEllipse(QPointF(f[0], f[1]), f[2], f[2])
         p.end()
+
+
+def _build_deal_tooltip_html(deal: DealResult, commission_pct: float) -> str:
+    net_sell = deal.market_unit * (1.0 - commission_pct / 100.0)
+    _rel_txt, _rel_col, rel_desc = reliability_badge_info(deal.reliability_score, deal.reliability_label)
+    lines = [
+        f"Купить: {fmt_rub(deal.unit_buyout)} ₽/шт" + (f" (лот {deal.amount} шт = {fmt_rub(deal.buyout_price)} ₽)" if deal.amount > 1 else ""),
+        f"Продать по рынку: ~{fmt_rub(deal.market_unit)} ₽ (на руки ~{fmt_rub(net_sell)} ₽ после {commission_pct:.0f}% комиссии)",
+        f"Чистая прибыль: +{fmt_rub(deal.profit_total)} ₽ (доход {deal.profit_pct:.1f}%, скидка -{max(0.0, deal.discount_pct):.1f}%)",
+        f"Надёжность ({deal.reliability_score}/100): {rel_desc}",
+    ]
+    second_ask = getattr(deal, "second_ask_unit", None)
+    spread_pct = getattr(deal, "spread_to_second_pct", None)
+    if isinstance(second_ask, (int, float)) and second_ask > 0:
+        sp_txt = f" (запас +{float(spread_pct):.1f}%)" if isinstance(spread_pct, (int, float)) else ""
+        lines.append(f"2-й лот в стакане: {fmt_rub(float(second_ask))} ₽/шт{sp_txt}")
+    extra_reason = getattr(deal, "deal_reason", "") or getattr(deal, "confidence_reason", "")
+    if extra_reason:
+        lines.append(f"Вывод сканера: {extra_reason}")
+    return format_rich_tooltip(
+        deal.display_name or deal.item_name,
+        "\n".join(lines),
+        "Клик — открыть стакан цен и историю · Двойной клик — скопировать название",
+    )
+
+
+def _paint_deal_card(
+    p: QPainter,
+    w: float,
+    h: float,
+    *,
+    deal: DealResult,
+    palette_cfg: dict,
+    cat_short: str,
+    rarity_name: str,
+    roll_txt: str,
+    recency_ts: float,
+    pix: QPixmap,
+    commission_pct: float,
+    snow_enabled: bool,
+    selected: bool,
+    hover_t: float,
+    stacked: bool,
+    end_time_str: str | None = None,
+) -> None:
+    rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+
+    t = 1.0 if selected else hover_t
+    if selected or hover_t > 0.05:
+        border_col = QColor(palette_cfg["border"])
+        border_col.setAlpha(int(120 + 100 * t))
+    else:
+        border_col = QColor("#2c3448")
+
+    bg_col = QColor("#242b3c") if selected else (QColor("#222838") if hover_t > 0.4 else QColor("#1d2331"))
+    p.setPen(QPen(border_col, 1.5 if selected else 1.0))
+    p.setBrush(bg_col)
+    p.drawRoundedRect(rect, 14.0, 14.0)
+
+    # Wavy snow cap along top edge
+    if snow_enabled:
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 14.0, 14.0)
+        p.save()
+        p.setClipPath(clip)
+        snow = QPainterPath()
+        snow.moveTo(0, 0)
+        snow.lineTo(w, 0)
+        snow.lineTo(w, 4.5)
+        step = 55.0
+        x = w
+        toggle = True
+        while x > 0:
+            nx = max(0.0, x - step)
+            mid = (x + nx) * 0.5
+            cy = 8.0 if toggle else 3.2
+            snow.quadTo(mid, cy, nx, 5.2)
+            toggle = not toggle
+            x = nx
+        snow.closeSubpath()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(241, 245, 249, 215))
+        p.drawPath(snow)
+        p.restore()
+
+    if not stacked:
+        icon_box = QRectF(16.0, (h - 52.0) / 2.0, 52.0, 52.0)
+        right_end = w - 16.0
+        col_profit = QRectF(right_end - 134.0, (h - 58.0) / 2.0, 134.0, 58.0)
+        col_disc = QRectF(col_profit.left() - 102.0, 16.0, 88.0, h - 32.0)
+        col_sell = QRectF(col_disc.left() - 136.0, 16.0, 126.0, h - 32.0)
+        col_price = QRectF(col_sell.left() - 114.0, 16.0, 104.0, h - 32.0)
+        div_x = col_price.left() - 14.0
+        p.setPen(QPen(QColor(241, 243, 248, 18), 1.0))
+        p.drawLine(QPointF(div_x, 16.0), QPointF(div_x, h - 16.0))
+        id_left = 82.0
+        id_right = max(id_left, div_x - 14.0)
+        y_top = 18.0
+        y_bot = 50.0
+        metric_cols = (
+            (col_price, Qt.AlignRight),
+            (col_sell, Qt.AlignRight),
+            (col_disc, Qt.AlignRight),
+            (col_profit, Qt.AlignCenter),
+        )
+    else:
+        icon_box = QRectF(14.0, 12.0, 48.0, 48.0)
+        id_left = 74.0
+        id_right = max(id_left, w - 14.0)
+        y_top = 14.0
+        y_bot = 44.0
+
+        p.setPen(QPen(QColor(241, 243, 248, 16), 1.0))
+        p.drawLine(QPointF(14.0, 72.0), QPointF(w - 14.0, 72.0))
+
+        avail_w = max(200.0, w - 28.0)
+        gap = 10.0
+        u_w = avail_w - 3.0 * gap
+        w_price = 0.22 * u_w
+        w_sell = 0.27 * u_w
+        w_disc = 0.21 * u_w
+        w_profit = 0.30 * u_w
+        m_y = 76.0
+        m_h = 50.0
+        x_m = 14.0
+        col_price = QRectF(x_m, m_y, w_price, m_h)
+        x_m += w_price + gap
+        col_sell = QRectF(x_m, m_y, w_sell, m_h)
+        x_m += w_sell + gap
+        col_disc = QRectF(x_m, m_y, w_disc, m_h)
+        x_m += w_disc + gap
+        col_profit = QRectF(x_m, m_y, w_profit, m_h)
+        metric_cols = (
+            (col_price, Qt.AlignLeft),
+            (col_sell, Qt.AlignLeft),
+            (col_disc, Qt.AlignLeft),
+            (col_profit, Qt.AlignCenter),
+        )
+
+    # Left specimen icon plinth with soft radial rarity glow behind the item sprite
+    p.save()
+    plinth_clip = QPainterPath()
+    plinth_clip.addRoundedRect(icon_box, 12.0, 12.0)
+    p.setClipPath(plinth_clip)
+    p.fillRect(icon_box, QColor("#11151f"))
+    rad = QRadialGradient(icon_box.center(), icon_box.width() * 0.62)
+    aura = QColor(palette_cfg["border"])
+    aura.setAlpha(int(68 + 42 * t))
+    rad.setColorAt(0.0, aura)
+    aura_out = QColor(palette_cfg["border"])
+    aura_out.setAlpha(0)
+    rad.setColorAt(1.0, aura_out)
+    p.fillRect(icon_box, rad)
+    p.restore()
+
+    ring_col = QColor(palette_cfg["border"])
+    ring_col.setAlpha(165 if selected else int(95 + 55 * hover_t))
+    p.setPen(QPen(ring_col, 1.15))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(icon_box, 12.0, 12.0)
+    px_x = icon_box.x() + (icon_box.width() - pix.width()) / 2.0
+    px_y = icon_box.y() + (icon_box.height() - pix.height()) / 2.0
+    p.drawPixmap(QPointF(px_x, px_y), pix)
+
+    id_avail = max(0.0, id_right - id_left)
+
+    badges: list[tuple[str, float, str, int]] = []
+    if deal.tier[1] > 0:
+        upg_txt = f"+{deal.tier[1]}"
+        p.setFont(_get_font("Consolas", 10, QFont.Bold))
+        badges.append(("upg", p.fontMetrics().horizontalAdvance(upg_txt) + 4.0, upg_txt, 1))
+    if deal.amount > 1:
+        amt_txt = f"×{deal.amount}"
+        p.setFont(_get_font("Consolas", 9, QFont.Bold))
+        badges.append(("amt", p.fontMetrics().horizontalAdvance(amt_txt) + 10.0, amt_txt, 4))
+    if roll_txt:
+        p.setFont(_get_font("Consolas", 9, QFont.Bold))
+        badges.append(("roll", p.fontMetrics().horizontalAdvance(roll_txt) + 10.0, roll_txt, 5))
+    badges.append(("new", 48.0, "НОВОЕ", 2))
+    if deal.is_watchlist:
+        badges.append(("star", 16.0, "★", 3))
+
+    min_name_w = min(110.0, id_avail)
+    budget = max(0.0, id_avail - min_name_w)
+    kept_kinds: set[str] = set()
+    used_badge_w = 0.0
+    for kind, bw, _txt, _prio in sorted(badges, key=lambda b: b[3]):
+        need = bw + 6.0
+        if used_badge_w + need <= budget + 0.5:
+            kept_kinds.add(kind)
+            used_badge_w += need
+
+    p.save()
+    p.setClipRect(QRectF(id_left, y_top - 2.0, id_avail, 26.0))
+    x_cur = id_left
+    name_font = _get_font("Segoe UI", 12, QFont.Bold)
+    p.setFont(name_font)
+    fm_name = p.fontMetrics()
+    max_name_w = max(0.0, id_avail - used_badge_w - 6.0)
+    name_txt = fm_name.elidedText(deal.item_name, Qt.ElideRight, int(max_name_w))
+    name_w = fm_name.horizontalAdvance(name_txt)
+    p.setPen(QColor("#f1f3f8"))
+    p.drawText(QRectF(x_cur, y_top, name_w + 4.0, 22.0), Qt.AlignLeft | Qt.AlignVCenter, name_txt)
+    x_cur += name_w + 8.0
+
+    for kind, bw, txt, _prio in badges:
+        if kind not in kept_kinds or x_cur + bw > id_right:
+            continue
+        if kind == "upg":
+            p.setFont(_get_font("Consolas", 9, QFont.Bold))
+            upg_w = max(bw + 6.0, 28.0)
+            p.setPen(QPen(QColor(86, 197, 150, 85), 1))
+            p.setBrush(QColor(86, 197, 150, 28))
+            p.drawRoundedRect(QRectF(x_cur, y_top + 2, upg_w, 18), 6, 6)
+            p.setPen(QColor("#78dba9"))
+            p.drawText(QRectF(x_cur, y_top + 2, upg_w, 18), Qt.AlignCenter, txt)
+            x_cur += upg_w + 6.0
+        elif kind == "amt":
+            p.setFont(_get_font("Consolas", 9, QFont.Bold))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(241, 243, 248, 20))
+            p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 6, 6)
+            p.setPen(QColor("#a5b0c7"))
+            p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
+            x_cur += bw + 6.0
+        elif kind == "roll":
+            p.setFont(_get_font("Consolas", 9, QFont.Bold))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(241, 243, 248, 18))
+            p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 6, 6)
+            p.setPen(QColor("#a5b0c7"))
+            p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
+            x_cur += bw + 6.0
+        elif kind == "new":
+            p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
+            p.setPen(QPen(QColor(229, 169, 107, 95), 1))
+            p.setBrush(QColor(229, 169, 107, 26))
+            p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 6, 6)
+            p.setPen(QColor("#f3c591"))
+            p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
+            x_cur += bw + 6.0
+        elif kind == "star":
+            p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
+            p.setPen(QColor("#f3c591"))
+            p.drawText(QRectF(x_cur, y_top + 1, bw, 20), Qt.AlignCenter, txt)
+            x_cur += bw + 4.0
+
+    age_secs = max(0, int(time.time() - recency_ts))
+    age_str = "только что" if age_secs < 60 else (f"{age_secs // 60} мин" if age_secs < 3600 else f"{age_secs // 3600} ч")
+    eff_end = end_time_str if end_time_str is not None else deal.end_time_str
+    time_txt = f"{age_str} · ещё {eff_end}"
+    p.setFont(_get_font("Segoe UI", 9))
+    p.setPen(QColor("#74809b"))
+    time_w = p.fontMetrics().horizontalAdvance(time_txt)
+    if id_right - x_cur >= time_w + 12.0:
+        p.drawText(QRectF(x_cur, y_top + 1, id_right - x_cur, 20), Qt.AlignRight | Qt.AlignVCenter, time_txt)
+    p.restore()
+
+    # Identity Row 2: Rarity Dot-Pill | Reliability Dot-Pill | Category | Sales velocity
+    p.save()
+    p.setClipRect(QRectF(id_left, y_bot - 2.0, id_avail, 24.0))
+    x2 = id_left
+    p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
+
+    rw = p.fontMetrics().horizontalAdvance(rarity_name) + 22.0
+    if x2 + rw <= id_right:
+        r_col = QColor(palette_cfg["text"])
+        r_bg = QColor(r_col)
+        r_bg.setAlpha(24)
+        r_bd = QColor(r_col)
+        r_bd.setAlpha(82)
+        p.setPen(QPen(r_bd, 1))
+        p.setBrush(r_bg)
+        p.drawRoundedRect(QRectF(x2, y_bot, rw, 21), 10, 10)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(palette_cfg["border"]))
+        p.drawEllipse(QPointF(x2 + 9.0, y_bot + 10.5), 3.0, 3.0)
+        p.setPen(r_col)
+        p.drawText(QRectF(x2 + 15.0, y_bot, rw - 19.0, 21), Qt.AlignLeft | Qt.AlignVCenter, rarity_name)
+        x2 += rw + 6.0
+
+    score = int(deal.reliability_score)
+    rel_col = QColor("#78dba9" if score >= 70 else ("#f5cf8e" if score >= 40 else "#f09098"))
+    rel_txt = f"{score} {deal.reliability_label}"
+    rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 22.0
+    if x2 + rel_w <= id_right:
+        rel_bg = QColor(rel_col)
+        rel_bg.setAlpha(22)
+        rel_bd = QColor(rel_col)
+        rel_bd.setAlpha(78)
+        p.setPen(QPen(rel_bd, 1))
+        p.setBrush(rel_bg)
+        p.drawRoundedRect(QRectF(x2, y_bot, rel_w, 21), 10, 10)
+        p.setPen(Qt.NoPen)
+        p.setBrush(rel_col)
+        p.drawEllipse(QPointF(x2 + 9.0, y_bot + 10.5), 3.0, 3.0)
+        p.setPen(rel_col)
+        p.drawText(QRectF(x2 + 15.0, y_bot, rel_w - 19.0, 21), Qt.AlignLeft | Qt.AlignVCenter, rel_txt)
+        x2 += rel_w + 6.0
+
+    cat_txt = cat_short
+    cw = p.fontMetrics().horizontalAdvance(cat_txt) + 14.0
+    if x2 + cw <= id_right:
+        p.setPen(QPen(QColor("#2c3448"), 1))
+        p.setBrush(QColor("#151923"))
+        p.drawRoundedRect(QRectF(x2, y_bot, cw, 21), 10, 10)
+        p.setPen(QColor("#a5b0c7"))
+        p.drawText(QRectF(x2, y_bot, cw, 21), Qt.AlignCenter, cat_txt)
+        x2 += cw + 8.0
+
+    s72 = deal.sales_72h if deal.sales_72h is not None else deal.sales_24h
+    ob_c = deal.order_book_count
+    deal_reason = str(getattr(deal, "deal_reason", "") or "").strip()
+    if deal_reason:
+        s_str = deal_reason
+        if deal_reason.startswith("⚡"):
+            s_col = QColor("#78dba9")
+        elif "⚠" in deal_reason:
+            s_col = QColor("#f5cf8e")
+        else:
+            s_col = QColor("#a5b0c7")
+    elif s72 is not None:
+        s_str = f"{s72} продаж за 3д" + (f" · стакан {ob_c}" if ob_c else "")
+        s_col = QColor("#e8b86d" if s72 <= 2 else "#74809b")
+    elif ob_c:
+        s_str = f"в стакане {ob_c}"
+        s_col = QColor("#74809b")
+    else:
+        s_str = "нет истории"
+        s_col = QColor("#74809b")
+    p.setFont(_get_font("Segoe UI", 9))
+    p.setPen(s_col)
+    if id_right - x2 >= 50.0:
+        s_elided = p.fontMetrics().elidedText(s_str, Qt.ElideRight, int(id_right - x2))
+        p.drawText(QRectF(x2, y_bot, id_right - x2, 21), Qt.AlignLeft | Qt.AlignVCenter, s_elided)
+    p.restore()
+
+    lbl_font = _get_font("Segoe UI", 8, QFont.Bold)
+    sub_font = _get_font("Consolas", 8)
+
+    def draw_metric(rect_m: QRectF, align_h: Qt.AlignmentFlag, lbl: str, val: str, val_col: str, sub: str = "") -> None:
+        p.save()
+        p.setClipRect(rect_m)
+        p.setFont(lbl_font)
+        p.setPen(QColor("#74809b"))
+        p.drawText(QRectF(rect_m.x(), rect_m.y(), rect_m.width(), 14), align_h | Qt.AlignVCenter, lbl)
+
+        val_f = _get_font("Consolas", 12, QFont.Bold)
+        p.setFont(val_f)
+        if p.fontMetrics().horizontalAdvance(val) > rect_m.width():
+            val_f = _get_font("Consolas", 10, QFont.Bold)
+            p.setFont(val_f)
+            if p.fontMetrics().horizontalAdvance(val) > rect_m.width():
+                val_f = _get_font("Consolas", 9, QFont.Bold)
+                p.setFont(val_f)
+        p.setPen(QColor(val_col))
+        p.drawText(QRectF(rect_m.x(), rect_m.y() + 16, rect_m.width(), 22), align_h | Qt.AlignVCenter, val)
+        if sub:
+            p.setFont(sub_font)
+            p.setPen(QColor("#a5b0c7"))
+            sub_el = p.fontMetrics().elidedText(sub, Qt.ElideRight, int(rect_m.width()))
+            p.drawText(QRectF(rect_m.x(), rect_m.y() + 39, rect_m.width(), 13), align_h | Qt.AlignVCenter, sub_el)
+        p.restore()
+
+    buy_sub = f"лот {format_compact_price(deal.buyout_price)}" if deal.amount > 1 else "выкуп 1 шт"
+    draw_metric(metric_cols[0][0], metric_cols[0][1], "КУПИТЬ", fmt_rub(deal.unit_buyout), "#f1f3f8", buy_sub)
+
+    net_sell = deal.market_unit * (1.0 - commission_pct / 100.0)
+    draw_metric(metric_cols[1][0], metric_cols[1][1], "РЫНОК", f"→ {fmt_rub(deal.market_unit)}", "#dbe2f0", f"на руки {format_compact_price(net_sell)}")
+
+    disc = max(0.0, float(deal.discount_pct))
+    draw_metric(metric_cols[2][0], metric_cols[2][1], "СКИДКА", f"-{disc:.1f}%", "#f5cf8e")
+    bar_w = min(74.0, col_disc.width() - 4.0)
+    bar_x = col_disc.left() if metric_cols[2][1] == Qt.AlignLeft else (col_disc.right() - bar_w)
+    bar_y = col_disc.y() + 42.0
+    fill_frac = max(0.08, min(1.0, disc / 30.0))
+    p.save()
+    p.setClipRect(col_disc)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#262e42"))
+    p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, 5.0), 2.5, 2.5)
+    p.setBrush(QColor("#e8b86d"))
+    p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w * fill_frac, 5.0), 2.5, 2.5)
+    p.restore()
+
+    # Highlighted Profit Capsule on the far right
+    p.save()
+    p.setPen(QPen(QColor(120, 219, 169, 82), 1.0))
+    p.setBrush(QColor(86, 197, 150, 28))
+    p.drawRoundedRect(col_profit, 11.0, 11.0)
+    p.setClipRect(col_profit)
+    prof_val = f"+{fmt_rub(deal.profit_total)}"
+    pf = _get_font("Consolas", 12, QFont.Bold)
+    p.setFont(pf)
+    if p.fontMetrics().horizontalAdvance(prof_val) > col_profit.width() - 12.0:
+        pf = _get_font("Consolas", 10, QFont.Bold)
+        p.setFont(pf)
+    p.setPen(QColor("#78dba9"))
+    p.drawText(QRectF(col_profit.x() + 6, col_profit.y() + 9, col_profit.width() - 12, 22), Qt.AlignCenter, prof_val)
+    p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
+    p.setPen(QColor("#a5e4c3"))
+    p.drawText(QRectF(col_profit.x() + 6, col_profit.y() + 33, col_profit.width() - 12, 16), Qt.AlignCenter, f"доход +{deal.profit_pct:.1f}%")
+    p.restore()
+
+
+def _paint_earlier_deal_row(
+    p: QPainter,
+    w: float,
+    h: float,
+    *,
+    deal: DealResult,
+    palette_cfg: dict,
+    rarity_name: str,
+    pix: QPixmap,
+    selected: bool,
+    hovered: bool,
+    hover_t: float,
+    stacked: bool,
+    end_time_str: str | None = None,
+) -> None:
+    rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+
+    grad = QLinearGradient(0, 0, w, 0)
+    t = 1.0 if selected else hover_t
+    glow_col = QColor(palette_cfg["glow"])
+    glow_col.setAlpha(int(75 + 55 * t))
+    grad.setColorAt(0.0, glow_col)
+    grad.setColorAt(0.20, QColor("#222b28") if t > 0.5 else QColor("#1b2220"))
+    grad.setColorAt(1.0, QColor("#1d2523") if t > 0.5 else QColor("#171e1c"))
+
+    bd = QColor(palette_cfg["border"]) if selected else (QColor("#3f504c") if hovered else QColor("#283330"))
+    if selected:
+        bd.setAlpha(185)
+    p.setPen(QPen(bd, 1.3 if selected else 1.0))
+    p.setBrush(grad)
+    p.drawRoundedRect(rect, 9.0, 9.0)
+
+    if not stacked:
+        p.drawPixmap(QPointF(14.0, (h - pix.height()) / 2.0), pix)
+        r_end = w - 10.0
+        r_time = QRectF(r_end - 76.0, 0, 72.0, h)
+        r_prof = QRectF(r_time.left() - 80.0, 0, 76.0, h)
+        r_disc = QRectF(r_prof.left() - 66.0, 0, 62.0, h)
+        r_sell = QRectF(r_disc.left() - 82.0, 0, 78.0, h)
+        r_price = QRectF(r_sell.left() - 78.0, 0, 74.0, h)
+        id_left = 46.0
+        id_right = max(id_left, r_price.left() - 8.0)
+        id_y = 0.0
+        id_h = h
+        pill_y = 11.0
+        m_align = Qt.AlignRight
+    else:
+        p.drawPixmap(QPointF(14.0, 8.0), pix)
+        id_left = 44.0
+        id_right = max(id_left, w - 14.0)
+        id_y = 4.0
+        id_h = 30.0
+        pill_y = 9.0
+
+        p.setPen(QPen(QColor(255, 255, 255, 12), 1.0))
+        p.drawLine(QPointF(14.0, 36.0), QPointF(w - 14.0, 36.0))
+
+        avail_w = max(200.0, w - 26.0)
+        gap = 6.0
+        u_w = avail_w - 4.0 * gap
+        w_p = 0.21 * u_w
+        w_s = 0.23 * u_w
+        w_d = 0.16 * u_w
+        w_pr = 0.22 * u_w
+        w_t = 0.18 * u_w
+        my = 38.0
+        mh = 26.0
+        xm = 14.0
+        r_price = QRectF(xm, my, w_p, mh)
+        xm += w_p + gap
+        r_sell = QRectF(xm, my, w_s, mh)
+        xm += w_s + gap
+        r_disc = QRectF(xm, my, w_d, mh)
+        xm += w_d + gap
+        r_prof = QRectF(xm, my, w_pr, mh)
+        xm += w_pr + gap
+        r_time = QRectF(xm, my, w_t, mh)
+        m_align = Qt.AlignLeft
+
+    id_avail = max(0.0, id_right - id_left)
+    p.save()
+    p.setClipRect(QRectF(id_left, id_y, id_avail, id_h))
+    x = id_left
+
+    upg_w = 0.0
+    ut = ""
+    if deal.tier[1] > 0:
+        ut = f"+{deal.tier[1]}"
+        p.setFont(_get_font("Consolas", 9, QFont.Bold))
+        upg_w = p.fontMetrics().horizontalAdvance(ut) + 8.0
+
+    p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
+    fm_n = p.fontMetrics()
+    min_name_w = min(110.0, id_avail)
+    max_name_w = max(min_name_w, id_avail - upg_w - 6.0)
+    name_txt = fm_n.elidedText(deal.item_name, Qt.ElideRight, int(min(190.0, max_name_w)))
+    nw = fm_n.horizontalAdvance(name_txt)
+    p.setPen(QColor("#eceae3"))
+    p.drawText(QRectF(x, id_y, nw + 4.0, id_h), Qt.AlignLeft | Qt.AlignVCenter, name_txt)
+    x += nw + 8.0
+
+    if ut and x + upg_w <= id_right:
+        p.setFont(_get_font("Consolas", 9, QFont.Bold))
+        p.setPen(QColor("#82d1a8"))
+        p.drawText(QRectF(x, id_y, upg_w, id_h), Qt.AlignLeft | Qt.AlignVCenter, ut)
+        x += upg_w
+
+    p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
+    rw = p.fontMetrics().horizontalAdvance(rarity_name) + 12.0
+    if x + rw <= id_right:
+        r_col = QColor(palette_cfg["text"])
+        r_bg = QColor(r_col)
+        r_bg.setAlpha(32)
+        p.setPen(QPen(r_col, 0.8))
+        p.setBrush(r_bg)
+        p.drawRoundedRect(QRectF(x, pill_y, rw, 20), 5, 5)
+        p.drawText(QRectF(x, pill_y, rw, 20), Qt.AlignCenter, rarity_name)
+        x += rw + 6.0
+
+    sc = int(deal.reliability_score)
+    rel_col = QColor("#82d1a8" if sc >= 70 else ("#ecc27a" if sc >= 40 else "#ea9292"))
+    rel_txt = f"{sc} {deal.reliability_label}"
+    rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 14.0
+    if x + rel_w <= id_right:
+        rel_bg = QColor(rel_col)
+        rel_bg.setAlpha(24)
+        p.setPen(QPen(rel_col, 0.8))
+        p.setBrush(rel_bg)
+        p.drawRoundedRect(QRectF(x, pill_y, rel_w, 20), 5, 5)
+        p.drawText(QRectF(x, pill_y, rel_w, 20), Qt.AlignCenter, rel_txt)
+        x += rel_w + 8.0
+
+    s72 = deal.sales_72h if deal.sales_72h is not None else deal.sales_24h
+    if s72 is not None and id_right - x >= 60.0:
+        p.setFont(_get_font("Segoe UI", 9))
+        p.setPen(QColor("#7b8983"))
+        p.drawText(QRectF(x, id_y, id_right - x, id_h), Qt.AlignLeft | Qt.AlignVCenter, f"{s72} продаж")
+    p.restore()
+
+    def _draw_cell(rect_c: QRectF, align_c: Qt.AlignmentFlag, txt: str, col: str, font: QFont) -> None:
+        p.save()
+        p.setClipRect(rect_c)
+        p.setFont(font)
+        p.setPen(QColor(col))
+        p.drawText(rect_c, align_c | Qt.AlignVCenter, txt)
+        p.restore()
+
+    f_mono = _get_font("Consolas", 9)
+    f_mono_b = _get_font("Consolas", 9, QFont.Bold)
+    f_ui = _get_font("Segoe UI", 9)
+    _draw_cell(r_price, m_align, format_compact_price(deal.unit_buyout), "#d4dcd7", f_mono)
+    _draw_cell(r_sell, m_align, f"→ {format_compact_price(deal.market_unit)}", "#a8b3ad", f_mono)
+    _draw_cell(r_disc, m_align, f"-{max(0.0, deal.discount_pct):.1f}%", "#ecc27a", f_mono_b)
+    _draw_cell(r_prof, m_align, f"+{format_compact_price(deal.profit_total)}", "#4ade80", f_mono_b)
+    eff_end = end_time_str if end_time_str is not None else deal.end_time_str
+    _draw_cell(r_time, Qt.AlignRight, f"ещё {eff_end}", "#7b8983", f_ui)
+
+
+@dataclass(slots=True)
+class _DealRowEntry:
+    kind: str  # "header" | "featured" | "earlier"
+    header_text: str = ""
+    header_muted: bool = False
+    deal: DealResult | None = None
+    item: ItemInfo | None = None
+    rarity_key: str = "DEFAULT"
+    palette_cfg: dict = None  # type: ignore[assignment]
+    cat_short: str = "ПРОЧ"
+    rarity_name: str = "Обычный"
+    roll_txt: str = ""
+    recency_ts: float = 0.0
+    first_seen_ts: float = 0.0
+
+
+class _DealsFeedModel(QAbstractListModel):
+    """Virtualized list model for featured + earlier deal rows with O(1) selection/icon updates."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._rows: list[_DealRowEntry] = []
+        self._lot_key_to_row: dict[str, int] = {}
+        self._item_id_to_rows: dict[str, list[int]] = {}
+        self._selected_lot_key: str | None = None
+        self._commission_pct: float = 5.0
+        self._snow_enabled: bool = False
+        self._end_time_overrides: dict[str, str] = {}
+
+    def set_end_time_overrides(self, overrides: dict[str, str]) -> None:
+        self._end_time_overrides = overrides
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        return 0 if parent.isValid() else len(self._rows)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole):  # noqa: N802
+        if not index.isValid():
+            return None
+        row = index.row()
+        if row < 0 or row >= len(self._rows):
+            return None
+        entry = self._rows[row]
+        if role == Qt.UserRole:
+            return entry
+        if role == Qt.ToolTipRole and entry.deal is not None:
+            return _build_deal_tooltip_html(entry.deal, self._commission_pct)
+        return None
+
+    def entry_at(self, row: int) -> _DealRowEntry | None:
+        if 0 <= row < len(self._rows):
+            return self._rows[row]
+        return None
+
+    def set_entries(
+        self,
+        rows: list[_DealRowEntry],
+        *,
+        selected_lot_key: str | None,
+        commission_pct: float,
+        snow_enabled: bool,
+    ) -> None:
+        self.beginResetModel()
+        self._rows = rows
+        self._selected_lot_key = selected_lot_key
+        self._commission_pct = commission_pct
+        self._snow_enabled = snow_enabled
+        lot_map: dict[str, int] = {}
+        item_map: dict[str, list[int]] = {}
+        for idx, entry in enumerate(rows):
+            if entry.deal is not None:
+                lot_map[entry.deal.lot_key] = idx
+                item_map.setdefault(entry.deal.item_id, []).append(idx)
+        self._lot_key_to_row = lot_map
+        self._item_id_to_rows = item_map
+        self.endResetModel()
+
+    def set_selected_lot_key(self, lot_key: str | None) -> None:
+        old_key = self._selected_lot_key
+        if old_key == lot_key:
+            return
+        self._selected_lot_key = lot_key
+        for key in (old_key, lot_key):
+            if key is not None:
+                row = self._lot_key_to_row.get(key)
+                if row is not None and 0 <= row < len(self._rows):
+                    idx = self.index(row, 0)
+                    self.dataChanged.emit(idx, idx)
+
+    def notify_icon_ready(self, item_id: str) -> None:
+        rows = self._item_id_to_rows.get(item_id)
+        if not rows:
+            return
+        for row in rows:
+            if 0 <= row < len(self._rows):
+                idx = self.index(row, 0)
+                self.dataChanged.emit(idx, idx)
+
+
+class _DealsFeedDelegate(QStyledItemDelegate):
+    """Paints virtualized section headers, featured deal cards, and compact earlier rows."""
+
+    FEAT_GAP = 10
+    ROW_GAP = 6
+    HEADER_H = 26
+    HEADER_MUTED_H = 34
+
+    def __init__(self, icon_loader: ItemIconLoader, view: "_DealsFeedView", parent=None) -> None:
+        super().__init__(parent)
+        self._icon_loader = icon_loader
+        self._view = view
+        self._cached_w: int = -1
+        self._sz_hdr = QSize(240, self.HEADER_H)
+        self._sz_hdr_muted = QSize(240, self.HEADER_MUTED_H)
+        self._sz_feat = QSize(240, DealCardWidget.WIDE_HEIGHT + self.FEAT_GAP)
+        self._sz_row = QSize(240, EarlierDealRowWidget.WIDE_HEIGHT + self.ROW_GAP)
+
+    def _pixmap(self, item_id: str, size: int, text_hex: str) -> QPixmap:
+        pix = self._icon_loader.get_pixmap(item_id, size)
+        if pix is not None:
+            return pix
+        return make_fallback_pixmap(size, text_hex)
+
+    def _refresh_size_cache(self, w: int) -> None:
+        if w == self._cached_w:
+            return
+        self._cached_w = w
+        self._sz_hdr = QSize(w, self.HEADER_H)
+        self._sz_hdr_muted = QSize(w, self.HEADER_MUTED_H)
+        feat_h = DealCardWidget.STACKED_HEIGHT if w < DealCardWidget.WIDE_MIN_W else DealCardWidget.WIDE_HEIGHT
+        row_h = EarlierDealRowWidget.STACKED_HEIGHT if w < EarlierDealRowWidget.WIDE_MIN_W else EarlierDealRowWidget.WIDE_HEIGHT
+        self._sz_feat = QSize(w, feat_h + self.FEAT_GAP)
+        self._sz_row = QSize(w, row_h + self.ROW_GAP)
+
+    def _content_width(self, option: QStyleOptionViewItem) -> int:
+        w = option.rect.width()
+        if w <= 0:
+            w = self._view._cached_vp_w if self._view._cached_vp_w > 0 else self._view.viewport().width()
+        return max(240, int(w))
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
+        w = self._content_width(option)
+        if w != self._cached_w:
+            self._refresh_size_cache(w)
+        model: _DealsFeedModel = self._view.model()  # type: ignore[assignment]
+        rows = model._rows
+        r = index.row()
+        if r < 0 or r >= len(rows):
+            return QSize(w, 0)
+        entry = rows[r]
+        if entry.kind == "header":
+            return self._sz_hdr_muted if entry.header_muted else self._sz_hdr
+        if entry.kind == "featured":
+            return self._sz_feat
+        return self._sz_row
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:  # noqa: N802
+        entry: _DealRowEntry | None = index.data(Qt.UserRole)
+        if entry is None:
+            return
+        r = option.rect
+        w = float(r.width())
+        if w <= 4.0:
+            return
+
+        if entry.kind == "header":
+            painter.save()
+            painter.setFont(_get_font("Segoe UI", 8, QFont.Bold))
+            col = UI_COLORS["text_muted"] if entry.header_muted else UI_COLORS["text_secondary"]
+            painter.setPen(QColor(col))
+            top_pad = 10.0 if entry.header_muted else 2.0
+            painter.drawText(
+                QRectF(r.x() + 2.0, r.y() + top_pad, w - 4.0, r.height() - top_pad),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                entry.header_text,
+            )
+            painter.restore()
+            return
+
+        deal = entry.deal
+        if deal is None:
+            return
+        model: _DealsFeedModel = self._view.model()  # type: ignore[assignment]
+        selected = deal.lot_key == model._selected_lot_key
+        hovered = index.row() == self._view._hovered_row
+        hover_t = 1.0 if hovered else 0.0
+
+        painter.save()
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        if entry.kind == "featured":
+            card_h = float(r.height() - self.FEAT_GAP)
+            painter.translate(r.x(), r.y())
+            stacked = w < DealCardWidget.WIDE_MIN_W
+            pix = self._pixmap(deal.item_id, 40, entry.palette_cfg["text"])
+            _paint_deal_card(
+                painter,
+                w,
+                card_h,
+                deal=deal,
+                palette_cfg=entry.palette_cfg,
+                cat_short=entry.cat_short,
+                rarity_name=entry.rarity_name,
+                roll_txt=entry.roll_txt,
+                recency_ts=entry.recency_ts,
+                pix=pix,
+                commission_pct=model._commission_pct,
+                snow_enabled=model._snow_enabled,
+                selected=selected,
+                hover_t=hover_t,
+                stacked=stacked,
+                end_time_str=model._end_time_overrides.get(deal.lot_key),
+            )
+        else:
+            row_h = float(r.height() - self.ROW_GAP)
+            painter.translate(r.x(), r.y())
+            stacked = w < EarlierDealRowWidget.WIDE_MIN_W
+            pix = self._pixmap(deal.item_id, 22, entry.palette_cfg["text"])
+            _paint_earlier_deal_row(
+                painter,
+                w,
+                row_h,
+                deal=deal,
+                palette_cfg=entry.palette_cfg,
+                rarity_name=entry.rarity_name,
+                pix=pix,
+                selected=selected,
+                hovered=hovered,
+                hover_t=hover_t,
+                stacked=stacked,
+                end_time_str=model._end_time_overrides.get(deal.lot_key),
+            )
+        painter.restore()
+
+
+class _DealsFeedView(QListView):
+    """Virtualized QListView for deals feed with O(1) hover repaint and responsive relayout."""
+
+    deal_clicked = Signal(object)
+    deal_double_clicked = Signal(object)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hovered_row: int = -1
+        self._last_layout_w: int = -1
+        self._cached_vp_w: int = -1
+        self._relayout_timer = QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.setInterval(40)
+        self._relayout_timer.timeout.connect(self.doItemsLayout)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setLayoutMode(QListView.Batched)
+        self.setBatchSize(40)
+        self.verticalScrollBar().setSingleStep(28)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setStyleSheet("QListView { background: transparent; border: none; outline: none; }")
+        self.viewport().setStyleSheet("background: transparent;")
+
+    def _set_hovered_row(self, row: int) -> None:
+        if row == self._hovered_row:
+            return
+        old = self._hovered_row
+        self._hovered_row = row
+        m = self.model()
+        if m is None:
+            return
+        for r in (old, row):
+            if 0 <= r < m.rowCount():
+                self.update(m.index(r, 0))
+        entry = m.entry_at(row) if hasattr(m, "entry_at") else None  # type: ignore[attr-defined]
+        self.viewport().setCursor(Qt.PointingHandCursor if (entry is not None and entry.deal is not None) else Qt.ArrowCursor)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        idx = self.indexAt(event.position().toPoint())
+        self._set_hovered_row(idx.row() if idx.isValid() else -1)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._set_hovered_row(-1)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            idx = self.indexAt(event.position().toPoint())
+            if idx.isValid():
+                entry = idx.data(Qt.UserRole)
+                if isinstance(entry, _DealRowEntry) and entry.deal is not None:
+                    self.deal_clicked.emit(entry.deal)
+                    return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            idx = self.indexAt(event.position().toPoint())
+            if idx.isValid():
+                entry = idx.data(Qt.UserRole)
+                if isinstance(entry, _DealRowEntry) and entry.deal is not None:
+                    self.deal_double_clicked.emit(entry.deal)
+                    return
+        super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        w = self.viewport().width()
+        self._cached_vp_w = w
+        if w != self._last_layout_w:
+            prev_w = self._last_layout_w
+            self._last_layout_w = w
+            crossed_bp = prev_w <= 0 or (
+                (prev_w < DealCardWidget.WIDE_MIN_W) != (w < DealCardWidget.WIDE_MIN_W)
+                or (prev_w < EarlierDealRowWidget.WIDE_MIN_W) != (w < EarlierDealRowWidget.WIDE_MIN_W)
+            )
+            if crossed_bp:
+                self._relayout_timer.stop()
+                self.doItemsLayout()
+            else:
+                self._relayout_timer.start()
 
 
 class _BaseDealItemWidget(QWidget):
@@ -603,6 +1238,8 @@ class _BaseDealItemWidget(QWidget):
         self.snow_enabled = snow_enabled
         self.selected = selected
         self._hovered = False
+        self._hover_t = 0.0
+        self._hover_anim: QVariantAnimation | None = None
 
         cat = deal.category or (item.category if item is not None else "")
         col = deal.item_color if deal.category else (item.color if item is not None else deal.item_color)
@@ -616,6 +1253,37 @@ class _BaseDealItemWidget(QWidget):
         dt_start = _parse_iso_dt(deal.start_time_iso) if deal.start_time_iso else None
         self._recency_ts = dt_start.timestamp() if dt_start is not None else first_seen_ts
         self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(self._build_deal_tooltip())
+
+    def _build_deal_tooltip(self) -> str:
+        return _build_deal_tooltip_html(self.deal, self.commission_pct)
+
+    def _animate_hover(self, target: float) -> None:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or not self.isVisible():
+            self._hover_t = target
+            self.update()
+            return
+        if self._hover_anim is not None:
+            try:
+                self._hover_anim.stop()
+            except RuntimeError:
+                pass
+        anim = QVariantAnimation(self)
+        anim.setDuration(UI_ANIM_MS["fast"])
+        anim.setStartValue(float(self._hover_t))
+        anim.setEndValue(float(target))
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def _on_val(val: object) -> None:
+            try:
+                self._hover_t = float(val)  # type: ignore[arg-type]
+                self.update()
+            except (TypeError, ValueError):
+                pass
+
+        anim.valueChanged.connect(_on_val)
+        self._hover_anim = anim
+        anim.start(QVariantAnimation.DeleteWhenStopped)
 
     def _pixmap(self, size: int) -> QPixmap:
         pix = self.icon_loader.get_pixmap(self.deal.item_id, size)
@@ -629,11 +1297,11 @@ class _BaseDealItemWidget(QWidget):
 
     def enterEvent(self, _event) -> None:  # noqa: N802
         self._hovered = True
-        self.update()
+        self._animate_hover(1.0)
 
     def leaveEvent(self, _event) -> None:  # noqa: N802
         self._hovered = False
-        self.update()
+        self._animate_hover(0.0)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
@@ -648,7 +1316,7 @@ class DealCardWidget(_BaseDealItemWidget):
     """Featured 'НОВОЕ' deal card painted with QPainter, switching to 2-row stacked layout when narrow."""
 
     WIDE_MIN_W = 880
-    WIDE_HEIGHT = 86
+    WIDE_HEIGHT = 92
     STACKED_HEIGHT = 132
 
     def __init__(self, *args, initial_width: int | None = None, **kwargs) -> None:
@@ -677,325 +1345,26 @@ class DealCardWidget(_BaseDealItemWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-
         w = float(self.width())
         h = float(self.height())
-        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
-
-        border_col = QColor(self.palette_cfg["border"])
-        border_col.setAlpha(215 if (self._hovered or self.selected) else 170)
-
-        grad = QLinearGradient(0, 0, w, 0)
-        glow_col = QColor(self.palette_cfg["glow"])
-        glow_col.setAlpha(210 if self._hovered else 175)
-        grad.setColorAt(0.0, glow_col)
-        grad.setColorAt(0.28, QColor("#0d111b"))
-        grad.setColorAt(1.0, QColor("#0b0e17"))
-
-        p.setPen(QPen(border_col, 1.6 if self.selected else 1.15))
-        p.setBrush(grad)
-        p.drawRoundedRect(rect, 12.0, 12.0)
-
-        # Wavy snow cap along top edge
-        if self.snow_enabled:
-            clip = QPainterPath()
-            clip.addRoundedRect(rect, 12.0, 12.0)
-            p.save()
-            p.setClipPath(clip)
-            snow = QPainterPath()
-            snow.moveTo(0, 0)
-            snow.lineTo(w, 0)
-            snow.lineTo(w, 4.5)
-            step = 55.0
-            x = w
-            toggle = True
-            while x > 0:
-                nx = max(0.0, x - step)
-                mid = (x + nx) * 0.5
-                cy = 8.0 if toggle else 3.2
-                snow.quadTo(mid, cy, nx, 5.2)
-                toggle = not toggle
-                x = nx
-            snow.closeSubpath()
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(241, 245, 249, 225))
-            p.drawPath(snow)
-            p.restore()
-
         stacked = self._stacked or (w < self.WIDE_MIN_W)
-
-        if not stacked:
-            icon_box = QRectF(16.0, (h - 48.0) / 2.0, 48.0, 48.0)
-            right_end = w - 16.0
-            col_profit = QRectF(right_end - 116.0, 14.0, 112.0, h - 28.0)
-            col_disc = QRectF(col_profit.left() - 94.0, 14.0, 86.0, h - 28.0)
-            col_sell = QRectF(col_disc.left() - 130.0, 14.0, 122.0, h - 28.0)
-            col_price = QRectF(col_sell.left() - 112.0, 14.0, 104.0, h - 28.0)
-            id_left = 78.0
-            id_right = max(id_left, col_price.left() - 12.0)
-            y_top = 18.0
-            y_bot = 48.0
-            metric_cols = (
-                (col_price, Qt.AlignRight),
-                (col_sell, Qt.AlignRight),
-                (col_disc, Qt.AlignRight),
-                (col_profit, Qt.AlignRight),
-            )
-        else:
-            icon_box = QRectF(14.0, 13.0, 48.0, 48.0)
-            id_left = 74.0
-            id_right = max(id_left, w - 14.0)
-            y_top = 14.0
-            y_bot = 44.0
-
-            p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
-            p.drawLine(QPointF(14.0, 73.0), QPointF(w - 14.0, 73.0))
-
-            avail_w = max(200.0, w - 28.0)
-            gap = 10.0
-            u_w = avail_w - 3.0 * gap
-            w_price = 0.23 * u_w
-            w_sell = 0.29 * u_w
-            w_disc = 0.21 * u_w
-            w_profit = 0.27 * u_w
-            m_y = 77.0
-            m_h = 50.0
-            x_m = 14.0
-            col_price = QRectF(x_m, m_y, w_price, m_h)
-            x_m += w_price + gap
-            col_sell = QRectF(x_m, m_y, w_sell, m_h)
-            x_m += w_sell + gap
-            col_disc = QRectF(x_m, m_y, w_disc, m_h)
-            x_m += w_disc + gap
-            col_profit = QRectF(x_m, m_y, w_profit, m_h)
-            metric_cols = (
-                (col_price, Qt.AlignLeft),
-                (col_sell, Qt.AlignLeft),
-                (col_disc, Qt.AlignLeft),
-                (col_profit, Qt.AlignRight),
-            )
-
-        # Left 48x48 icon box
-        p.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
-        p.setBrush(QColor(8, 10, 16, 195))
-        p.drawRoundedRect(icon_box, 10.0, 10.0)
-        pix = self._pixmap(40)
-        px_x = icon_box.x() + (48.0 - pix.width()) / 2.0
-        px_y = icon_box.y() + (48.0 - pix.height()) / 2.0
-        p.drawPixmap(QPointF(px_x, px_y), pix)
-
-        id_avail = max(0.0, id_right - id_left)
-
-        # Identity Row 1: pre-measure optional badges and reserve space while preserving min_name_w
-        badges: list[tuple[str, float, str, int]] = []
-        if self.deal.tier[1] > 0:
-            upg_txt = f"+{self.deal.tier[1]}"
-            p.setFont(_get_font("Consolas", 10, QFont.Bold))
-            badges.append(("upg", p.fontMetrics().horizontalAdvance(upg_txt) + 4.0, upg_txt, 1))
-        if self.deal.amount > 1:
-            amt_txt = f"×{self.deal.amount}"
-            p.setFont(_get_font("Consolas", 9, QFont.Bold))
-            badges.append(("amt", p.fontMetrics().horizontalAdvance(amt_txt) + 10.0, amt_txt, 4))
-        if self._roll_txt:
-            p.setFont(_get_font("Consolas", 9, QFont.Bold))
-            badges.append(("roll", p.fontMetrics().horizontalAdvance(self._roll_txt) + 10.0, self._roll_txt, 5))
-        badges.append(("new", 48.0, "НОВОЕ", 2))
-        if self.deal.is_watchlist:
-            badges.append(("star", 16.0, "★", 3))
-
-        min_name_w = min(110.0, id_avail)
-        budget = max(0.0, id_avail - min_name_w)
-        kept_kinds: set[str] = set()
-        used_badge_w = 0.0
-        for kind, bw, _txt, _prio in sorted(badges, key=lambda b: b[3]):
-            need = bw + 6.0
-            if used_badge_w + need <= budget + 0.5:
-                kept_kinds.add(kind)
-                used_badge_w += need
-
-        p.save()
-        p.setClipRect(QRectF(id_left, y_top - 2.0, id_avail, 26.0))
-        x_cur = id_left
-        name_font = _get_font("Segoe UI", 12, QFont.Bold)
-        p.setFont(name_font)
-        fm_name = p.fontMetrics()
-        max_name_w = max(0.0, id_avail - used_badge_w - 6.0)
-        name_txt = fm_name.elidedText(self.deal.item_name, Qt.ElideRight, int(max_name_w))
-        name_w = fm_name.horizontalAdvance(name_txt)
-        p.setPen(QColor("#f8fafc"))
-        p.drawText(QRectF(x_cur, y_top, name_w + 4.0, 22.0), Qt.AlignLeft | Qt.AlignVCenter, name_txt)
-        x_cur += name_w + 8.0
-
-        for kind, bw, txt, _prio in badges:
-            if kind not in kept_kinds or x_cur + bw > id_right:
-                continue
-            if kind == "upg":
-                p.setFont(_get_font("Consolas", 10, QFont.Bold))
-                p.setPen(QColor("#4ade80"))
-                p.drawText(QRectF(x_cur, y_top + 1, bw, 20), Qt.AlignLeft | Qt.AlignVCenter, txt)
-                x_cur += bw + 4.0
-            elif kind == "amt":
-                p.setFont(_get_font("Consolas", 9, QFont.Bold))
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(255, 255, 255, 22))
-                p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 4, 4)
-                p.setPen(QColor("#cbd5e1"))
-                p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
-                x_cur += bw + 6.0
-            elif kind == "roll":
-                p.setFont(_get_font("Consolas", 9, QFont.Bold))
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(255, 255, 255, 20))
-                p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 4, 4)
-                p.setPen(QColor("#cbd5e1"))
-                p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
-                x_cur += bw + 6.0
-            elif kind == "new":
-                p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
-                p.setPen(QPen(QColor(250, 204, 21, 95), 1))
-                p.setBrush(QColor(250, 204, 21, 35))
-                p.drawRoundedRect(QRectF(x_cur, y_top + 2, bw, 18), 4, 4)
-                p.setPen(QColor("#facc15"))
-                p.drawText(QRectF(x_cur, y_top + 2, bw, 18), Qt.AlignCenter, txt)
-                x_cur += bw + 6.0
-            elif kind == "star":
-                p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
-                p.setPen(QColor("#f5b82e"))
-                p.drawText(QRectF(x_cur, y_top + 1, bw, 20), Qt.AlignCenter, txt)
-                x_cur += bw + 4.0
-
-        # Time meta right-aligned inside identity column only when it fits cleanly
-        age_secs = max(0, int(time.time() - self._recency_ts))
-        age_str = "только что" if age_secs < 60 else (f"{age_secs // 60} мин" if age_secs < 3600 else f"{age_secs // 3600} ч")
-        time_txt = f"{age_str} · ещё {self.deal.end_time_str}"
-        p.setFont(_get_font("Segoe UI", 9))
-        p.setPen(QColor("#7c879e"))
-        time_w = p.fontMetrics().horizontalAdvance(time_txt)
-        if id_right - x_cur >= time_w + 12.0:
-            p.drawText(QRectF(x_cur, y_top + 1, id_right - x_cur, 20), Qt.AlignRight | Qt.AlignVCenter, time_txt)
-        p.restore()
-
-        # Identity Row 2: • CAT | Rarity | Reliability Ring | Sales + OB count
-        p.save()
-        p.setClipRect(QRectF(id_left, y_bot - 2.0, id_avail, 24.0))
-        x2 = id_left
-        p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
-        cat_txt = f"• {self.cat_short}"
-        cw = p.fontMetrics().horizontalAdvance(cat_txt) + 12.0
-        if x2 + cw <= id_right:
-            p.setPen(QPen(QColor(139, 92, 246, 85), 1))
-            p.setBrush(QColor(139, 92, 246, 40))
-            p.drawRoundedRect(QRectF(x2, y_bot, cw, 20), 5, 5)
-            p.setPen(QColor("#c4b5fd"))
-            p.drawText(QRectF(x2, y_bot, cw, 20), Qt.AlignCenter, cat_txt)
-            x2 += cw + 6.0
-
-        # Rarity pill
-        rw = p.fontMetrics().horizontalAdvance(self.rarity_name) + 14.0
-        if x2 + rw <= id_right:
-            r_col = QColor(self.palette_cfg["text"])
-            r_bg = QColor(r_col)
-            r_bg.setAlpha(45)
-            r_bd = QColor(r_col)
-            r_bd.setAlpha(130)
-            p.setPen(QPen(r_bd, 1))
-            p.setBrush(r_bg)
-            p.drawRoundedRect(QRectF(x2, y_bot, rw, 20), 5, 5)
-            p.setPen(r_col)
-            p.drawText(QRectF(x2, y_bot, rw, 20), Qt.AlignCenter, self.rarity_name)
-            x2 += rw + 6.0
-
-        # Reliability pill with circular ring
-        score = int(self.deal.reliability_score)
-        rel_col = QColor("#4ade80" if score >= 70 else ("#fbbf24" if score >= 40 else "#f87171"))
-        rel_txt = f"{score} {self.deal.reliability_label}"
-        rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 28.0
-        if x2 + rel_w <= id_right:
-            rel_bg = QColor(rel_col)
-            rel_bg.setAlpha(30)
-            rel_bd = QColor(rel_col)
-            rel_bd.setAlpha(90)
-            p.setPen(QPen(rel_bd, 1))
-            p.setBrush(rel_bg)
-            p.drawRoundedRect(QRectF(x2, y_bot, rel_w, 20), 5, 5)
-
-            ring_rect = QRectF(x2 + 6, y_bot + 4, 12, 12)
-            p.setPen(QPen(QColor(255, 255, 255, 38), 2.0))
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(ring_rect)
-            p.setPen(QPen(rel_col, 2.0, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(ring_rect, 90 * 16, -int((score / 100.0) * 360 * 16))
-
-            p.setPen(rel_col)
-            p.drawText(QRectF(x2 + 21, y_bot, rel_w - 24, 20), Qt.AlignLeft | Qt.AlignVCenter, rel_txt)
-            x2 += rel_w + 8.0
-
-        # Sales & order book text
-        s72 = self.deal.sales_72h if self.deal.sales_72h is not None else self.deal.sales_24h
-        ob_c = self.deal.order_book_count
-        if s72 is not None:
-            s_str = f"{s72} продаж за 3 дня" + (f" · в стакане {ob_c}" if ob_c else "")
-        elif ob_c:
-            s_str = f"в стакане {ob_c}"
-        else:
-            s_str = "нет истории"
-        p.setFont(_get_font("Segoe UI", 9))
-        p.setPen(QColor("#f59e0b" if (s72 is not None and s72 <= 2) else "#7c879e"))
-        if id_right - x2 >= 50.0:
-            s_elided = p.fontMetrics().elidedText(s_str, Qt.ElideRight, int(id_right - x2))
-            p.drawText(QRectF(x2, y_bot, id_right - x2, 20), Qt.AlignLeft | Qt.AlignVCenter, s_elided)
-        p.restore()
-
-        # Metric Columns
-        lbl_font = _get_font("Segoe UI", 8, QFont.Bold)
-        sub_font = _get_font("Consolas", 8)
-
-        def draw_metric(rect_m: QRectF, align_h: Qt.AlignmentFlag, lbl: str, val: str, val_col: str, sub: str = "") -> None:
-            p.save()
-            p.setClipRect(rect_m)
-            p.setFont(lbl_font)
-            p.setPen(QColor("#545f76"))
-            p.drawText(QRectF(rect_m.x(), rect_m.y(), rect_m.width(), 14), align_h | Qt.AlignVCenter, lbl)
-
-            val_f = _get_font("Consolas", 12, QFont.Bold)
-            p.setFont(val_f)
-            if p.fontMetrics().horizontalAdvance(val) > rect_m.width():
-                val_f = _get_font("Consolas", 10, QFont.Bold)
-                p.setFont(val_f)
-                if p.fontMetrics().horizontalAdvance(val) > rect_m.width():
-                    val_f = _get_font("Consolas", 9, QFont.Bold)
-                    p.setFont(val_f)
-            p.setPen(QColor(val_col))
-            p.drawText(QRectF(rect_m.x(), rect_m.y() + 15, rect_m.width(), 21), align_h | Qt.AlignVCenter, val)
-            if sub:
-                p.setFont(sub_font)
-                p.setPen(QColor("#7c879e"))
-                sub_el = p.fontMetrics().elidedText(sub, Qt.ElideRight, int(rect_m.width()))
-                p.drawText(QRectF(rect_m.x(), rect_m.y() + 37, rect_m.width(), 13), align_h | Qt.AlignVCenter, sub_el)
-            p.restore()
-
-        buy_sub = f"выкуп {format_compact_price(self.deal.buyout_price)}" if self.deal.amount > 1 else ""
-        draw_metric(metric_cols[0][0], metric_cols[0][1], "ЦЕНА/ШТ", fmt_rub(self.deal.unit_buyout), "#f8fafc", buy_sub)
-
-        net_sell = self.deal.market_unit * (1.0 - self.commission_pct / 100.0)
-        draw_metric(metric_cols[1][0], metric_cols[1][1], "ВЫСТАВИТЬ", f"→ {fmt_rub(self.deal.market_unit)}", "#f8fafc", f"чист. {format_compact_price(net_sell)}")
-
-        disc = max(0.0, float(self.deal.discount_pct))
-        draw_metric(metric_cols[2][0], metric_cols[2][1], "СКИДКА", f"-{disc:.1f}%", "#fbbf24")
-        # 10-segment discount bar
-        segs_on = max(1, min(10, round(disc / 3.0)))
-        bar_w = 10 * 7 - 2
-        bar_x = col_disc.left() if metric_cols[2][1] == Qt.AlignLeft else (col_disc.right() - bar_w)
-        bar_y = col_disc.y() + 40
-        p.save()
-        p.setClipRect(col_disc)
-        p.setPen(Qt.NoPen)
-        for i in range(10):
-            p.setBrush(QColor("#f59e0b" if i < segs_on else "#1f2738"))
-            p.drawRoundedRect(QRectF(bar_x + i * 7, bar_y, 5, 5), 1, 1)
-        p.restore()
-
-        draw_metric(metric_cols[3][0], metric_cols[3][1], "ПРИБЫЛЬ", f"+{fmt_rub(self.deal.profit_total)}", "#4ade80", f"ROI {self.deal.profit_pct:.1f}%")
+        _paint_deal_card(
+            p,
+            w,
+            h,
+            deal=self.deal,
+            palette_cfg=self.palette_cfg,
+            cat_short=self.cat_short,
+            rarity_name=self.rarity_name,
+            roll_txt=self._roll_txt,
+            recency_ts=self._recency_ts,
+            pix=self._pixmap(40),
+            commission_pct=self.commission_pct,
+            snow_enabled=self.snow_enabled,
+            selected=self.selected,
+            hover_t=self._hover_t,
+            stacked=stacked,
+        )
         p.end()
 
 
@@ -1032,156 +1401,22 @@ class EarlierDealRowWidget(_BaseDealItemWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-
         w = float(self.width())
         h = float(self.height())
-        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
-
-        grad = QLinearGradient(0, 0, w, 0)
-        glow_col = QColor(self.palette_cfg["glow"])
-        glow_col.setAlpha(150 if self._hovered else 115)
-        grad.setColorAt(0.0, glow_col)
-        grad.setColorAt(0.18, QColor("#0b0e17"))
-        grad.setColorAt(1.0, QColor("#0a0d15"))
-
-        p.setPen(QPen(QColor("#25304a" if self._hovered else "#161d2d"), 1.0))
-        p.setBrush(grad)
-        p.drawRoundedRect(rect, 8.0, 8.0)
-
-        # Left 3px colored accent strip
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(self.palette_cfg["border"]))
-        p.drawRoundedRect(QRectF(1.0, 4.0, 3.0, h - 8.0), 1.5, 1.5)
-
         stacked = self._stacked or (w < self.WIDE_MIN_W)
-        pix = self._pixmap(22)
-
-        if not stacked:
-            p.drawPixmap(QPointF(14.0, (h - pix.height()) / 2.0), pix)
-            r_end = w - 10.0
-            r_time = QRectF(r_end - 76.0, 0, 72.0, h)
-            r_prof = QRectF(r_time.left() - 80.0, 0, 76.0, h)
-            r_disc = QRectF(r_prof.left() - 66.0, 0, 62.0, h)
-            r_sell = QRectF(r_disc.left() - 82.0, 0, 78.0, h)
-            r_price = QRectF(r_sell.left() - 78.0, 0, 74.0, h)
-            id_left = 46.0
-            id_right = max(id_left, r_price.left() - 8.0)
-            id_y = 0.0
-            id_h = h
-            pill_y = 11.0
-            m_align = Qt.AlignRight
-        else:
-            p.drawPixmap(QPointF(14.0, 8.0), pix)
-            id_left = 44.0
-            id_right = max(id_left, w - 14.0)
-            id_y = 4.0
-            id_h = 30.0
-            pill_y = 9.0
-
-            p.setPen(QPen(QColor(255, 255, 255, 12), 1.0))
-            p.drawLine(QPointF(14.0, 36.0), QPointF(w - 14.0, 36.0))
-
-            avail_w = max(200.0, w - 26.0)
-            gap = 6.0
-            u_w = avail_w - 4.0 * gap
-            w_p = 0.21 * u_w
-            w_s = 0.23 * u_w
-            w_d = 0.16 * u_w
-            w_pr = 0.22 * u_w
-            w_t = 0.18 * u_w
-            my = 38.0
-            mh = 26.0
-            xm = 14.0
-            r_price = QRectF(xm, my, w_p, mh)
-            xm += w_p + gap
-            r_sell = QRectF(xm, my, w_s, mh)
-            xm += w_s + gap
-            r_disc = QRectF(xm, my, w_d, mh)
-            xm += w_d + gap
-            r_prof = QRectF(xm, my, w_pr, mh)
-            xm += w_pr + gap
-            r_time = QRectF(xm, my, w_t, mh)
-            m_align = Qt.AlignLeft
-
-        id_avail = max(0.0, id_right - id_left)
-        p.save()
-        p.setClipRect(QRectF(id_left, id_y, id_avail, id_h))
-        x = id_left
-
-        # Reserve space for +N if present while keeping at least min_name_w for name
-        upg_w = 0.0
-        ut = ""
-        if self.deal.tier[1] > 0:
-            ut = f"+{self.deal.tier[1]}"
-            p.setFont(_get_font("Consolas", 9, QFont.Bold))
-            upg_w = p.fontMetrics().horizontalAdvance(ut) + 8.0
-
-        p.setFont(_get_font("Segoe UI", 10, QFont.Bold))
-        fm_n = p.fontMetrics()
-        min_name_w = min(110.0, id_avail)
-        max_name_w = max(min_name_w, id_avail - upg_w - 6.0)
-        name_txt = fm_n.elidedText(self.deal.item_name, Qt.ElideRight, int(min(190.0, max_name_w)))
-        nw = fm_n.horizontalAdvance(name_txt)
-        p.setPen(QColor("#eef2f9"))
-        p.drawText(QRectF(x, id_y, nw + 4.0, id_h), Qt.AlignLeft | Qt.AlignVCenter, name_txt)
-        x += nw + 8.0
-
-        if ut and x + upg_w <= id_right:
-            p.setFont(_get_font("Consolas", 9, QFont.Bold))
-            p.setPen(QColor("#4ade80"))
-            p.drawText(QRectF(x, id_y, upg_w, id_h), Qt.AlignLeft | Qt.AlignVCenter, ut)
-            x += upg_w
-
-        # Rarity pill
-        p.setFont(_get_font("Segoe UI", 8, QFont.Bold))
-        rw = p.fontMetrics().horizontalAdvance(self.rarity_name) + 12.0
-        if x + rw <= id_right:
-            r_col = QColor(self.palette_cfg["text"])
-            r_bg = QColor(r_col)
-            r_bg.setAlpha(40)
-            p.setPen(QPen(r_col, 0.8))
-            p.setBrush(r_bg)
-            p.drawRoundedRect(QRectF(x, pill_y, rw, 20), 4, 4)
-            p.drawText(QRectF(x, pill_y, rw, 20), Qt.AlignCenter, self.rarity_name)
-            x += rw + 6.0
-
-        # Reliability pill
-        sc = int(self.deal.reliability_score)
-        rel_col = QColor("#4ade80" if sc >= 70 else ("#fbbf24" if sc >= 40 else "#f87171"))
-        rel_txt = f"{sc} {self.deal.reliability_label}"
-        rel_w = p.fontMetrics().horizontalAdvance(rel_txt) + 14.0
-        if x + rel_w <= id_right:
-            rel_bg = QColor(rel_col)
-            rel_bg.setAlpha(28)
-            p.setPen(QPen(rel_col, 0.8))
-            p.setBrush(rel_bg)
-            p.drawRoundedRect(QRectF(x, pill_y, rel_w, 20), 4, 4)
-            p.drawText(QRectF(x, pill_y, rel_w, 20), Qt.AlignCenter, rel_txt)
-            x += rel_w + 8.0
-
-        s72 = self.deal.sales_72h if self.deal.sales_72h is not None else self.deal.sales_24h
-        if s72 is not None and id_right - x >= 60.0:
-            p.setFont(_get_font("Segoe UI", 9))
-            p.setPen(QColor("#7c879e"))
-            p.drawText(QRectF(x, id_y, id_right - x, id_h), Qt.AlignLeft | Qt.AlignVCenter, f"{s72} продаж")
-        p.restore()
-
-        def _draw_cell(rect_c: QRectF, align_c: Qt.AlignmentFlag, txt: str, col: str, font: QFont) -> None:
-            p.save()
-            p.setClipRect(rect_c)
-            p.setFont(font)
-            p.setPen(QColor(col))
-            p.drawText(rect_c, align_c | Qt.AlignVCenter, txt)
-            p.restore()
-
-        f_mono = _get_font("Consolas", 9)
-        f_mono_b = _get_font("Consolas", 9, QFont.Bold)
-        f_ui = _get_font("Segoe UI", 9)
-        _draw_cell(r_price, m_align, format_compact_price(self.deal.unit_buyout), "#cbd5e1", f_mono)
-        _draw_cell(r_sell, m_align, f"→ {format_compact_price(self.deal.market_unit)}", "#94a3b8", f_mono)
-        _draw_cell(r_disc, m_align, f"-{max(0.0, self.deal.discount_pct):.1f}%", "#fbbf24", f_mono_b)
-        _draw_cell(r_prof, m_align, f"+{format_compact_price(self.deal.profit_total)}", "#4ade80", f_mono_b)
-        _draw_cell(r_time, Qt.AlignRight, f"ещё {self.deal.end_time_str}", "#7c879e", f_ui)
+        _paint_earlier_deal_row(
+            p,
+            w,
+            h,
+            deal=self.deal,
+            palette_cfg=self.palette_cfg,
+            rarity_name=self.rarity_name,
+            pix=self._pixmap(22),
+            selected=self.selected,
+            hovered=self._hovered,
+            hover_t=self._hover_t,
+            stacked=stacked,
+        )
         p.end()
 
 
@@ -1192,39 +1427,54 @@ class QtApiSettingsDialog(QDialog):
 
     def __init__(self, parent: QWidget, config: MonitorConfig, api: StalzoneApiClient, on_save) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Настройки EXBO API")
-        self.setFixedWidth(480)
+        self.setWindowTitle("Подключение к EXBO API")
+        self.setFixedWidth(520)
         _apply_dark_titlebar(self)
         self.config_obj = config
         self.api = api
         self.on_save = on_save
 
         lay = QVBoxLayout(self)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
 
-        info = QLabel(
-            "Demo API работает сразу без ключей (синтетические тестовые данные).\n"
-            "Для живого аукциона получите Client ID и Client Secret через бота EXBO (/newapp):"
+        banner = InfoBanner(
+            "Режим DEMO работает сразу без ключей (на тестовых данных).\n"
+            "Для реального аукциона получите Client ID и Client Secret через бота EXBO (/newapp) и вставьте их ниже.",
+            kind="info",
+            title="Как подключить реальный аукцион",
+            dismissible=False,
         )
-        info.setWordWrap(True)
-        lay.addWidget(info)
+        lay.addWidget(banner)
 
         links = QHBoxLayout()
+        links.setSpacing(14)
         for text, url in (
             ("Telegram-бот @stalzone_api_bot ↗", "https://t.me/stalzone_api_bot"),
             ("Документация eapi.stalzone.net ↗", "https://eapi.stalzone.net"),
         ):
-            lbl = QLabel(f"<a href='{url}' style='color:#60a5fa;text-decoration:none;'>{text}</a>")
+            lbl = QLabel(f"<a href='{url}' style='color:{UI_COLORS['copper_soft']};text-decoration:none;font-weight:600;'>{text}</a>")
             lbl.setOpenExternalLinks(True)
             links.addWidget(lbl)
         links.addStretch(1)
         lay.addLayout(links)
 
+        card = QFrame()
+        card.setObjectName("panelFrame")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(14, 12, 14, 12)
+        c_lay.setSpacing(10)
+
         grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
         self._cid = QLineEdit(config.client_id)
+        self._cid.setPlaceholderText("Например: 1234")
         self._csec = QLineEdit(config.client_secret)
+        self._csec.setPlaceholderText("Секретный ключ приложения EXBO")
         self._csec.setEchoMode(QLineEdit.Password)
         self._tok = QLineEdit(config.bearer_token)
+        self._tok.setPlaceholderText("Опционально — если используете готовый токен")
         self._tok.setEchoMode(QLineEdit.Password)
 
         grid.addWidget(QLabel("Client ID:"), 0, 0)
@@ -1233,23 +1483,37 @@ class QtApiSettingsDialog(QDialog):
         grid.addWidget(self._csec, 1, 1)
         grid.addWidget(QLabel("Bearer Token:"), 2, 0)
         grid.addWidget(self._tok, 2, 1)
-        lay.addLayout(grid)
+        c_lay.addLayout(grid)
+
+        show_chk = QCheckBox("Показать введённые ключи")
+        show_chk.toggled.connect(
+            lambda checked: (
+                self._csec.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password),
+                self._tok.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password),
+            )
+        )
+        c_lay.addWidget(show_chk)
+        lay.addWidget(card)
 
         self._status = QLabel("")
+        self._status.setWordWrap(True)
         lay.addWidget(self._status)
 
         btns = QHBoxLayout()
-        self._test_btn = QPushButton("Проверить подключение")
+        self._test_btn = QPushButton("🔌 Проверить подключение")
+        self._test_btn.setCursor(Qt.PointingHandCursor)
         self._test_btn.clicked.connect(self._test_conn)
         btns.addWidget(self._test_btn)
         btns.addStretch(1)
 
-        save_btn = QPushButton("Сохранить")
+        save_btn = QPushButton("✓ Сохранить")
         save_btn.setObjectName("accentBtn")
+        save_btn.setCursor(Qt.PointingHandCursor)
         save_btn.clicked.connect(self._save)
         btns.addWidget(save_btn)
 
         cancel_btn = QPushButton("Отмена")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
         btns.addWidget(cancel_btn)
         lay.addLayout(btns)
@@ -1269,7 +1533,10 @@ class QtApiSettingsDialog(QDialog):
                 ok, msg = tmp.test_connection(region)
             finally:
                 tmp.close()
-            self._test_done.emit(ok, msg)
+            try:
+                self._test_done.emit(ok, msg)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_w, daemon=True).start()
 
@@ -1330,20 +1597,20 @@ class QtUpdateDialog(QDialog):
         ver.setStyleSheet("font-weight: 700; font-size: 13px;")
         top_r.addWidget(ver)
         top_r.addStretch(1)
-        gh = QLabel(f"<a href='{GITHUB_RELEASES_PAGE}' style='color:#60a5fa;text-decoration:none;'>GitHub Releases ↗</a>")
+        gh = QLabel(f"<a href='{GITHUB_RELEASES_PAGE}' style='color:{UI_COLORS['copper_soft']};text-decoration:none;'>GitHub Releases ↗</a>")
         gh.setOpenExternalLinks(True)
         top_r.addWidget(gh)
         c_lay.addLayout(top_r)
 
         self._latest_lbl = QLabel("Последняя на GitHub: не проверялось")
-        self._latest_lbl.setStyleSheet("color: #7c879e;")
+        self._latest_lbl.setStyleSheet(f"color: {UI_COLORS['text_muted']};")
         c_lay.addWidget(self._latest_lbl)
 
         self._status_lbl = QLabel("Нажмите «Проверить обновления» для поиска новой версии на GitHub.")
-        self._status_lbl.setStyleSheet("color: #7c879e;")
+        self._status_lbl.setStyleSheet(f"color: {UI_COLORS['text_muted']};")
         c_lay.addWidget(self._status_lbl)
 
-        self._progress = QProgressBar()
+        self._progress = AnimatedProgressBar()
         self._progress.setRange(0, 100)
         c_lay.addWidget(self._progress)
         lay.addWidget(card)
@@ -1371,14 +1638,14 @@ class QtUpdateDialog(QDialog):
         cl_hdr.addWidget(cl_t)
         cl_hdr.addStretch(1)
         self._cl_src = QLabel("Локальный")
-        self._cl_src.setStyleSheet("color: #7c879e;")
+        self._cl_src.setStyleSheet(f"color: {UI_COLORS['text_muted']};")
         cl_hdr.addWidget(self._cl_src)
         lay.addLayout(cl_hdr)
 
         self._cl_box = QTextEdit()
         self._cl_box.setReadOnly(True)
         self._cl_box.setPlainText(load_local_changelog())
-        self._cl_box.setStyleSheet("background: #080a10; border: 1px solid #181f30; font-family: Consolas; font-size: 11px;")
+        self._cl_box.setStyleSheet(f"background: {UI_COLORS['bg_input']}; border: 1px solid {UI_COLORS['border']}; border-radius: 8px; font-family: Consolas; font-size: 11px;")
         lay.addWidget(self._cl_box, 1)
 
         self._check_done.connect(self._on_check_done)
@@ -1425,11 +1692,20 @@ class QtUpdateDialog(QDialog):
         self._status_lbl.setText("Проверка обновлений на GitHub...")
 
         def _w() -> None:
+            if self._cancel_event.is_set():
+                return
             try:
                 res = check_for_updates(APP_VERSION)
-                self._check_done.emit(res, None)
+                if not self._cancel_event.is_set():
+                    self._check_done.emit(res, None)
+            except RuntimeError:
+                pass
             except Exception as exc:
-                self._check_done.emit(None, str(exc))
+                try:
+                    if not self._cancel_event.is_set():
+                        self._check_done.emit(None, str(exc))
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_w, daemon=True).start()
 
@@ -1465,18 +1741,33 @@ class QtUpdateDialog(QDialog):
         self._status_lbl.setStyleSheet("color: #facc15;")
         self._status_lbl.setText("Подключение к GitHub для скачивания...")
 
+        def _emit_progress(d: int, t: int) -> None:
+            if self._cancel_event.is_set():
+                return
+            try:
+                self._dl_progress.emit(d, t)
+            except RuntimeError:
+                pass
+
         def _w() -> None:
             try:
                 saved = download_release_asset(
                     latest.asset_url,  # type: ignore[arg-type]
                     dest,
                     expected_size=latest.asset_size,
-                    on_progress=lambda d, t: self._dl_progress.emit(d, t),
+                    on_progress=_emit_progress,
                     cancel_event=self._cancel_event,
                 )
-                self._dl_done.emit(saved, None)
+                if not self._cancel_event.is_set():
+                    self._dl_done.emit(saved, None)
+            except RuntimeError:
+                pass
             except Exception as exc:
-                self._dl_done.emit(None, str(exc))
+                try:
+                    if not self._cancel_event.is_set():
+                        self._dl_done.emit(None, str(exc))
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_w, daemon=True).start()
 
@@ -1527,6 +1818,28 @@ class QtUpdateDialog(QDialog):
         super().closeEvent(event)
 
 
+class _LazyCatItemNodes(dict):
+    """Dict of materialized QTreeWidgetItems that lazily populates on explicit indexing."""
+
+    def __init__(self, win: "QtMonitorWindow") -> None:
+        super().__init__()
+        self._win = win
+
+    def _materialize_for_item(self, item_id: str) -> None:
+        win = self._win
+        for (cat_key, sub_key), pending in list(win._cat_pending_items.items()):
+            if any(it.item_id == item_id for it in pending):
+                node = win._cat_nodes.get(cat_key) if sub_key == "" else win._cat_sub_nodes.get((cat_key, sub_key))
+                if node is not None:
+                    win._materialize_node_items(node, cat_key, sub_key)
+                return
+
+    def __getitem__(self, item_id: str) -> QTreeWidgetItem:
+        if not super().__contains__(item_id):
+            self._materialize_for_item(item_id)
+        return super().__getitem__(item_id)
+
+
 class QtMonitorWindow(QMainWindow):
     """Native PySide6 main window for STALZONE Auction Monitor."""
 
@@ -1573,6 +1886,7 @@ class QtMonitorWindow(QMainWindow):
         self.deals: list[DealResult] = []
         self._visible_deals: list[DealResult] = []
         self._first_seen_ts: dict[str, float] = {}
+        self._deal_end_time_overrides: dict[str, str] = {}
         self._deal_widgets: list[_BaseDealItemWidget] = []
 
         self._sort_col = "newest"
@@ -1595,7 +1909,11 @@ class QtMonitorWindow(QMainWindow):
 
         self._cat_nodes: dict[str, QTreeWidgetItem] = {}
         self._cat_sub_nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
-        self._cat_item_nodes: dict[str, QTreeWidgetItem] = {}
+        self._cat_item_nodes: dict[str, QTreeWidgetItem] = _LazyCatItemNodes(self)
+        self._cat_pending_items: dict[tuple[str, str], list[ItemInfo]] = {}
+        self._cat_checked_by_cat: dict[str, set[str]] = {}
+        self._cat_all_ids_by_cat: dict[str, list[str]] = {}
+        self._cat_total_items_count = 0
         self._updating_cat_tree = False
         self._last_cat_tree_sig: tuple[str, ...] | None = None
         self._cat_filter_active = False
@@ -1603,8 +1921,12 @@ class QtMonitorWindow(QMainWindow):
         self._quality_actions: dict[int, QAction] = {}
         self._search_results: list[ItemInfo] = []
         self._watchlist_ids: list[str] = []
+        self._nav_compact = False
+        self._start_stopping = False
         self._last_cat_refresh_mono = 0.0
         self._cat_refresh_pending = False
+        self._cat_tree_dirty = False
+        self._market_cat_dirty = False
         self._deals_render_dirty = False
         self._has_been_shown = False
         self._last_deals_render_mono = 0.0
@@ -1627,6 +1949,12 @@ class QtMonitorWindow(QMainWindow):
         self._wl_search_timer.setInterval(100)
         self._wl_search_timer.timeout.connect(self._refresh_search_results)
 
+        self._save_config_timer = QTimer(self)
+        self._save_config_timer.setSingleShot(True)
+        self._save_config_timer.setInterval(350)
+        self._save_config_timer.timeout.connect(self._flush_config_save)
+        self._pending_save_credentials = False
+
         self.setWindowTitle(f"STALZONE Auction Monitor v{APP_VERSION}")
         icon_path = resolve_app_icon_path()
         if icon_path is not None:
@@ -1643,6 +1971,7 @@ class QtMonitorWindow(QMainWindow):
         self._snow.setGeometry(self._central.rect())
 
         self._sync_ui_from_config()
+        self._refresh_deals_category_options()
         self._refresh_watchlist_box()
         self._bind_shortcuts()
 
@@ -1681,9 +2010,9 @@ class QtMonitorWindow(QMainWindow):
         if not self.monitor.is_running:
             target = 500
         elif self._is_window_hidden_or_minimized() or not self.isActiveWindow():
-            target = 300
+            target = 400
         else:
-            target = 100
+            target = 220
         if self._poll_timer.interval() != target:
             self._poll_timer.setInterval(target)
 
@@ -1700,8 +2029,34 @@ class QtMonitorWindow(QMainWindow):
                 self._deals_render_dirty = False
                 self._render_deals()
 
+    def _sync_start_btn_text(self) -> None:
+        if not hasattr(self, "_start_btn"):
+            return
+        if self._start_stopping:
+            self._start_btn.setText("Остановка..." if not self._nav_compact else "Стоп...")
+        elif self.monitor.is_running:
+            self._start_btn.setText("⏹ Стоп" if self._nav_compact else "⏹ Остановить")
+        else:
+            self._start_btn.setText("▶ Старт" if self._nav_compact else "▶ Запустить скан")
+
+    def _update_navbar_responsive(self, width: int) -> None:
+        if not hasattr(self, "_start_btn"):
+            return
+        want_compact = width < 1260
+        want_ultra = width < 1040
+        if want_compact != self._nav_compact or getattr(self, "_nav_ultra", None) != want_ultra:
+            self._nav_compact = want_compact
+            self._nav_ultra = want_ultra
+            self._sync_start_btn_text()
+            self._drawer_btn.setText("📂 Кат." if want_ultra else ("📂 Кат. и ★" if want_compact else "📂 Категории"))
+            self._params_btn.setText("⚙" if want_ultra else ("⚙ Опции" if want_compact else "⚙ Настройки"))
+            self._api_btn.setText("API" if want_ultra else "🔑 API")
+            if hasattr(self, "_header_metrics_wrap"):
+                self._header_metrics_wrap.setVisible(not want_ultra)
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._update_navbar_responsive(self.width())
         if hasattr(self, "_snow") and hasattr(self, "_central"):
             self._snow.setGeometry(self._central.rect())
 
@@ -1726,121 +2081,406 @@ class QtMonitorWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         self._central = QWidget()
+        self._central.setObjectName("centralRoot")
+        self._central.setStyleSheet(f"QWidget#centralRoot {{ background-color: {UI_COLORS['bg_rail']}; }}")
         self.setCentralWidget(self._central)
-        root = QVBoxLayout(self._central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        shell_root = QHBoxLayout(self._central)
+        shell_root.setContentsMargins(0, 0, 10, 10)
+        shell_root.setSpacing(0)
 
-        # 1. Navbar
-        nav = QFrame()
-        nav.setObjectName("navbar")
-        nav.setFixedHeight(44)
-        nl = QHBoxLayout(nav)
-        nl.setContentsMargins(12, 0, 12, 0)
-        nl.setSpacing(6)
+        # 1. Slim Icon-First Left Dock Rail (76px — frees +130px for workspace data)
+        sidebar = QFrame()
+        sidebar.setObjectName("dockRail")
+        sidebar.setFixedWidth(76)
+        sb = QVBoxLayout(sidebar)
+        sb.setContentsMargins(8, 12, 8, 2)
+        sb.setSpacing(6)
+        sb.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
 
-        brand = QLabel("STALZONE")
-        brand.setStyleSheet("font-weight: 800; font-size: 13px; letter-spacing: 1px; color: #f8fafc;")
-        nl.addWidget(brand)
-        nl.addSpacing(6)
+        # Brand Squircle Emblem
+        brand_emblem = QLabel("✦")
+        brand_emblem.setAlignment(Qt.AlignCenter)
+        brand_emblem.setFixedSize(40, 40)
+        brand_emblem.setStyleSheet(
+            f"background-color: {UI_COLORS['copper_bg']};"
+            f"border: 1px solid {UI_COLORS['copper_border']};"
+            f"border-radius: 12px;"
+            f"color: {UI_COLORS['copper_soft']};"
+            f"font-size: 17px; font-weight: 800;"
+        )
+        brand_emblem.setToolTip(
+            format_rich_tooltip(
+                f"STALZONE Auction Monitor v{APP_VERSION}",
+                "Десктопный терминал для поиска выгодных лотов, анализа рынка и расчёта сборок STALCRAFT.",
+            )
+        )
+        sb.addWidget(brand_emblem, 0, Qt.AlignHCenter)
+        sb.addSpacing(10)
 
-        self._tab_monitor = QPushButton("⚡ Монитор")
-        self._tab_monitor.setObjectName("navTab")
-        self._tab_monitor.setCheckable(True)
-        self._tab_monitor.setChecked(True)
-        self._tab_monitor.clicked.connect(lambda: self.switch_page("monitor"))
-        nl.addWidget(self._tab_monitor)
+        def _make_dock_tab(icon: str, label: str, tip_title: str, tip_body: str, page_key: str, *, checked: bool = False) -> QPushButton:
+            btn = QPushButton(f"{icon}\n{label}")
+            btn.setObjectName("dockTab")
+            btn.setCheckable(True)
+            btn.setChecked(checked)
+            btn.setFixedSize(60, 52)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(format_rich_tooltip(tip_title, tip_body))
+            btn.clicked.connect(lambda _c=False, pk=page_key: self.switch_page(pk))
+            return btn
 
-        self._tab_market = QPushButton("📈 Рынок и история")
-        self._tab_market.setObjectName("navTab")
-        self._tab_market.setCheckable(True)
-        self._tab_market.clicked.connect(lambda: self.switch_page("market"))
-        nl.addWidget(self._tab_market)
+        self._tab_monitor = _make_dock_tab(
+            "⚡", "Сканер",
+            "Сканер выгодных лотов (Ctrl+1)",
+            "Автоматически ищет предметы дешевле рынка и сразу считает чистую прибыль с учётом комиссии.",
+            "monitor",
+            checked=True,
+        )
+        sb.addWidget(self._tab_monitor, 0, Qt.AlignHCenter)
 
-        self._tab_loot = QPushButton("🎒 Оценка лута")
-        self._tab_loot.setObjectName("navTab")
-        self._tab_loot.setCheckable(True)
-        self._tab_loot.clicked.connect(lambda: self.switch_page("loot"))
-        nl.addWidget(self._tab_loot)
+        self._tab_market = _make_dock_tab(
+            "📈", "Рынок",
+            "Рынок и история цен (Ctrl+2)",
+            "Графики продаж, стакан актуальных лотов и подробная статистика по любому предмету.",
+            "market",
+        )
+        sb.addWidget(self._tab_market, 0, Qt.AlignHCenter)
 
-        self._tab_builds = QPushButton("🧪 Сборки")
-        self._tab_builds.setObjectName("navTab")
-        self._tab_builds.setCheckable(True)
-        self._tab_builds.clicked.connect(lambda: self.switch_page("builds"))
-        nl.addWidget(self._tab_builds)
+        self._tab_loot = _make_dock_tab(
+            "🎒", "Лут",
+            "Оценка лута (Ctrl+3)",
+            "Оцените добычу по скриншоту (Ctrl+V) или списку: покажет, что выгоднее продать скупщику, а что на аукционе.",
+            "loot",
+        )
+        sb.addWidget(self._tab_loot, 0, Qt.AlignHCenter)
 
-        self._tab_buyout = QPushButton("💰 Скупка")
-        self._tab_buyout.setObjectName("navTab")
-        self._tab_buyout.setCheckable(True)
-        self._tab_buyout.clicked.connect(lambda: self.switch_page("buyout"))
-        nl.addWidget(self._tab_buyout)
+        self._tab_builds = _make_dock_tab(
+            "🧪", "Сборки",
+            "Калькулятор сборок (Ctrl+4)",
+            "Соберите сборку артефактов в контейнер, посмотрите характеристики и актуальную стоимость.",
+            "builds",
+        )
+        sb.addWidget(self._tab_builds, 0, Qt.AlignHCenter)
 
-        self._tab_player = QPushButton("👤 Игрок")
-        self._tab_player.setObjectName("navTab")
-        self._tab_player.setCheckable(True)
-        self._tab_player.clicked.connect(lambda: self.switch_page("player"))
-        nl.addWidget(self._tab_player)
+        self._tab_buyout = _make_dock_tab(
+            "💰", "Скупка",
+            "Калькулятор скупки (Ctrl+5)",
+            "Рассчитайте выгодные цены скупки и соберите готовый прайс-лист для торгового чата.",
+            "buyout",
+        )
+        sb.addWidget(self._tab_buyout, 0, Qt.AlignHCenter)
 
-        self._start_btn = QPushButton("▶ Старт")
-        self._start_btn.setObjectName("scanBtn")
-        self._start_btn.setProperty("running", "false")
-        self._start_btn.clicked.connect(self._toggle_monitor)
-        nl.addWidget(self._start_btn)
+        self._tab_player = _make_dock_tab(
+            "👤", "Игрок",
+            "Профиль игрока и клана (Ctrl+6)",
+            "Поиск персонажа, просмотр статистики, достижений и состава клана.",
+            "player",
+        )
+        sb.addWidget(self._tab_player, 0, Qt.AlignHCenter)
 
-        nl.addStretch(1)
+        sb.addStretch(1)
 
         self._snow_btn = QPushButton("❄")
+        self._snow_btn.setObjectName("sideUtilBtn")
         self._snow_btn.setCheckable(True)
         self._snow_btn.setChecked(self.config.snow_enabled)
-        self._snow_btn.setToolTip("Переключить снег")
+        self._snow_btn.setFixedSize(44, 32)
+        self._snow_btn.setCursor(Qt.PointingHandCursor)
+        self._snow_btn.setToolTip(
+            format_rich_tooltip("Эффект снега", "Включить или отключить декоративный снегопад на фоне.")
+        )
         self._snow_btn.clicked.connect(self._toggle_snow)
-        nl.addWidget(self._snow_btn)
+        sb.addWidget(self._snow_btn, 0, Qt.AlignHCenter)
 
-        self._drawer_btn = QPushButton("Категории & ★")
-        self._drawer_btn.setCheckable(True)
-        self._drawer_btn.clicked.connect(self._toggle_side_panel)
-        nl.addWidget(self._drawer_btn)
-
-        self._params_btn = QPushButton("Параметры ▾")
-        self._params_btn.clicked.connect(self._open_params_menu)
-        nl.addWidget(self._params_btn)
-
-        api_btn = QPushButton("⚙ API")
-        api_btn.clicked.connect(self._open_api_dialog)
-        nl.addWidget(api_btn)
-
-        self._update_btn = QPushButton(f"v{APP_VERSION}")
+        self._update_btn = QPushButton(f"v{APP_VERSION.rsplit('.', 1)[0]}")
+        self._update_btn.setObjectName("sideUtilBtn")
+        self._update_btn.setFixedSize(54, 28)
+        self._update_btn.setCursor(Qt.PointingHandCursor)
+        self._update_btn.setToolTip(
+            format_rich_tooltip(f"STALZONE v{APP_VERSION}", "Проверить обновления и историю изменений на GitHub.")
+        )
         self._update_btn.clicked.connect(self._open_update_dialog)
-        nl.addWidget(self._update_btn)
+        sb.addWidget(self._update_btn, 0, Qt.AlignHCenter)
 
-        root.addWidget(nav)
+        shell_root.addWidget(sidebar)
 
-        # 2. Stacked Pages
-        self._pages = QStackedWidget()
+        # 2. Right Column: Floating Command Header + Inset Rounded Workspace Canvas
+        right_col = QWidget()
+        right_col.setObjectName("rightCol")
+        right_col.setStyleSheet("QWidget#rightCol { background: transparent; }")
+        right_lay = QVBoxLayout(right_col)
+        right_lay.setContentsMargins(0, 6, 0, 0)
+        right_lay.setSpacing(6)
+        shell_root.addWidget(right_col, 1)
+
+        # Floating Top Command Header (dynamic title + live telemetry + utilities + hero scan control)
+        cmd_hdr = QFrame()
+        cmd_hdr.setObjectName("commandHeader")
+        cmd_hdr.setFixedHeight(48)
+        ch = QHBoxLayout(cmd_hdr)
+        ch.setContentsMargins(6, 2, 4, 2)
+        ch.setSpacing(10)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(1)
+        self._page_title_lbl = QLabel("Сканер аукциона")
+        self._page_title_lbl.setStyleSheet(
+            f"font-size: 15px; font-weight: 800; color: {UI_COLORS['text_primary']}; letter-spacing: 0.2px; background: transparent;"
+        )
+        title_col.addWidget(self._page_title_lbl)
+        self._page_sub_lbl = QLabel("STALZONE · поиск выгодных лотов в реальном времени")
+        self._page_sub_lbl.setStyleSheet(
+            f"font-size: 11px; color: {UI_COLORS['text_muted']}; background: transparent;"
+        )
+        title_col.addWidget(self._page_sub_lbl)
+        ch.addLayout(title_col)
+        ch.addStretch(1)
+
+        # Live Telemetry Pills in Command Header
+        self._header_metrics_wrap = QWidget()
+        self._header_metrics_wrap.setObjectName("headerMetricsWrap")
+        self._header_metrics_wrap.setStyleSheet("QWidget#headerMetricsWrap { background: transparent; }")
+        hm_lay = QHBoxLayout(self._header_metrics_wrap)
+        hm_lay.setContentsMargins(0, 0, 0, 0)
+        hm_lay.setSpacing(6)
+
+        self._pill_deals = MetricPill(
+            "Сделок",
+            "0",
+            accent=UI_COLORS["text_primary"],
+            tooltip=format_rich_tooltip("Показано сделок", "Количество выгодных лотов, подходящих под текущие фильтры."),
+        )
+        hm_lay.addWidget(self._pill_deals)
+
+        self._pill_best = MetricPill(
+            "Макс.",
+            "—",
+            accent=UI_COLORS["green_soft"],
+            tooltip=format_rich_tooltip("Лучшая сделка в списке", "Самая высокая чистая прибыль среди отображаемых лотов."),
+        )
+        hm_lay.addWidget(self._pill_best)
+
+        self._pill_speed = MetricPill(
+            "Темп",
+            "пауза",
+            accent=UI_COLORS["text_secondary"],
+            tooltip=format_rich_tooltip("Скорость сканирования", "Текущее число запросов/предметов в секунду во время работы сканера."),
+        )
+        hm_lay.addWidget(self._pill_speed)
+        ch.addWidget(self._header_metrics_wrap)
+
+        # Utility Buttons Cluster
+        self._drawer_btn = QPushButton("📂 Категории")
+        self._drawer_btn.setObjectName("headerUtilBtn")
+        self._drawer_btn.setCheckable(True)
+        self._drawer_btn.setCursor(Qt.PointingHandCursor)
+        self._drawer_btn.setToolTip(
+            format_rich_tooltip(
+                "Категории сканирования и Избранное",
+                "Откройте боковую панель, чтобы выбрать нужные категории предметов или добавить любимые лоты в приоритетный список.",
+                "Чем меньше лишних категорий отмечено — тем быстрее идёт сканирование.",
+            )
+        )
+        self._drawer_btn.clicked.connect(self._toggle_side_panel)
+        ch.addWidget(self._drawer_btn)
+
+        self._params_btn = QPushButton("⚙ Настройки")
+        self._params_btn.setObjectName("headerUtilBtn")
+        self._params_btn.setCursor(Qt.PointingHandCursor)
+        self._params_btn.setToolTip(
+            format_rich_tooltip(
+                "Настройки сканера",
+                "Режим работы (Demo / Prod), скорость запросов, комиссия аукциона, минимальный доход % и звук.",
+            )
+        )
+        self._params_btn.clicked.connect(self._open_params_menu)
+        ch.addWidget(self._params_btn)
+
+        self._api_btn = QPushButton("🔑 API")
+        self._api_btn.setObjectName("headerUtilBtn")
+        self._api_btn.setCursor(Qt.PointingHandCursor)
+        self._api_btn.setToolTip(
+            format_rich_tooltip(
+                "Ключи EXBO API",
+                "Укажите Client ID / Secret или Bearer Token для подключения к реальному аукциону.",
+            )
+        )
+        self._api_btn.clicked.connect(self._open_api_dialog)
+        ch.addWidget(self._api_btn)
+
+        # Hero Split Pill Scanner Control
+        scan_box = QFrame()
+        scan_box.setObjectName("scanPillBox")
+        sc_lay = QHBoxLayout(scan_box)
+        sc_lay.setContentsMargins(8, 3, 4, 3)
+        sc_lay.setSpacing(6)
+
+        self._nav_pulse_dot = StatusPulseDot(size=9)
+        self._nav_pulse_dot.setToolTip("Индикатор работы сканера (серый — пауза, зелёный — сканирует, жёлтый — ожидание лимита)")
+        sc_lay.addWidget(self._nav_pulse_dot)
+
+        self._start_btn = QPushButton("▶ Запустить скан")
+        self._start_btn.setObjectName("scanBtn")
+        self._start_btn.setProperty("running", "false")
+        self._start_btn.setCursor(Qt.PointingHandCursor)
+        self._start_btn.setToolTip(
+            format_rich_tooltip(
+                "Запуск / остановка сканера аукциона",
+                "Нажмите, чтобы начать поиск выгодных лотов по выбранным категориям и фильтрам.",
+                "В режиме DEMO можно попробовать сразу без ключей API.",
+            )
+        )
+        self._start_btn.clicked.connect(self._toggle_monitor)
+        sc_lay.addWidget(self._start_btn)
+        ch.addWidget(scan_box)
+
+        right_lay.addWidget(cmd_hdr)
+
+        # Inset Elevated Workspace Canvas (Pages + Slim Telemetry Footer)
+        workspace = QFrame()
+        workspace.setObjectName("workspaceCanvas")
+        root = QVBoxLayout(workspace)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        right_lay.addWidget(workspace, 1)
+
+        # 3. Animated Stacked Pages
+        self._pages = AnimatedStackedWidget(duration_ms=150, start_opacity=0.88)
+        self._pages.setObjectName("pagesStack")
+        self._pages.setStyleSheet("QStackedWidget#pagesStack { background: transparent; }")
         root.addWidget(self._pages, 1)
 
         # Monitor page
         mon_page = QWidget()
+        mon_page.setObjectName("monitorPage")
+        mon_page.setStyleSheet("QWidget#monitorPage { background: transparent; }")
         mp_lay = QVBoxLayout(mon_page)
-        mp_lay.setContentsMargins(0, 0, 0, 0)
-        mp_lay.setSpacing(0)
+        mp_lay.setContentsMargins(14, 12, 14, 6)
+        mp_lay.setSpacing(8)
 
-        # Reference Filter Bar (responsive FlowLayout so narrow windows wrap instead of crushing controls)
-        fbar = QFrame()
-        fbar.setObjectName("filterBar")
-        fbar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self._filter_bar = fbar
-        fl = FlowLayout(fbar, h_spacing=10, v_spacing=6)
-        fl.setContentsMargins(14, 7, 14, 7)
+        # Unified Floating Filter & Preset Deck (single rounded card instead of stacked full-width bars)
+        deck = QFrame()
+        deck.setObjectName("filterDeck")
+        deck.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._filter_bar = deck
+        deck_lay = QVBoxLayout(deck)
+        deck_lay.setContentsMargins(12, 9, 12, 9)
+        deck_lay.setSpacing(8)
 
-        def flbl(t: str) -> QLabel:
+        # Deck Row 1: Quick Presets on left + Search / Category / Sort on right
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(8)
+
+        self._preset_bar = PresetPillBar(
+            [
+                (
+                    "reliable",
+                    "🛡 Надёжные",
+                    format_rich_tooltip(
+                        "Пресет «Надёжные» — лучший выбор для новичка",
+                        "Показывает только проверенные сделки: надёжность ≥ 70 («Смело») и чистая прибыль от 50 000 ₽.",
+                        "Минимум риска: такие предметы быстро перепродаются.",
+                    ),
+                ),
+                (
+                    "all",
+                    "⚡ Все сделки",
+                    format_rich_tooltip(
+                        "Пресет «Все сделки»",
+                        "Снимает ограничения по прибыли, надёжности и заточке, показывая все найденные выгодные лоты.",
+                    ),
+                ),
+                (
+                    "big",
+                    "💎 Крупный профит",
+                    format_rich_tooltip(
+                        "Пресет «Крупный профит»",
+                        "Фокус на дорогих сделках: чистая прибыль от 200 000 ₽ и надёжность ≥ 50.",
+                    ),
+                ),
+                (
+                    "arts",
+                    "🔥 Артефакты +0/+15",
+                    format_rich_tooltip(
+                        "Пресет «Артефакты +0/+15»",
+                        "Фильтрует артефакты самых популярных уровней заточки (+0 и +15) с надёжностью ≥ 40.",
+                    ),
+                ),
+            ],
+            label="",
+        )
+        self._preset_bar.preset_selected.connect(self._apply_quick_preset)
+        row1.addWidget(self._preset_bar)
+        row1.addStretch(1)
+
+        self._deals_search_inp = QLineEdit()
+        self._deals_search_inp.setPlaceholderText("🔍 Поиск предмета...")
+        self._deals_search_inp.setClearButtonEnabled(True)
+        self._deals_search_inp.setFixedWidth(180)
+        self._deals_search_inp.setToolTip(
+            format_rich_tooltip("Быстрый поиск", "Отфильтровать найденные сделки по названию предмета или категории.")
+        )
+        self._deals_search_inp.textChanged.connect(lambda: self._deals_search_timer.start())
+        row1.addWidget(self._deals_search_inp)
+
+        self._deals_cat_cb = QComboBox()
+        self._deals_cat_cb.setMinimumWidth(132)
+        self._deals_cat_cb.setMaximumWidth(156)
+        self._deals_cat_cb.setToolTip(
+            format_rich_tooltip("Категория сделок", "Показать найденные лоты только из выбранной категории.")
+        )
+        self._deals_cat_cb.currentIndexChanged.connect(self._on_deals_cat_changed)
+        row1.addWidget(self._deals_cat_cb)
+
+        self._sort_cb = QComboBox()
+        self._sort_cb.setMinimumWidth(122)
+        self._sort_cb.setMaximumWidth(136)
+        self._sort_cb.setToolTip(format_rich_tooltip("Сортировка ленты", "Выберите, какие выгодные лоты показывать в самом верху."))
+        self._sort_cb.addItem("Свежие ↓", ("newest", True))
+        self._sort_cb.addItem("Прибыль ↓", ("profit_total", True))
+        self._sort_cb.addItem("Доход % ↓", ("profit_pct", True))
+        self._sort_cb.addItem("Скидка ↓", ("discount_pct", True))
+        self._sort_cb.addItem("Надёжность ↓", ("reliability_score", True))
+        self._sort_cb.addItem("Истекают ↑", ("end_time_str", False))
+        self._sort_cb.currentIndexChanged.connect(self._on_sort_changed)
+        row1.addWidget(self._sort_cb)
+
+        self._reset_btn = QPushButton("✕ Сброс")
+        self._reset_btn.setObjectName("dangerBtn")
+        self._reset_btn.setCursor(Qt.PointingHandCursor)
+        self._reset_btn.setToolTip(format_rich_tooltip("Сбросить фильтры", "Вернуть отображение всех найденных лотов без ограничений."))
+        self._reset_btn.clicked.connect(self._reset_filters)
+        self._reset_btn.setVisible(False)
+        row1.addWidget(self._reset_btn)
+
+        deck_lay.addLayout(row1)
+
+        deck_div = QFrame()
+        deck_div.setObjectName("deckDivider")
+        deck_lay.addWidget(deck_div)
+
+        # Deck Row 2: Precision Filters (responsive FlowLayout)
+        fbar_inner = QWidget()
+        fbar_inner.setObjectName("filterDeckRow2")
+        fbar_inner.setStyleSheet("QWidget#filterDeckRow2 { background: transparent; }")
+        fl = FlowLayout(fbar_inner, h_spacing=10, v_spacing=6)
+        fl.setContentsMargins(0, 0, 0, 0)
+
+        def flbl(t: str, tip: str = "") -> QLabel:
             l = QLabel(t)
-            l.setStyleSheet("font-size: 10px; font-weight: 700; color: #7c879e; letter-spacing: 0.6px;")
+            l.setStyleSheet(
+                f"font-size: 10px; font-weight: 700; color: {UI_COLORS['text_muted']}; letter-spacing: 0.6px; background: transparent;"
+            )
+            if tip:
+                l.setToolTip(tip)
             return l
 
+        reg_tip = format_rich_tooltip("Игровой сервер", "Выберите регион аукциона STALCRAFT (обычно RU).")
         seg_wrap = QFrame()
         seg_wrap.setObjectName("segWrap")
         seg_wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        seg_wrap.setToolTip(reg_tip)
         sl = QHBoxLayout(seg_wrap)
         sl.setContentsMargins(2, 2, 2, 2)
         sl.setSpacing(2)
@@ -1850,12 +2490,20 @@ class QtMonitorWindow(QMainWindow):
             b.setObjectName("segBtn")
             b.setCheckable(True)
             b.setMinimumWidth(34)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(reg_tip)
             b.clicked.connect(lambda _c=False, r=reg: self._set_region(r))
             sl.addWidget(b)
             self._region_btns[reg] = b
-        fl.addWidget(make_inline_group(flbl("РЫНОК"), seg_wrap))
+        fl.addWidget(_make_inline_group(flbl("СЕРВЕР", reg_tip), seg_wrap))
 
+        rarity_tip = format_rich_tooltip(
+            "Редкость предметов",
+            "Отметьте, предметы какого качества показывать в ленте сделок.",
+        )
         self._rarity_btn = QPushButton("все ▾")
+        self._rarity_btn.setCursor(Qt.PointingHandCursor)
+        self._rarity_btn.setToolTip(rarity_tip)
         self._rarity_menu = QMenu(self)
         allowed_q = set(self.config.allowed_qualities)
         for qlt in ALL_QUALITIES:
@@ -1866,33 +2514,51 @@ class QtMonitorWindow(QMainWindow):
             self._rarity_menu.addAction(act)
             self._quality_actions[qlt] = act
         self._rarity_btn.setMenu(self._rarity_menu)
-        fl.addWidget(make_inline_group(flbl("РЕДКОСТЬ"), self._rarity_btn))
+        fl.addWidget(_make_inline_group(flbl("РЕДКОСТЬ", rarity_tip), self._rarity_btn))
 
+        profit_tip = format_rich_tooltip(
+            "Минимальная чистая прибыль",
+            "Скрывать лоты, приносящие меньше указанной суммы (уже с вычетом комиссии аукциона).",
+            "Можно вводить коротко: 50k = 50 000 ₽, 1m = 1 000 000 ₽.",
+        )
         self._min_profit_inp = QLineEdit(_fmt_shorthand_profit(self.config.min_profit_total))
-        self._min_profit_inp.setFixedWidth(72)
+        self._min_profit_inp.setFixedWidth(64)
         self._min_profit_inp.setAlignment(Qt.AlignCenter)
         self._min_profit_inp.setStyleSheet("font-family: Consolas;")
+        self._min_profit_inp.setToolTip(profit_tip)
         self._min_profit_inp.editingFinished.connect(self._on_profit_rel_changed)
-        fl.addWidget(make_inline_group(flbl("ПРИБЫЛЬ ≥"), self._min_profit_inp))
+        fl.addWidget(_make_inline_group(flbl("ПРИБЫЛЬ ≥", profit_tip), self._min_profit_inp))
 
+        rel_tip = format_rich_tooltip(
+            "Минимальная надёжность (0–100)",
+            "Показывает, насколько уверенно можно перепродать предмет:\n• 70–100 «Смело» — частые продажи, низкий риск\n• 40–69 «Осторожно» — проверяйте стакан\n• 0–39 «Риск» — мало продаж",
+            "Новичкам рекомендуется ставить 60–70.",
+        )
         self._min_rel_inp = QLineEdit(str(self.config.min_reliability))
         self._min_rel_inp.setFixedWidth(48)
         self._min_rel_inp.setAlignment(Qt.AlignCenter)
         self._min_rel_inp.setStyleSheet("font-family: Consolas;")
+        self._min_rel_inp.setToolTip(rel_tip)
         self._min_rel_inp.editingFinished.connect(self._on_profit_rel_changed)
-        fl.addWidget(make_inline_group(flbl("НАДЁЖНОСТЬ ≥"), self._min_rel_inp))
+        fl.addWidget(_make_inline_group(flbl("НАДЁЖН. ≥", rel_tip), self._min_rel_inp))
 
+        upg_tip = format_rich_tooltip(
+            "Уровень заточки",
+            "Выберите один или несколько уровней заточки (например +0 и +15) или нажмите «все».",
+        )
         upg_seg_wrap = QFrame()
         upg_seg_wrap.setObjectName("segWrap")
         upg_seg_wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        upg_seg_wrap.setToolTip("Выбор уровней заточки (можно выбрать несколько, например +0 и +15)")
+        upg_seg_wrap.setToolTip(upg_tip)
         usl = QHBoxLayout(upg_seg_wrap)
         usl.setContentsMargins(2, 2, 2, 2)
         usl.setSpacing(2)
         self._upg_all_btn = QPushButton("все")
         self._upg_all_btn.setObjectName("segBtn")
         self._upg_all_btn.setCheckable(True)
-        self._upg_all_btn.setMinimumWidth(36)
+        self._upg_all_btn.setMinimumWidth(34)
+        self._upg_all_btn.setCursor(Qt.PointingHandCursor)
+        self._upg_all_btn.setToolTip(upg_tip)
         self._upg_all_btn.clicked.connect(self._on_upgrade_all_clicked)
         usl.addWidget(self._upg_all_btn)
         self._upg_preset_btns: dict[int, QPushButton] = {}
@@ -1901,40 +2567,15 @@ class QtMonitorWindow(QMainWindow):
             b.setObjectName("segBtn")
             b.setCheckable(True)
             b.setMinimumWidth(34)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(upg_tip)
             b.clicked.connect(lambda _c=False, lv=lvl: self._on_upgrade_preset_clicked(lv))
             usl.addWidget(b)
             self._upg_preset_btns[lvl] = b
-        fl.addWidget(make_inline_group(flbl("ЗАТОЧКА"), upg_seg_wrap))
+        fl.addWidget(_make_inline_group(flbl("ЗАТОЧКА", upg_tip), upg_seg_wrap))
 
-        self._deals_search_inp = QLineEdit()
-        self._deals_search_inp.setPlaceholderText("Поиск по лотам...")
-        self._deals_search_inp.setFixedWidth(155)
-        self._deals_search_inp.textChanged.connect(lambda: self._deals_search_timer.start())
-        fl.addWidget(self._deals_search_inp)
-
-        self._deals_cat_cb = QComboBox()
-        self._deals_cat_cb.setMinimumWidth(130)
-        self._deals_cat_cb.setMaximumWidth(165)
-        self._deals_cat_cb.currentIndexChanged.connect(self._on_deals_cat_changed)
-        fl.addWidget(self._deals_cat_cb)
-
-        self._sort_cb = QComboBox()
-        self._sort_cb.setMinimumWidth(115)
-        self._sort_cb.addItem("Свежие ↓", ("newest", True))
-        self._sort_cb.addItem("Прибыль ↓", ("profit_total", True))
-        self._sort_cb.addItem("ROI % ↓", ("profit_pct", True))
-        self._sort_cb.addItem("Скидка ↓", ("discount_pct", True))
-        self._sort_cb.addItem("Надёжность ↓", ("reliability_score", True))
-        self._sort_cb.addItem("Скоро истекает", ("end_time_str", False))
-        self._sort_cb.currentIndexChanged.connect(self._on_sort_changed)
-        fl.addWidget(self._sort_cb)
-
-        self._reset_btn = QPushButton("Сброс")
-        self._reset_btn.clicked.connect(self._reset_filters)
-        self._reset_btn.setVisible(False)
-        fl.addWidget(self._reset_btn)
-
-        mp_lay.addWidget(fbar)
+        deck_lay.addWidget(fbar_inner)
+        mp_lay.addWidget(deck)
 
         # Horizontal splitter: Left (Feed + OrderBook) | Right (Categories & Watchlist Drawer)
         main_hsplit = QSplitter(Qt.Horizontal)
@@ -1945,39 +2586,45 @@ class QtMonitorWindow(QMainWindow):
         left_vsplit.setChildrenCollapsible(False)
         main_hsplit.addWidget(left_vsplit)
 
-        # Feed scroll area
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.viewport().setStyleSheet("background: transparent;")
+        # Virtualized Deals Feed container (zero widget churn on scan updates)
         feed_host = QWidget()
         feed_host.setStyleSheet("background: transparent;")
         self._feed_lay = QVBoxLayout(feed_host)
-        self._feed_lay.setContentsMargins(18, 12, 18, 18)
-        self._feed_lay.setSpacing(10)
+        self._feed_lay.setContentsMargins(2, 4, 2, 4)
+        self._feed_lay.setSpacing(8)
 
-        self._empty_lbl = QLabel(
-            "⚡ Нет активных выгодных лотов\n\nНажмите «▶ Старт» в верхней панели, чтобы запустить сканер, или измените фильтры."
+        self._guide_banner = InfoBanner(
+            "1) Нажмите зелёную кнопку «▶ Запустить скан» сверху  →  2) Ищите карточки со значком «Смело»  →  3) Кликните по сделке, чтобы открыть стакан цен и убедиться в выгоде (двойной клик копирует название).",
+            kind="info",
+            title="Быстрая памятка по работе со сканером",
+            dismissible=True,
         )
-        self._empty_lbl.setAlignment(Qt.AlignCenter)
-        self._empty_lbl.setStyleSheet("color: #7c879e; font-size: 13px; padding: 48px;")
-        self._feed_lay.addWidget(self._empty_lbl)
+        self._feed_lay.addWidget(self._guide_banner)
 
-        self._feat_lay = QVBoxLayout()
-        self._feat_lay.setSpacing(10)
-        self._feed_lay.addLayout(self._feat_lay)
+        self._empty_card = EmptyStateCard(
+            "⚡",
+            "Сканер готов к поиску выгодных лотов",
+            "Нажмите «▶ Запустить скан», чтобы начать проверку аукциона. Для спокойного старта без риска выберите пресет «🛡 Надёжные» выше.",
+            action_text="▶ Запустить скан",
+            on_action=self._on_empty_primary_action,
+            secondary_text="📂 Выбрать категории",
+            on_secondary=self._on_empty_secondary_action,
+        )
+        self._empty_lbl = self._empty_card
+        self._feed_lay.addWidget(self._empty_card)
 
-        self._earlier_hdr = QLabel("РАНЕЕ")
-        self._earlier_hdr.setStyleSheet("color: #545f76; font-size: 11px; font-weight: 700; letter-spacing: 1px; margin-top: 12px;")
-        self._earlier_hdr.setVisible(False)
-        self._feed_lay.addWidget(self._earlier_hdr)
+        self._deals_model = _DealsFeedModel(self)
+        self._deals_view = _DealsFeedView(feed_host)
+        self._deals_delegate = _DealsFeedDelegate(self.icon_loader, self._deals_view, self)
+        self._deals_view.setModel(self._deals_model)
+        self._deals_view.setItemDelegate(self._deals_delegate)
+        self._deals_view.deal_clicked.connect(self._on_deal_clicked)
+        self._deals_view.deal_double_clicked.connect(self._on_deal_double_clicked)
+        self._deals_view.setVisible(False)
+        self._scroll = self._deals_view
+        self._feed_lay.addWidget(self._deals_view, 1)
 
-        self._earlier_lay = QVBoxLayout()
-        self._earlier_lay.setSpacing(6)
-        self._feed_lay.addLayout(self._earlier_lay)
-
-        self._feed_lay.addStretch(1)
-        self._scroll.setWidget(feed_host)
-        left_vsplit.addWidget(self._scroll)
+        left_vsplit.addWidget(feed_host)
 
         # Bottom Order Book Inspector (hidden until item selected)
         self._ob_panel = self._build_order_book_panel()
@@ -2070,25 +2717,44 @@ class QtMonitorWindow(QMainWindow):
         # 3. Footer
         footer = QFrame()
         footer.setObjectName("statusFooter")
-        footer.setFixedHeight(34)
+        footer.setFixedHeight(46)
         ft_lay = QVBoxLayout(footer)
-        ft_lay.setContentsMargins(14, 4, 14, 4)
-        ft_lay.setSpacing(3)
-        self._progress = QProgressBar()
+        ft_lay.setContentsMargins(14, 4, 14, 5)
+        ft_lay.setSpacing(4)
+        self._progress = AnimatedProgressBar()
         self._progress.setRange(0, 100)
         ft_lay.addWidget(self._progress)
+
+        st_row = QHBoxLayout()
+        st_row.setContentsMargins(0, 0, 0, 0)
+        st_row.setSpacing(6)
+        self._footer_pulse_dot = StatusPulseDot(size=8)
+        st_row.addWidget(self._footer_pulse_dot)
+
         self._status_lbl = QLabel(
-            f"Каталог загружен ({len(self.catalog.items)} торгуемых предметов). Режим: {self.config.mode.upper()}."
+            f"Готово к работе · в каталоге {len(self.catalog.items)} торгуемых предметов · нажмите «Запустить скан»"
         )
-        self._status_lbl.setStyleSheet("color: #7c879e; font-size: 11px;")
-        ft_lay.addWidget(self._status_lbl)
+        self._status_lbl.setStyleSheet(f"color: {UI_COLORS['text_secondary']}; font-size: 11px; background: transparent;")
+        st_row.addWidget(self._status_lbl, 1)
+
+        self._mode_badge = QPushButton()
+        self._mode_badge.setFixedHeight(22)
+        self._mode_badge.setCursor(Qt.PointingHandCursor)
+        self._mode_badge.setToolTip(
+            format_rich_tooltip("Текущий режим API и сервер", "Нажмите, чтобы открыть настройки подключения EXBO API.")
+        )
+        self._mode_badge.clicked.connect(self._open_api_dialog)
+        st_row.addWidget(self._mode_badge)
+        self._refresh_mode_badge()
+
+        ft_lay.addLayout(st_row)
         root.addWidget(footer)
 
     def _build_order_book_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("panelFrame")
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
 
         top = QHBoxLayout()
@@ -2098,38 +2764,64 @@ class QtMonitorWindow(QMainWindow):
         top_flow = FlowLayout(top_flow_box, margin=0, h_spacing=8, v_spacing=4)
 
         self._ob_title_lbl = QLabel("Стакан")
-        self._ob_title_lbl.setStyleSheet("font-weight: 700; font-size: 13px;")
+        self._ob_title_lbl.setStyleSheet("font-weight: 700; font-size: 13px; background: transparent;")
         top_flow.addWidget(self._ob_title_lbl)
 
-        self._ob_copy_btn = QPushButton("📋 Копировать")
+        self._ob_copy_btn = QPushButton("📋 Копировать название")
+        self._ob_copy_btn.setCursor(Qt.PointingHandCursor)
+        self._ob_copy_btn.setToolTip(
+            format_rich_tooltip("Скопировать название предмета", "Удобно сразу вставить в поиск аукциона в игре (Ctrl+V).")
+        )
         self._ob_copy_btn.clicked.connect(self._on_copy_inspected_name)
         top_flow.addWidget(self._ob_copy_btn)
 
-        self._ob_market_btn = QPushButton("📈 В аналитику ↗")
+        self._ob_market_btn = QPushButton("📈 Подробный график ↗")
+        self._ob_market_btn.setCursor(Qt.PointingHandCursor)
+        self._ob_market_btn.setToolTip(
+            format_rich_tooltip("Открыть в разделе «Рынок»", "Перейти к графику цен и полной аналитике этого предмета.")
+        )
         self._ob_market_btn.clicked.connect(self._open_inspected_in_market)
         top_flow.addWidget(self._ob_market_btn)
 
         self._ob_same_tier_chk = QCheckBox("Только этот тир")
         self._ob_same_tier_chk.setChecked(True)
+        self._ob_same_tier_chk.setToolTip(
+            format_rich_tooltip(
+                "Фильтр по тиру",
+                "Показывать только лоты с такой же редкостью и уровнем заточки, как у выбранной сделки.",
+            )
+        )
         self._ob_same_tier_chk.toggled.connect(self._render_order_book)
         top_flow.addWidget(self._ob_same_tier_chk)
 
         self._ob_refresh_btn = QPushButton("↻ Обновить")
         self._ob_refresh_btn.setObjectName("accentBtn")
+        self._ob_refresh_btn.setCursor(Qt.PointingHandCursor)
+        self._ob_refresh_btn.setToolTip(format_rich_tooltip("Обновить стакан", "Загрузить свежий список лотов прямо сейчас."))
         self._ob_refresh_btn.clicked.connect(self._refresh_order_book_live)
         top_flow.addWidget(self._ob_refresh_btn)
 
         top.addWidget(top_flow_box, 1)
 
         close_ob = QPushButton("✕")
-        close_ob.setFixedWidth(26)
+        close_ob.setObjectName("ghostBtn")
+        close_ob.setFixedWidth(28)
+        close_ob.setCursor(Qt.PointingHandCursor)
+        close_ob.setToolTip("Закрыть стакан (Esc)")
         close_ob.clicked.connect(self._close_order_book)
         top.addWidget(close_ob, 0, Qt.AlignTop)
         lay.addLayout(top)
 
+        ob_hint = QLabel("💡 Стакан показывает все текущие лоты от самых дешёвых. Зелёным выделена выбранная сделка — сверьте цену с «Историей продаж».")
+        ob_hint.setWordWrap(True)
+        ob_hint.setStyleSheet(f"color: {UI_COLORS['text_muted']}; font-size: 11px; background: transparent;")
+        lay.addWidget(ob_hint)
+
         self._ob_stats_lbl = QLabel("")
         self._ob_stats_lbl.setWordWrap(True)
-        self._ob_stats_lbl.setStyleSheet("color: #7c879e; font-family: Consolas; font-size: 11px;")
+        self._ob_stats_lbl.setStyleSheet(
+            f"color: {UI_COLORS['text_secondary']}; font-family: Consolas; font-size: 11px; background: transparent;"
+        )
         lay.addWidget(self._ob_stats_lbl)
 
         self._ob_tabs = QTabWidget()
@@ -2138,6 +2830,7 @@ class QtMonitorWindow(QMainWindow):
         self._ob_table.verticalHeader().setVisible(False)
         self._ob_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._ob_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._ob_table.setAlternatingRowColors(True)
         self._ob_table.setShowGrid(False)
         self._ob_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
         self._ob_tabs.addTab(self._ob_table, "Стакан")
@@ -2147,6 +2840,7 @@ class QtMonitorWindow(QMainWindow):
         self._ob_hist_table.verticalHeader().setVisible(False)
         self._ob_hist_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._ob_hist_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._ob_hist_table.setAlternatingRowColors(True)
         self._ob_hist_table.setShowGrid(False)
         self._ob_hist_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self._ob_tabs.addTab(self._ob_hist_table, "История продаж")
@@ -2156,10 +2850,11 @@ class QtMonitorWindow(QMainWindow):
     def _build_side_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("panelFrame")
-        panel.setMinimumWidth(260)
+        panel.setMinimumWidth(290)
         panel.setMaximumWidth(400)
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
 
         tabs = QTabWidget()
         lay.addWidget(tabs)
@@ -2170,13 +2865,30 @@ class QtMonitorWindow(QMainWindow):
         cl = QVBoxLayout(cat_w)
         cl.setContentsMargins(6, 6, 6, 6)
         cl.setSpacing(6)
+
+        cat_hint = QLabel("Отметьте категории или конкретные предметы, которые должен проверять сканер.")
+        cat_hint.setWordWrap(True)
+        cat_hint.setStyleSheet(f"font-size: 11px; color: {UI_COLORS['text_secondary']}; background: transparent;")
+        cl.addWidget(cat_hint)
+
         btns = QHBoxLayout()
-        btns.setSpacing(4)
+        btns.setSpacing(5)
         b_all = QPushButton("Все")
+        b_all.setCursor(Qt.PointingHandCursor)
+        b_all.setToolTip("Выбрать все категории для сканирования")
         b_all.clicked.connect(lambda: self._set_all_cats(True))
         b_none = QPushButton("Снять")
+        b_none.setCursor(Qt.PointingHandCursor)
+        b_none.setToolTip("Снять выделение со всех категорий")
         b_none.clicked.connect(lambda: self._set_all_cats(False))
         b_dead = QPushButton("Сброс пустых")
+        b_dead.setCursor(Qt.PointingHandCursor)
+        b_dead.setToolTip(
+            format_rich_tooltip(
+                "Сбросить кэш пустых предметов",
+                "Сканер временно пропускает предметы без лотов для ускорения. Нажмите, чтобы проверить их снова.",
+            )
+        )
         b_dead.clicked.connect(self._clear_dead_cache)
         btns.addWidget(b_all)
         btns.addWidget(b_none)
@@ -2185,7 +2897,7 @@ class QtMonitorWindow(QMainWindow):
         cl.addLayout(btns)
 
         self._cat_search_inp = QLineEdit()
-        self._cat_search_inp.setPlaceholderText("Поиск категории или предмета...")
+        self._cat_search_inp.setPlaceholderText("🔍 Поиск категории или предмета...")
         self._cat_search_inp.setClearButtonEnabled(True)
         self._cat_search_inp.textChanged.connect(lambda: self._cat_search_timer.start())
         cl.addWidget(self._cat_search_inp)
@@ -2200,25 +2912,34 @@ class QtMonitorWindow(QMainWindow):
         self._cat_tree.setIconSize(QSize(16, 16))
         self._cat_tree.setTextElideMode(Qt.ElideRight)
         self._cat_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._cat_tree.viewport().setStyleSheet("background-color: #0a0d15;")
+        self._cat_tree.viewport().setStyleSheet("background-color: #0e0f12;")
         self._cat_tree.itemChanged.connect(self._on_cat_tree_item_changed)
         self._cat_tree.itemExpanded.connect(self._on_cat_node_expanded)
         cl.addWidget(self._cat_tree, 1)
 
         self._cat_summary_lbl = QLabel()
-        self._cat_summary_lbl.setStyleSheet("font-size: 11px; color: #7c879e; padding: 0 2px;")
+        self._cat_summary_lbl.setStyleSheet(f"font-size: 11px; color: {UI_COLORS['text_secondary']}; padding: 0 2px;")
         cl.addWidget(self._cat_summary_lbl)
 
         self._rebuild_category_tree(force=True)
-        tabs.addTab(cat_w, "Категории")
+        tabs.addTab(cat_w, "📂 Категории")
 
         # Watchlist tab
         wl_w = QWidget()
         wl_w.setStyleSheet("background: transparent;")
         wl_lay = QVBoxLayout(wl_w)
-        wl_lay.addWidget(QLabel("Поиск предмета:"))
+        wl_lay.setContentsMargins(6, 6, 6, 6)
+        wl_lay.setSpacing(6)
+
+        wl_hint = QLabel("Предметы из «Избранного» проверяются в первую очередь. Можно указать свою целевую цену покупки.")
+        wl_hint.setWordWrap(True)
+        wl_hint.setStyleSheet(f"font-size: 11px; color: {UI_COLORS['text_secondary']}; background: transparent;")
+        wl_lay.addWidget(wl_hint)
+
+        wl_lay.addWidget(QLabel("Найти предмет:"))
         self._wl_search = QLineEdit()
-        self._wl_search.setPlaceholderText("Название или ID...")
+        self._wl_search.setPlaceholderText("🔍 Название или ID...")
+        self._wl_search.setClearButtonEnabled(True)
         self._wl_search.textChanged.connect(lambda: self._wl_search_timer.start())
         wl_lay.addWidget(self._wl_search)
 
@@ -2229,29 +2950,39 @@ class QtMonitorWindow(QMainWindow):
 
         add_row = QHBoxLayout()
         self._target_inp = QLineEdit()
-        self._target_inp.setPlaceholderText("Цель ₽/шт")
+        self._target_inp.setPlaceholderText("Цель ₽/шт (необяз.)")
+        self._target_inp.setToolTip(
+            format_rich_tooltip(
+                "Целевая цена покупки",
+                "Если оставить пустым — сканер сам определит рыночную цену. Если ввести число — сообщит о лотах дешевле этой цены.",
+            )
+        )
         add_row.addWidget(self._target_inp, 1)
         add_btn = QPushButton("+ Добавить")
         add_btn.setObjectName("accentBtn")
+        add_btn.setCursor(Qt.PointingHandCursor)
         add_btn.clicked.connect(self._add_to_watchlist)
         add_row.addWidget(add_btn)
         wl_lay.addLayout(add_row)
 
-        wl_lay.addWidget(QLabel("Отслеживаемые (в приоритете):"))
+        wl_lay.addWidget(QLabel("★ Отслеживаемые (в приоритете):"))
         self._wl_lb = QListWidget()
         self._wl_lb.itemDoubleClicked.connect(lambda: self._inspect_selected_left_item(from_search=False))
         wl_lay.addWidget(self._wl_lb, 1)
 
         wl_btns = QHBoxLayout()
         b_ob = QPushButton("📊 Стакан")
+        b_ob.setCursor(Qt.PointingHandCursor)
         b_ob.clicked.connect(lambda: self._inspect_selected_left_item())
         b_del = QPushButton("Удалить")
+        b_del.setObjectName("dangerBtn")
+        b_del.setCursor(Qt.PointingHandCursor)
         b_del.clicked.connect(self._remove_from_watchlist)
         wl_btns.addWidget(b_ob, 1)
         wl_btns.addWidget(b_del, 1)
         wl_lay.addLayout(wl_btns)
 
-        tabs.addTab(wl_w, "Избранное")
+        tabs.addTab(wl_w, "★ Избранное")
         return panel
 
     # --- Actions & Config Sync ---
@@ -2262,6 +2993,7 @@ class QtMonitorWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.switch_page("loot"))
         QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.switch_page("builds"))
         QShortcut(QKeySequence("Ctrl+5"), self, activated=lambda: self.switch_page("buyout"))
+        QShortcut(QKeySequence("Ctrl+6"), self, activated=lambda: self.switch_page("player"))
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self._on_ctrl_v)
         QShortcut(
             QKeySequence("F5"),
@@ -2293,57 +3025,264 @@ class QtMonitorWindow(QMainWindow):
             self._side_panel.setVisible(False)
             self._drawer_btn.setChecked(False)
 
+    def _refresh_mode_badge(self) -> None:
+        if not hasattr(self, "_mode_badge"):
+            return
+        mode = self.config.mode.upper()
+        reg = self.config.region.upper()
+        if self.config.mode == "prod":
+            self._mode_badge.setText(f"● LIVE · {reg}")
+            self._mode_badge.setStyleSheet(make_pill_style(UI_COLORS["green_soft"], padding="1px 9px", font_size=10))
+        else:
+            self._mode_badge.setText(f"● DEMO · {reg}")
+            self._mode_badge.setStyleSheet(make_pill_style(UI_COLORS["amber_soft"], padding="1px 9px", font_size=10))
+
+    def _set_pulse_state(self, state: str) -> None:
+        if hasattr(self, "_nav_pulse_dot"):
+            self._nav_pulse_dot.set_state(state)
+        if hasattr(self, "_footer_pulse_dot"):
+            self._footer_pulse_dot.set_state(state)
+
+    def _apply_quick_preset(self, key: str) -> None:
+        labels = {
+            "reliable": "Надёжные",
+            "all": "Все сделки",
+            "big": "Крупный профит",
+            "arts": "Артефакты +0/+15",
+        }
+        if key == "reliable":
+            self._deals_search_inp.setText("")
+            self._deals_cat_key = "all"
+            self.config.allowed_qualities = list(ALL_QUALITIES)
+            self.config.show_common_artefacts = True
+            self.config.allowed_upgrades = None
+            self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
+            self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+            self.config.min_profit_total = 50_000.0
+            self.config.min_reliability = 70
+        elif key == "all":
+            self._deals_search_inp.setText("")
+            self._deals_cat_key = "all"
+            self.config.allowed_qualities = list(ALL_QUALITIES)
+            self.config.show_common_artefacts = True
+            self.config.allowed_upgrades = None
+            self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
+            self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+            self.config.min_profit_total = 0.0
+            self.config.min_reliability = 0
+        elif key == "big":
+            self._deals_search_inp.setText("")
+            self._deals_cat_key = "all"
+            self.config.allowed_qualities = list(ALL_QUALITIES)
+            self.config.show_common_artefacts = True
+            self.config.allowed_upgrades = None
+            self.config.min_upgrade_level = MIN_UPGRADE_LEVEL
+            self.config.max_upgrade_level = MAX_UPGRADE_LEVEL
+            self.config.min_profit_total = 200_000.0
+            self.config.min_reliability = 50
+        elif key == "arts":
+            self._deals_search_inp.setText("")
+            self._deals_cat_key = "artefact"
+            self.config.allowed_qualities = list(ALL_QUALITIES)
+            self.config.show_common_artefacts = True
+            self.config.allowed_upgrades = [0, 15]
+            self.config.min_upgrade_level = 0
+            self.config.max_upgrade_level = 15
+            self.config.min_profit_total = 0.0
+            self.config.min_reliability = 40
+        else:
+            return
+        self._sync_ui_from_config()
+        self._save_config(save_credentials=False)
+        self.monitor.update_config(self.config)
+        self._render_deals()
+        show_toast(self, f"Пресет «{labels.get(key, key)}» применён", kind="info")
+
+    def _sync_preset_highlight(self) -> None:
+        if not hasattr(self, "_preset_bar"):
+            return
+        q = self._deals_search_inp.text().strip()
+        all_q = len(self.config.allowed_qualities) == len(ALL_QUALITIES)
+        active: str | None = None
+        if not q and all_q:
+            if (
+                self._deals_cat_key == "all"
+                and self.config.allowed_upgrades is None
+                and self.config.min_profit_total == 50_000.0
+                and self.config.min_reliability == 70
+            ):
+                active = "reliable"
+            elif (
+                self._deals_cat_key == "all"
+                and self.config.allowed_upgrades is None
+                and self.config.min_profit_total == 0.0
+                and self.config.min_reliability == 0
+            ):
+                active = "all"
+            elif (
+                self._deals_cat_key == "all"
+                and self.config.allowed_upgrades is None
+                and self.config.min_profit_total == 200_000.0
+                and self.config.min_reliability == 50
+            ):
+                active = "big"
+            elif (
+                self._deals_cat_key == "artefact"
+                and self.config.allowed_upgrades == [0, 15]
+                and self.config.min_profit_total == 0.0
+                and self.config.min_reliability == 40
+            ):
+                active = "arts"
+        self._preset_bar.set_active(active)
+
+    def _on_empty_primary_action(self) -> None:
+        if self.deals and not self._visible_deals:
+            self._reset_filters()
+        else:
+            self._toggle_monitor()
+
+    def _on_empty_secondary_action(self) -> None:
+        if not self._side_panel.isVisible():
+            self._drawer_btn.setChecked(True)
+            self._toggle_side_panel()
+
+    def _update_empty_card_state(self) -> None:
+        if not hasattr(self, "_empty_card"):
+            return
+        if self.deals and not self._visible_deals:
+            self._empty_card.set_content(
+                icon_text="🎛",
+                title="По текущим фильтрам ничего не найдено",
+                description=(
+                    f"Сканер нашёл {len(self.deals)} выгодных лотов, но сейчас они скрыты фильтрами "
+                    "(минимальная прибыль, надёжность, заточка, категория или поиск)."
+                ),
+                action_text="✕ Сбросить все фильтры",
+                secondary_text="",
+            )
+        elif self.monitor.is_running:
+            self._empty_card.set_content(
+                icon_text="🔎",
+                title="Идёт сканирование аукциона...",
+                description=(
+                    "Сканер проверяет актуальные лоты и сравнивает их с историей продаж. "
+                    "Выгодные предложения появятся здесь автоматически."
+                ),
+                action_text="⏹ Остановить скан",
+                secondary_text="📂 Настроить категории",
+            )
+        else:
+            self._empty_card.set_content(
+                icon_text="⚡",
+                title="Сканер готов к поиску выгодных лотов",
+                description=(
+                    "Нажмите «▶ Запустить скан», чтобы начать проверку аукциона. "
+                    "Для спокойного старта без риска выберите пресет «🛡 Надёжные» выше."
+                ),
+                action_text="▶ Запустить скан",
+                secondary_text="📂 Выбрать категории",
+            )
+
+    def _update_summary_pills(self) -> None:
+        if not hasattr(self, "_pill_deals"):
+            return
+        vis_cnt = len(self._visible_deals)
+        tot_cnt = len(self.deals)
+        if tot_cnt > vis_cnt:
+            self._pill_deals.set_value(f"{vis_cnt} / {tot_cnt}", accent=UI_COLORS["amber_soft"])
+        else:
+            self._pill_deals.set_value(str(vis_cnt), accent=UI_COLORS["green_soft"] if vis_cnt else UI_COLORS["text_primary"])
+        if self._visible_deals:
+            best = max(d.profit_total for d in self._visible_deals)
+            self._pill_best.set_value(f"+{format_compact_price(best)} ₽", accent=UI_COLORS["green_soft"])
+        else:
+            self._pill_best.set_value("—", accent=UI_COLORS["text_muted"])
+
     def _open_params_menu(self) -> None:
         menu = QMenu(self)
         box = QWidget()
-        box.setStyleSheet("background-color: #0e1320;")
+        box.setStyleSheet(f"background-color: {UI_COLORS['bg_surface']};")
         gl = QGridLayout(box)
-        gl.setContentsMargins(10, 8, 10, 8)
-        gl.setSpacing(6)
+        gl.setContentsMargins(14, 12, 14, 12)
+        gl.setHorizontalSpacing(10)
+        gl.setVerticalSpacing(8)
+
+        hdr = QLabel("Настройки сканера")
+        hdr.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {UI_COLORS['text_primary']};")
+        gl.addWidget(hdr, 0, 0, 1, 2)
 
         mode_cb = QComboBox()
-        mode_cb.addItems(["demo", "prod"])
-        mode_cb.setCurrentText(self.config.mode)
-        gl.addWidget(QLabel("Режим API:"), 0, 0)
-        gl.addWidget(mode_cb, 0, 1)
+        mode_cb.addItem("DEMO (тестовые данные)", "demo")
+        mode_cb.addItem("PROD (живой аукцион)", "prod")
+        mode_cb.setCurrentIndex(1 if self.config.mode == "prod" else 0)
+        mode_cb.setToolTip("DEMO работает без ключей. PROD требует ключи EXBO API (кнопка «🔑 API»).")
+        gl.addWidget(QLabel("Режим API:"), 1, 0)
+        gl.addWidget(mode_cb, 1, 1)
 
         speed_cb = QComboBox()
         for k, v in SPEED_PRESETS.items():
             speed_cb.addItem(str(v["label"]), k)
         s_idx = speed_cb.findData(self.config.speed)
         speed_cb.setCurrentIndex(max(0, s_idx))
-        gl.addWidget(QLabel("Скорость:"), 1, 0)
-        gl.addWidget(speed_cb, 1, 1)
+        speed_cb.setToolTip("Как быстро отправлять запросы к API. «Авто-макс» сам подстраивается под лимиты.")
+        gl.addWidget(QLabel("Скорость скана:"), 2, 0)
+        gl.addWidget(speed_cb, 2, 1)
 
         comm_inp = QLineEdit(str(self.config.commission_pct))
-        comm_inp.setFixedWidth(70)
-        gl.addWidget(QLabel("Комиссия %:"), 2, 0)
-        gl.addWidget(comm_inp, 2, 1)
+        comm_inp.setFixedWidth(80)
+        comm_inp.setToolTip("Комиссия аукциона при перепродаже (в STALCRAFT обычно 5%).")
+        gl.addWidget(QLabel("Комиссия аукциона %:"), 3, 0)
+        gl.addWidget(comm_inp, 3, 1)
 
         pct_inp = QLineEdit(str(self.config.min_profit_pct))
-        pct_inp.setFixedWidth(70)
-        gl.addWidget(QLabel("Мин. ROI %:"), 3, 0)
-        gl.addWidget(pct_inp, 3, 1)
+        pct_inp.setFixedWidth(80)
+        pct_inp.setToolTip("Минимальный процент чистой доходности, чтобы лот попал в ленту.")
+        gl.addWidget(QLabel("Мин. доходность %:"), 4, 0)
+        gl.addWidget(pct_inp, 4, 1)
 
-        snd_chk = QCheckBox("Звук при новых лотах")
+        snd_chk = QCheckBox("Звуковой сигнал при новых выгодных лотах")
         snd_chk.setChecked(self.config.sound_enabled)
-        gl.addWidget(snd_chk, 4, 0, 1, 2)
+        gl.addWidget(snd_chk, 5, 0, 1, 2)
+
+        if hasattr(self, "_guide_banner") and not self._guide_banner.isVisible():
+            show_guide_btn = QPushButton("💡 Показать памятку новичка")
+            show_guide_btn.setObjectName("pillBtn")
+            show_guide_btn.setCursor(Qt.PointingHandCursor)
+
+            def _restore_guide() -> None:
+                self._guide_banner.setMaximumHeight(16777215)
+                self._guide_banner.setVisible(True)
+                fade_in_widget(self._guide_banner, duration_ms=150)
+                menu.close()
+
+            show_guide_btn.clicked.connect(_restore_guide)
+            gl.addWidget(show_guide_btn, 6, 0, 1, 2)
 
         def _apply() -> None:
             prev_mode = self.config.mode
-            self.config.mode = mode_cb.currentText()
+            prev_comm = self.config.commission_pct
+            prev_pct = self.config.min_profit_pct
+            self.config.mode = str(mode_cb.currentData() or "demo")
             self.config.speed = str(speed_cb.currentData() or "auto_max")
             try:
-                self.config.commission_pct = max(0.0, min(50.0, float(comm_inp.text().replace(",", "."))))
+                val = float(comm_inp.text().replace(",", "."))
+                if math.isfinite(val):
+                    self.config.commission_pct = max(0.0, min(50.0, val))
             except ValueError:
                 pass
             try:
-                self.config.min_profit_pct = float(pct_inp.text().replace(",", "."))
+                val = float(pct_inp.text().replace(",", "."))
+                if math.isfinite(val):
+                    self.config.min_profit_pct = max(0.0, min(10_000.0, val))
             except ValueError:
                 pass
             self.config.sound_enabled = snd_chk.isChecked()
             self._save_config(save_credentials=False)
             self.monitor.update_config(self.config)
+            self._refresh_mode_badge()
+            mode_changed = self.config.mode != prev_mode
+            comm_changed = self.config.commission_pct != prev_comm
+            pct_changed = self.config.min_profit_pct != prev_pct
             if not self.monitor.is_running:
                 self.api.configure(
                     mode=self.config.mode,
@@ -2352,13 +3291,17 @@ class QtMonitorWindow(QMainWindow):
                     bearer_token=self.config.bearer_token,
                     speed=self.config.speed,
                 )
-            if self.config.mode != prev_mode:
+            if mode_changed:
                 self.market_page.on_context_changed()
-            self.loot_page.on_context_changed()
-            self.builds_page.on_context_changed()
-            self.buyout_page.on_context_changed()
-            self.player_page.on_context_changed()
-            self._render_deals()
+                self.loot_page.on_context_changed()
+                self.builds_page.on_context_changed()
+                self.buyout_page.on_context_changed()
+                self.player_page.on_context_changed()
+            elif comm_changed:
+                self.loot_page.on_context_changed()
+                self.buyout_page.on_context_changed()
+            if mode_changed or comm_changed or pct_changed:
+                self._render_deals()
 
         mode_cb.currentIndexChanged.connect(_apply)
         speed_cb.currentIndexChanged.connect(_apply)
@@ -2381,6 +3324,10 @@ class QtMonitorWindow(QMainWindow):
         vis = self._drawer_btn.isChecked()
         self._side_panel.setVisible(vis)
         if vis:
+            if self._cat_tree_dirty:
+                self._cat_tree_dirty = False
+                self._rebuild_category_tree()
+            fade_in_widget(self._side_panel, duration_ms=140, start_opacity=0.82)
             self._refresh_search_results()
             self._refresh_watchlist_box()
 
@@ -2423,11 +3370,15 @@ class QtMonitorWindow(QMainWindow):
             self._rarity_btn.setText(f"{cnt} из 6 ▾")
 
     def _on_profit_rel_changed(self) -> None:
-        self.config.min_profit_total = _parse_shorthand_profit(self._min_profit_inp.text())
+        new_profit = _parse_shorthand_profit(self._min_profit_inp.text())
         try:
-            self.config.min_reliability = max(0, min(100, int(self._min_rel_inp.text().strip() or "0")))
+            new_rel = max(0, min(100, int(self._min_rel_inp.text().strip() or "0")))
         except ValueError:
-            self.config.min_reliability = 0
+            new_rel = 0
+        if new_profit == self.config.min_profit_total and new_rel == self.config.min_reliability:
+            return
+        self.config.min_profit_total = new_profit
+        self.config.min_reliability = new_rel
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
         self._render_deals()
@@ -2496,6 +3447,7 @@ class QtMonitorWindow(QMainWindow):
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
         self._render_deals()
+        show_toast(self, "Фильтры сброшены", kind="info")
 
     def _sync_ui_from_config(self) -> None:
         for reg, btn in self._region_btns.items():
@@ -2508,16 +3460,30 @@ class QtMonitorWindow(QMainWindow):
         self._min_rel_inp.setText(str(self.config.min_reliability))
         self._sync_upgrade_buttons_from_config()
         self._snow_btn.setChecked(self.config.snow_enabled)
+        self._refresh_mode_badge()
+        self._sync_preset_highlight()
 
     def _sync_config_from_ui(self) -> None:
         self._on_profit_rel_changed()
 
-    def _save_config(self, *, save_credentials: bool = False) -> None:
+    def _flush_config_save(self) -> None:
+        save_creds = self._pending_save_credentials
+        self._pending_save_credentials = False
+        if hasattr(self, "_save_config_timer") and self._save_config_timer.isActive():
+            self._save_config_timer.stop()
         self.config.save(
             self.config_path,
             credentials_path=self.credentials_path,
-            save_credentials=save_credentials,
+            save_credentials=save_creds,
         )
+
+    def _save_config(self, *, save_credentials: bool = False, immediate: bool = False) -> None:
+        if save_credentials:
+            self._pending_save_credentials = True
+        if immediate or save_credentials or not hasattr(self, "_save_config_timer"):
+            self._flush_config_save()
+            return
+        self._save_config_timer.start()
 
     def _set_status_safe(self, msg: str) -> None:
         self._status_lbl.setText(msg)
@@ -2526,6 +3492,18 @@ class QtMonitorWindow(QMainWindow):
         if page_name not in ("monitor", "market", "loot", "builds", "buyout", "player"):
             return
         self._active_page = page_name
+        _PAGE_META = {
+            "monitor": ("Сканер аукциона", "STALZONE · поиск выгодных лотов в реальном времени"),
+            "market": ("Рынок и аналитика", "Графики продаж, стакан актуальных лотов и динамика цен"),
+            "loot": ("Оценка лута", "Распознавание инвентаря и сравнение: Аукцион vs Скупщик"),
+            "builds": ("Конструктор сборок", "Подбор артефактов, контейнеров, брони и расчёт стоимости"),
+            "buyout": ("Калькулятор скупки", "Быстрый расчёт офферов и генератор прайс-листов в чат"),
+            "player": ("Профиль игрока и клана", "Поиск персонажа, статистика, достижения и состав клана"),
+        }
+        if hasattr(self, "_page_title_lbl") and page_name in _PAGE_META:
+            t_txt, s_txt = _PAGE_META[page_name]
+            self._page_title_lbl.setText(t_txt)
+            self._page_sub_lbl.setText(s_txt)
         self._tab_monitor.setChecked(page_name == "monitor")
         self._tab_market.setChecked(page_name == "market")
         self._tab_loot.setChecked(page_name == "loot")
@@ -2551,6 +3529,9 @@ class QtMonitorWindow(QMainWindow):
             self.buyout_page.set_active(False)
             self.player_page.set_active(False)
             self._pages.setCurrentIndex(1)
+            if self._market_cat_dirty:
+                self._market_cat_dirty = False
+                self.market_page.refresh_catalog()
             self.market_page.set_active(True)
         elif page_name == "loot":
             self._snow.set_paused(True)
@@ -2585,38 +3566,11 @@ class QtMonitorWindow(QMainWindow):
             self._pages.setCurrentIndex(5)
             self.player_page.set_active(True)
 
-        if self._pages.currentIndex() != prev_idx:
-            self._animate_page_enter(self._pages.currentWidget())
+        # AnimatedStackedWidget handles page transition automatically on setCurrentIndex
 
     def _animate_page_enter(self, widget: QWidget | None) -> None:
-        """Fast, gentle 120ms opacity settle on tab switch; cleans up effect immediately."""
-        if widget is None or os.environ.get("QT_QPA_PLATFORM") == "offscreen" or not self.isVisible():
-            return
-        prev = getattr(widget, "_page_fade_anim", None)
-        if prev is not None:
-            try:
-                prev.stop()
-            except RuntimeError:
-                pass
-        eff = QGraphicsOpacityEffect(widget)
-        eff.setOpacity(0.84)
-        widget.setGraphicsEffect(eff)
-        anim = QPropertyAnimation(eff, b"opacity", widget)
-        anim.setDuration(120)
-        anim.setStartValue(0.84)
-        anim.setEndValue(1.0)
-        anim.setEasingCurve(QEasingCurve.OutCubic)
-
-        def _cleanup() -> None:
-            try:
-                if widget.graphicsEffect() is eff:
-                    widget.setGraphicsEffect(None)
-            except RuntimeError:
-                pass
-
-        anim.finished.connect(_cleanup)
-        widget._page_fade_anim = anim  # type: ignore[attr-defined]
-        anim.start(QPropertyAnimation.DeleteWhenStopped)
+        """Delegate gentle page-enter settle to shared fade_in_widget helper."""
+        fade_in_widget(widget, duration_ms=150, start_opacity=0.88)
 
     def open_item_in_market(self, item_id: str, tier: tuple[int, int] | None = None) -> None:
         self.switch_page("market")
@@ -2677,31 +3631,43 @@ class QtMonitorWindow(QMainWindow):
             return
         cat_meta = cat_node.data(0, Qt.UserRole)
         cat_ru = cat_meta[2] if isinstance(cat_meta, tuple) and len(cat_meta) >= 3 else CATEGORY_RU.get(cat_key, cat_key)
+        checked_set = self._cat_checked_by_cat.get(cat_key, set())
 
         total = 0
         selected = 0
-        for i in range(cat_node.childCount()):
-            ch = cat_node.child(i)
-            ch_meta = ch.data(0, Qt.UserRole)
-            if isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "sub":
-                sub_ru = ch_meta[3] if len(ch_meta) >= 4 else ""
-                sub_tot = ch.childCount()
-                sub_sel = sum(1 for j in range(sub_tot) if ch.child(j).checkState(0) == Qt.Checked)
-                total += sub_tot
-                selected += sub_sel
-                if sub_tot == 0 or sub_sel == 0:
-                    ch.setCheckState(0, Qt.Unchecked)
-                    ch.setText(0, f"{sub_ru} ({sub_tot})")
-                elif sub_sel == sub_tot:
-                    ch.setCheckState(0, Qt.Checked)
-                    ch.setText(0, f"{sub_ru} ({sub_tot})")
-                else:
-                    ch.setCheckState(0, Qt.PartiallyChecked)
-                    ch.setText(0, f"{sub_ru} ({sub_sel}/{sub_tot})")
-            elif isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "item":
-                total += 1
-                if ch.checkState(0) == Qt.Checked:
-                    selected += 1
+        if cat_node.childCount() == 0 and (cat_key, "") in self._cat_pending_items:
+            all_ids = self._cat_all_ids_by_cat.get(cat_key, [])
+            total = len(all_ids)
+            selected = sum(1 for iid in all_ids if iid in checked_set)
+        else:
+            for i in range(cat_node.childCount()):
+                ch = cat_node.child(i)
+                ch_meta = ch.data(0, Qt.UserRole)
+                if isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "sub":
+                    sub_key = ch_meta[2] if len(ch_meta) >= 3 else ""
+                    sub_ru = ch_meta[3] if len(ch_meta) >= 4 else ""
+                    pending = self._cat_pending_items.get((cat_key, sub_key))
+                    if pending is not None:
+                        sub_tot = len(pending)
+                        sub_sel = sum(1 for it in pending if it.item_id in checked_set)
+                    else:
+                        sub_tot = ch.childCount()
+                        sub_sel = sum(1 for j in range(sub_tot) if ch.child(j).checkState(0) == Qt.Checked)
+                    total += sub_tot
+                    selected += sub_sel
+                    if sub_tot == 0 or sub_sel == 0:
+                        ch.setCheckState(0, Qt.Unchecked)
+                        ch.setText(0, f"{sub_ru} ({sub_tot})")
+                    elif sub_sel == sub_tot:
+                        ch.setCheckState(0, Qt.Checked)
+                        ch.setText(0, f"{sub_ru} ({sub_tot})")
+                    else:
+                        ch.setCheckState(0, Qt.PartiallyChecked)
+                        ch.setText(0, f"{sub_ru} ({sub_sel}/{sub_tot})")
+                elif isinstance(ch_meta, tuple) and ch_meta and ch_meta[0] == "item":
+                    total += 1
+                    if ch.checkState(0) == Qt.Checked:
+                        selected += 1
 
         if total == 0:
             cat_node.setText(0, f"{cat_ru} (0)")
@@ -2716,9 +3682,34 @@ class QtMonitorWindow(QMainWindow):
             cat_node.setText(0, f"{cat_ru} ({selected}/{total})")
 
     def _update_cat_summary(self) -> None:
-        total = len(self._cat_item_nodes)
-        selected = sum(1 for n in self._cat_item_nodes.values() if n.checkState(0) == Qt.Checked)
+        total = self._cat_total_items_count
+        selected = sum(len(s) for s in self._cat_checked_by_cat.values())
         self._cat_summary_lbl.setText(f"Выбрано: {selected} из {total} предм.")
+
+    def _materialize_node_items(self, node: QTreeWidgetItem, cat_key: str, sub_key: str) -> None:
+        pending = self._cat_pending_items.pop((cat_key, sub_key), None)
+        if not pending:
+            return
+        checked_set = self._cat_checked_by_cat.get(cat_key, set())
+        prev_updating = self._updating_cat_tree
+        self._updating_cat_tree = True
+        try:
+            for it in pending:
+                item_node = QTreeWidgetItem(node)
+                item_node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                item_node.setData(0, Qt.UserRole, ("item", cat_key, it.item_id))
+                item_node.setText(0, it.name_ru)
+                item_node.setToolTip(
+                    0,
+                    f"{it.name_ru} [{it.subcategory_ru or it.category_ru}] · ID: {it.item_id}",
+                )
+                col = get_rarity_hex(it.category, it.color)
+                if col:
+                    item_node.setForeground(0, QColor(col))
+                item_node.setCheckState(0, Qt.Checked if it.item_id in checked_set else Qt.Unchecked)
+                self._cat_item_nodes[it.item_id] = item_node
+        finally:
+            self._updating_cat_tree = prev_updating
 
     def _rebuild_category_tree(self, force: bool = False) -> None:
         with self.catalog._lock:
@@ -2738,6 +3729,10 @@ class QtMonitorWindow(QMainWindow):
             self._cat_nodes.clear()
             self._cat_sub_nodes.clear()
             self._cat_item_nodes.clear()
+            self._cat_pending_items.clear()
+            self._cat_checked_by_cat.clear()
+            self._cat_all_ids_by_cat.clear()
+            self._cat_total_items_count = 0
 
             selected_cats = set(self.config.selected_categories)
             cat_overrides = {
@@ -2757,16 +3752,27 @@ class QtMonitorWindow(QMainWindow):
 
                 cat_active = cat_key in selected_cats
                 allowed_ids = cat_overrides.get(cat_key) if cat_active else None
+                all_ids: list[str] = []
+                checked_ids: set[str] = set()
 
                 if not subgroups:
                     cat_node.setCheckState(0, Qt.Checked if cat_active else Qt.Unchecked)
                     cat_node.setText(0, f"{cat_ru} (0)")
+                    self._cat_all_ids_by_cat[cat_key] = all_ids
+                    self._cat_checked_by_cat[cat_key] = checked_ids
                     continue
 
                 is_flat = len(subgroups) == 1 and subgroups[0][0] == ""
                 for sub_key, sub_ru, sub_items in subgroups:
+                    for it in sub_items:
+                        all_ids.append(it.item_id)
+                        if cat_active and (allowed_ids is None or it.item_id in allowed_ids):
+                            checked_ids.add(it.item_id)
+
                     if is_flat:
-                        parent_node = cat_node
+                        self._cat_pending_items[(cat_key, "")] = list(sub_items)
+                        if sub_items:
+                            cat_node.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
                     else:
                         parent_node = QTreeWidgetItem(cat_node)
                         parent_node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
@@ -2774,26 +3780,13 @@ class QtMonitorWindow(QMainWindow):
                         parent_node.setFont(0, sub_font)
                         parent_node.setForeground(0, sub_fg)
                         self._cat_sub_nodes[(cat_key, sub_key)] = parent_node
+                        self._cat_pending_items[(cat_key, sub_key)] = list(sub_items)
+                        if sub_items:
+                            parent_node.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
 
-                    for it in sub_items:
-                        item_node = QTreeWidgetItem(parent_node)
-                        item_node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
-                        item_node.setData(0, Qt.UserRole, ("item", cat_key, it.item_id))
-                        item_node.setText(0, it.name_ru)
-                        item_node.setToolTip(
-                            0,
-                            f"{it.name_ru} [{it.subcategory_ru or it.category_ru}] · ID: {it.item_id}",
-                        )
-                        col = get_rarity_hex(it.category, it.color)
-                        if col:
-                            item_node.setForeground(0, QColor(col))
-                        pix = self.icon_loader.get_pixmap(it.item_id, 16, fetch_if_missing=False)
-                        if pix is not None:
-                            item_node.setIcon(0, QIcon(pix))
-                        checked = cat_active and (allowed_ids is None or it.item_id in allowed_ids)
-                        item_node.setCheckState(0, Qt.Checked if checked else Qt.Unchecked)
-                        self._cat_item_nodes[it.item_id] = item_node
-
+                self._cat_all_ids_by_cat[cat_key] = all_ids
+                self._cat_checked_by_cat[cat_key] = checked_ids
+                self._cat_total_items_count += len(all_ids)
                 self._refresh_cat_node_state(cat_key)
 
             self._restore_cat_expanded_keys(expanded_keys)
@@ -2817,9 +3810,41 @@ class QtMonitorWindow(QMainWindow):
 
         self._updating_cat_tree = True
         try:
-            if kind in ("cat", "sub"):
-                target = Qt.Checked if item.checkState(0) != Qt.Unchecked else Qt.Unchecked
+            if kind == "cat":
+                want_checked = item.checkState(0) != Qt.Unchecked
+                target = Qt.Checked if want_checked else Qt.Unchecked
+                if want_checked:
+                    self._cat_checked_by_cat[cat_key] = set(self._cat_all_ids_by_cat.get(cat_key, []))
+                else:
+                    self._cat_checked_by_cat[cat_key] = set()
                 self._set_subtree_check_state(item, target)
+            elif kind == "sub":
+                sub_key = meta[2] if len(meta) >= 3 else ""
+                want_checked = item.checkState(0) != Qt.Unchecked
+                target = Qt.Checked if want_checked else Qt.Unchecked
+                checked_set = self._cat_checked_by_cat.setdefault(cat_key, set())
+                pending = self._cat_pending_items.get((cat_key, sub_key))
+                if pending is not None:
+                    for it in pending:
+                        if want_checked:
+                            checked_set.add(it.item_id)
+                        else:
+                            checked_set.discard(it.item_id)
+                else:
+                    for j in range(item.childCount()):
+                        ch_meta = item.child(j).data(0, Qt.UserRole)
+                        if isinstance(ch_meta, tuple) and len(ch_meta) >= 3:
+                            if want_checked:
+                                checked_set.add(ch_meta[2])
+                            else:
+                                checked_set.discard(ch_meta[2])
+                self._set_subtree_check_state(item, target)
+            elif kind == "item" and len(meta) >= 3:
+                checked_set = self._cat_checked_by_cat.setdefault(cat_key, set())
+                if item.checkState(0) == Qt.Checked:
+                    checked_set.add(meta[2])
+                else:
+                    checked_set.discard(meta[2])
             if cat_key:
                 self._refresh_cat_node_state(cat_key)
         finally:
@@ -2828,6 +3853,13 @@ class QtMonitorWindow(QMainWindow):
         self._on_cats_changed()
 
     def _on_cat_node_expanded(self, node: QTreeWidgetItem) -> None:
+        meta_node = node.data(0, Qt.UserRole)
+        if isinstance(meta_node, tuple) and len(meta_node) >= 2:
+            if meta_node[0] == "cat":
+                self._materialize_node_items(node, meta_node[1], "")
+            elif meta_node[0] == "sub" and len(meta_node) >= 3:
+                self._materialize_node_items(node, meta_node[1], meta_node[2])
+
         fetched = 0
         for i in range(node.childCount()):
             ch = node.child(i)
@@ -2877,6 +3909,12 @@ class QtMonitorWindow(QMainWindow):
                 cat_ru = (cat_meta[2] if isinstance(cat_meta, tuple) and len(cat_meta) >= 3 else "").lower()
                 cat_match = q in cat_ru or q in cat_key.lower()
 
+                pending_flat = self._cat_pending_items.get((cat_key, ""))
+                if pending_flat is not None:
+                    has_flat_match = cat_match or any(item_matches_query(it, q) for it in pending_flat)
+                    if has_flat_match:
+                        self._materialize_node_items(cat_node, cat_key, "")
+
                 any_child_visible = False
                 for i in range(cat_node.childCount()):
                     ch = cat_node.child(i)
@@ -2885,6 +3923,16 @@ class QtMonitorWindow(QMainWindow):
                         sub_key = ch_meta[2] if len(ch_meta) >= 3 else ""
                         sub_ru = (ch_meta[3] if len(ch_meta) >= 4 else "").lower()
                         sub_match = cat_match or (q in sub_ru) or (q in sub_key.lower())
+
+                        pending_sub = self._cat_pending_items.get((cat_key, sub_key))
+                        if pending_sub is not None:
+                            has_sub_match = sub_match or any(item_matches_query(it, q) for it in pending_sub)
+                            if has_sub_match:
+                                self._materialize_node_items(ch, cat_key, sub_key)
+                            else:
+                                ch.setHidden(True)
+                                continue
+
                         any_sub_item_visible = False
                         for j in range(ch.childCount()):
                             item_node = ch.child(j)
@@ -2939,20 +3987,16 @@ class QtMonitorWindow(QMainWindow):
             cat_node = self._cat_nodes.get(cat_key)
             if cat_node is None:
                 continue
-            item_nodes = self._collect_item_nodes(cat_node)
-            if not item_nodes:
+            all_ids = self._cat_all_ids_by_cat.get(cat_key, [])
+            if not all_ids:
                 if cat_node.checkState(0) == Qt.Checked:
                     new_selected.append(cat_key)
                     if cat_key in self.config.category_selected_items:
                         new_overrides[cat_key] = list(self.config.category_selected_items[cat_key])
                 continue
-            checked_ids: list[str] = []
-            for n in item_nodes:
-                if n.checkState(0) == Qt.Checked:
-                    meta = n.data(0, Qt.UserRole)
-                    if isinstance(meta, tuple) and len(meta) >= 3:
-                        checked_ids.append(meta[2])
-            if len(checked_ids) == len(item_nodes):
+            checked_set = self._cat_checked_by_cat.get(cat_key, set())
+            checked_ids = [iid for iid in all_ids if iid in checked_set]
+            if len(checked_ids) == len(all_ids):
                 new_selected.append(cat_key)
             elif checked_ids:
                 new_selected.append(cat_key)
@@ -2969,6 +4013,10 @@ class QtMonitorWindow(QMainWindow):
         self._updating_cat_tree = True
         try:
             for cat_key, cat_node in self._cat_nodes.items():
+                if state:
+                    self._cat_checked_by_cat[cat_key] = set(self._cat_all_ids_by_cat.get(cat_key, []))
+                else:
+                    self._cat_checked_by_cat[cat_key] = set()
                 self._set_subtree_check_state(cat_node, target)
                 self._refresh_cat_node_state(cat_key)
         finally:
@@ -2977,14 +4025,24 @@ class QtMonitorWindow(QMainWindow):
 
     def _clear_dead_cache(self) -> None:
         removed = self.cache.clear_dead()
-        self.cache.save()
-        self._status_lbl.setText(f"Кэш временно пустых предметов очищен ({removed} записей).")
+        threading.Thread(target=self.cache.save, daemon=True, name="cache-save").start()
+        msg = f"Кэш пустых предметов очищен ({removed} записей)."
+        self._status_lbl.setText(msg)
+        show_toast(self, msg, kind="success")
 
     def _refresh_category_labels(self) -> None:
-        self._rebuild_category_tree()
         if self._side_panel.isVisible():
+            self._cat_tree_dirty = False
+            self._rebuild_category_tree()
             self._refresh_search_results()
-        self.market_page.refresh_catalog()
+        else:
+            self._cat_tree_dirty = True
+            self._update_cat_summary()
+        if self._active_page == "market":
+            self._market_cat_dirty = False
+            self.market_page.refresh_catalog()
+        else:
+            self._market_cat_dirty = True
 
     def _refresh_search_results(self) -> None:
         q = self._wl_search.text()
@@ -3034,17 +4092,20 @@ class QtMonitorWindow(QMainWindow):
         self._target_inp.setText("")
         self._refresh_watchlist_box()
         self.market_page.on_watchlist_changed()
+        show_toast(self, f"Добавлено в Избранное: {item.name_ru}", kind="success")
 
     def _remove_from_watchlist(self) -> None:
         row = self._wl_lb.currentRow()
         if row < 0 or row >= len(self._watchlist_ids):
             return
         item_id = self._watchlist_ids[row]
+        it = self.catalog.by_id.get(item_id)
         self.config.watchlist.pop(item_id, None)
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
         self._refresh_watchlist_box()
         self.market_page.on_watchlist_changed()
+        show_toast(self, f"Удалено из Избранного: {it.name_ru if it else item_id}", kind="info")
 
     def toggle_watchlist_item(self, item_id: str) -> bool:
         if item_id in self.config.watchlist:
@@ -3066,6 +4127,8 @@ class QtMonitorWindow(QMainWindow):
         active_keys = {d.lot_key for d in deals}
         for stale in [k for k in self._first_seen_ts if k not in active_keys]:
             del self._first_seen_ts[stale]
+        for stale in [k for k in self._deal_end_time_overrides if k not in active_keys]:
+            del self._deal_end_time_overrides[stale]
         for d in deals:
             if d.lot_key not in self._first_seen_ts:
                 self._first_seen_ts[d.lot_key] = now
@@ -3073,9 +4136,10 @@ class QtMonitorWindow(QMainWindow):
         if self._active_page != "monitor" or (throttle and self._is_window_hidden_or_minimized()):
             self._deals_render_dirty = True
             return
-        if throttle and self._has_been_shown and not self.isActiveWindow():
+        if throttle:
             now_mono = time.monotonic()
-            if (now_mono - self._last_deals_render_mono) < 2.0:
+            min_render_gap = 0.80 if self.isActiveWindow() else 2.0
+            if self._has_been_shown and (now_mono - self._last_deals_render_mono) < min_render_gap:
                 self._deals_render_dirty = True
                 return
         self._deals_render_dirty = False
@@ -3122,15 +4186,20 @@ class QtMonitorWindow(QMainWindow):
             return
         kept: list[DealResult] = []
         removed_any = False
+        changed_time = False
         for d in self.deals:
             if d.end_time_iso:
                 new_str = format_remaining_time(d.end_time_iso)
                 if new_str == "истёк":
                     removed_any = True
+                    self._deal_end_time_overrides.pop(d.lot_key, None)
                     continue
-                if new_str != d.end_time_str:
-                    d.end_time_str = new_str
+                prev_str = self._deal_end_time_overrides.get(d.lot_key, d.end_time_str)
+                if new_str != prev_str:
+                    self._deal_end_time_overrides[d.lot_key] = new_str
+                    changed_time = True
             kept.append(d)
+        self._deals_model.set_end_time_overrides(self._deal_end_time_overrides)
         if removed_any:
             self.deals = kept
             if self._active_page != "monitor" or self._is_window_hidden_or_minimized():
@@ -3138,12 +4207,12 @@ class QtMonitorWindow(QMainWindow):
             else:
                 self._render_deals()
         elif (
-            self._active_page == "monitor"
-            and self._deal_widgets
+            changed_time
+            and self._active_page == "monitor"
+            and self._deals_model.rowCount() > 0
             and not self._is_window_hidden_or_minimized()
         ):
-            for w in self._deal_widgets:
-                w.update()
+            self._deals_view.viewport().update()
 
     def _render_deals(self) -> None:
         self._last_deals_render_mono = time.monotonic()
@@ -3194,87 +4263,108 @@ class QtMonitorWindow(QMainWindow):
             or self.config.min_reliability > 0
         )
         self._reset_btn.setVisible(has_filters)
-        self._filter_bar.updateGeometry()
+        self._sync_preset_highlight()
+        self._update_summary_pills()
+        if not self._visible_deals:
+            self._update_empty_card_state()
 
-        vp_w = self._scroll.viewport().width()
-        feed_w = (vp_w - 36) if vp_w > 100 else None
-
-        self._scroll.setUpdatesEnabled(False)
-        try:
-            self._clear_layout_widgets(self._feat_lay)
-            self._clear_layout_widgets(self._earlier_lay)
-            self._deal_widgets.clear()
-
-            if not self._visible_deals:
-                self._empty_lbl.setVisible(True)
-                self._earlier_hdr.setVisible(False)
-                return
-
-            self._empty_lbl.setVisible(False)
-            now = time.time()
-            fresh_candidates = [
-                d
+        # Skip model reset if the visible deals list & visual config are unchanged
+        render_sig = (
+            self._inspected_lot_key,
+            self._sort_col,
+            self._sort_desc,
+            self.config.commission_pct,
+            self.config.snow_enabled,
+            tuple(
+                (d.lot_key, d.buyout_price, int(d.profit_total), d.reliability_score)
                 for d in self._visible_deals
-                if (now - self._deal_recency_ts(d)) <= 900.0
-                or (now - self._first_seen_ts.get(d.lot_key, now)) <= 180.0
-            ]
-            fresh_candidates.sort(
-                key=lambda d: (
-                    self._first_seen_ts.get(d.lot_key, 0.0),
-                    self._deal_recency_ts(d),
-                    d.profit_total,
-                ),
-                reverse=True,
+            ),
+        )
+        self._deals_model.set_end_time_overrides(self._deal_end_time_overrides)
+        if getattr(self, "_last_rendered_deals_sig", None) == render_sig and (self._deals_model.rowCount() > 0) == bool(self._visible_deals):
+            return
+        self._last_rendered_deals_sig = render_sig
+
+        if not self._visible_deals:
+            self._deals_model.set_entries(
+                [],
+                selected_lot_key=self._inspected_lot_key,
+                commission_pct=self.config.commission_pct,
+                snow_enabled=self.config.snow_enabled,
             )
-            featured = fresh_candidates[:6] if fresh_candidates else self._visible_deals[: min(5, len(self._visible_deals))]
+            self._deals_view.setVisible(False)
+            self._empty_card.setVisible(True)
+            return
 
-            feat_keys = {d.lot_key for d in featured}
-            earlier = [d for d in self._visible_deals if d.lot_key not in feat_keys]
+        now = time.time()
+        fresh_candidates = [
+            d
+            for d in self._visible_deals
+            if (now - self._deal_recency_ts(d)) <= 900.0
+            or (now - self._first_seen_ts.get(d.lot_key, now)) <= 180.0
+        ]
+        fresh_candidates.sort(
+            key=lambda d: (
+                self._first_seen_ts.get(d.lot_key, 0.0),
+                self._deal_recency_ts(d),
+                d.profit_total,
+            ),
+            reverse=True,
+        )
+        featured = fresh_candidates[:6] if fresh_candidates else self._visible_deals[: min(5, len(self._visible_deals))]
 
+        feat_keys = {d.lot_key for d in featured}
+        earlier = [d for d in self._visible_deals if d.lot_key not in feat_keys]
+
+        def _make_entry(kind: str, d: DealResult) -> _DealRowEntry:
+            it = self.catalog.by_id.get(d.item_id)
+            cat = d.category or (it.category if it is not None else "")
+            col = d.item_color if d.category else (it.color if it is not None else d.item_color)
+            qlt = d.tier[0] if cat == "artefact" else None
+            rkey = resolve_rarity_tier(cat, col, qlt=qlt) or "DEFAULT"
+            pcfg = RARITY_PALETTE.get(rkey, RARITY_PALETTE["DEFAULT"])
+            m_roll = _ROLL_RE.search(d.display_name)
+            r_txt = f"ролл {m_roll.group(1)}%" if m_roll else ""
+            fs_ts = self._first_seen_ts.get(d.lot_key, now)
+            rec_ts = self._deal_recency_ts(d) if d.start_time_iso else fs_ts
+            return _DealRowEntry(
+                kind=kind,
+                deal=d,
+                item=it,
+                rarity_key=rkey,
+                palette_cfg=pcfg,
+                cat_short=CAT_SHORT_MAP.get(cat, "ПРОЧ"),
+                rarity_name=RARITY_FULL_RU.get(rkey, "Обычный"),
+                roll_txt=r_txt,
+                recency_ts=rec_ts,
+                first_seen_ts=fs_ts,
+            )
+
+        rows: list[_DealRowEntry] = []
+        if featured:
+            rows.append(_DealRowEntry(kind="header", header_text=f"🔥 СВЕЖИЕ ВЫГОДНЫЕ ЛОТЫ · {len(featured)}", header_muted=False))
             for d in featured:
-                w = DealCardWidget(
-                    d,
-                    self.catalog.by_id.get(d.item_id),
-                    self.icon_loader,
-                    commission_pct=self.config.commission_pct,
-                    first_seen_ts=self._first_seen_ts.get(d.lot_key, now),
-                    snow_enabled=self.config.snow_enabled,
-                    selected=(d.lot_key == self._inspected_lot_key),
-                    initial_width=feed_w,
-                )
-                self._connect_deal_widget(w)
-                self._feat_lay.addWidget(w)
-                self._deal_widgets.append(w)
+                rows.append(_make_entry("featured", d))
+        if earlier:
+            rows.append(_DealRowEntry(kind="header", header_text=f"🕒 РАНЕЕ НАЙДЕННЫЕ · {len(earlier)}", header_muted=True))
+            for d in earlier:
+                rows.append(_make_entry("earlier", d))
 
-            if earlier:
-                self._earlier_hdr.setText(f"РАНЕЕ · {len(earlier)}")
-                self._earlier_hdr.setVisible(True)
-                for d in earlier:
-                    w = EarlierDealRowWidget(
-                        d,
-                        self.catalog.by_id.get(d.item_id),
-                        self.icon_loader,
-                        commission_pct=self.config.commission_pct,
-                        first_seen_ts=self._first_seen_ts.get(d.lot_key, now),
-                        snow_enabled=self.config.snow_enabled,
-                        selected=(d.lot_key == self._inspected_lot_key),
-                        initial_width=feed_w,
-                    )
-                    self._connect_deal_widget(w)
-                    self._earlier_lay.addWidget(w)
-                    self._deal_widgets.append(w)
-            else:
-                self._earlier_hdr.setVisible(False)
-        finally:
-            self._scroll.setUpdatesEnabled(True)
-
-    def _connect_deal_widget(self, w: _BaseDealItemWidget) -> None:
-        w.clicked.connect(self._on_deal_clicked)
-        w.double_clicked.connect(self._on_deal_double_clicked)
+        vbar = self._deals_view.verticalScrollBar()
+        prev_scroll = vbar.value() if vbar is not None else 0
+        self._empty_card.setVisible(False)
+        self._deals_view.setVisible(True)
+        self._deals_model.set_entries(
+            rows,
+            selected_lot_key=self._inspected_lot_key,
+            commission_pct=self.config.commission_pct,
+            snow_enabled=self.config.snow_enabled,
+        )
+        if vbar is not None and prev_scroll > 0:
+            vbar.setValue(min(prev_scroll, vbar.maximum()))
 
     def _on_icon_ready(self, item_id: str) -> None:
-        for w in self._deal_widgets:
-            w.on_icon_ready(item_id)
+        self._deals_model.notify_icon_ready(item_id)
         node = self._cat_item_nodes.get(item_id)
         if node is not None:
             pix = self.icon_loader.get_pixmap(item_id, 16, fetch_if_missing=False)
@@ -3282,11 +4372,7 @@ class QtMonitorWindow(QMainWindow):
                 node.setIcon(0, QIcon(pix))
 
     def _update_deal_selection(self) -> None:
-        for w in self._deal_widgets:
-            want = w.deal.lot_key == self._inspected_lot_key
-            if w.selected != want:
-                w.selected = want
-                w.update()
+        self._deals_model.set_selected_lot_key(self._inspected_lot_key)
 
     def _on_deal_clicked(self, deal: DealResult) -> None:
         self._inspected_item_id = deal.item_id
@@ -3297,13 +4383,17 @@ class QtMonitorWindow(QMainWindow):
         self._inspected_market_source = deal.market_source
         self._inspected_from_deal = True
         self._ob_same_tier_chk.setEnabled(True)
+        was_hidden = not self._ob_panel.isVisible()
         self._ob_panel.setVisible(True)
+        if was_hidden:
+            fade_in_widget(self._ob_panel, duration_ms=140, start_opacity=0.82)
         self._render_order_book()
         self._update_deal_selection()
 
     def _on_deal_double_clicked(self, deal: DealResult) -> None:
         QApplication.clipboard().setText(deal.item_name)
         self._status_lbl.setText(f"Скопировано в буфер обмена: {deal.item_name}")
+        show_toast(self, f"Скопировано: {deal.item_name}", kind="success")
 
     # --- Order Book Inspector ---
 
@@ -3338,7 +4428,10 @@ class QtMonitorWindow(QMainWindow):
             self._inspected_market_unit = None
             self._inspected_market_source = ""
         self._ob_same_tier_chk.setEnabled(False)
+        was_hidden = not self._ob_panel.isVisible()
         self._ob_panel.setVisible(True)
+        if was_hidden:
+            fade_in_widget(self._ob_panel, duration_ms=140, start_opacity=0.82)
 
         cached = self.monitor.get_cached_lots(self.config.mode, self.config.region, item.item_id)
         self._render_order_book()
@@ -3375,7 +4468,11 @@ class QtMonitorWindow(QMainWindow):
                 )
             except Exception as exc:
                 err = str(exc)
-            self._ob_fetch_done.emit(req_seq, err)
+            if not self._ob_stop_event.is_set():
+                try:
+                    self._ob_fetch_done.emit(req_seq, err)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_w, daemon=True).start()
 
@@ -3389,10 +4486,10 @@ class QtMonitorWindow(QMainWindow):
             self._render_order_book()
 
     def _render_order_book(self) -> None:
-        self._ob_table.setRowCount(0)
-        self._ob_hist_table.setRowCount(0)
         item_id = self._inspected_item_id
         if not item_id:
+            self._ob_table.setRowCount(0)
+            self._ob_hist_table.setRowCount(0)
             return
         item = self.catalog.by_id.get(item_id)
         cached = self.monitor.get_cached_lots(self.config.mode, self.config.region, item_id)
@@ -3405,13 +4502,13 @@ class QtMonitorWindow(QMainWindow):
             if is_art or only_tier != (0, 0):
                 tier_label = f" [{format_tier_label(only_tier, is_artefact=is_art)}]"
 
-        title_fg = "#eef2f9"
+        title_fg = "#f3f1ed"
         if item is not None:
             if item.category == "artefact":
                 if only_tier is not None:
-                    title_fg = get_rarity_hex("artefact", item.color, qlt=only_tier[0]) or "#eef2f9"
+                    title_fg = get_rarity_hex("artefact", item.color, qlt=only_tier[0]) or "#f3f1ed"
             else:
-                title_fg = get_rarity_hex(item.category, item.color) or "#eef2f9"
+                title_fg = get_rarity_hex(item.category, item.color) or "#f3f1ed"
         self._ob_title_lbl.setText(f"Стакан: {self._inspected_item_name}{tier_label}")
         self._ob_title_lbl.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {title_fg};")
 
@@ -3443,6 +4540,7 @@ class QtMonitorWindow(QMainWindow):
         self._ob_tabs.setTabText(1, f"История продаж ({len(shown_hist)})")
 
         if cached is None:
+            self._ob_table.setRowCount(0)
             self._inspected_lots_ts = 0.0
             self._ob_tabs.setTabText(0, "Стакан (0)")
             self._ob_stats_lbl.setText("Нет данных стакана в кэше — нажмите «↻ Обновить» для загрузки.")
@@ -3511,6 +4609,7 @@ class QtMonitorWindow(QMainWindow):
         if self._inspected_item_name:
             QApplication.clipboard().setText(self._inspected_item_name)
             self._status_lbl.setText(f"Скопировано в буфер обмена: {self._inspected_item_name}")
+            show_toast(self, f"Скопировано: {self._inspected_item_name}", kind="success")
 
     # --- Monitor Controls, API, Updates & Event Polling ---
 
@@ -3526,6 +4625,8 @@ class QtMonitorWindow(QMainWindow):
         def _on_save() -> None:
             self._save_config(save_credentials=True)
             self.monitor.update_config(self.config)
+            self._refresh_mode_badge()
+            show_toast(self, "Настройки EXBO API сохранены", kind="success")
 
         dlg = QtApiSettingsDialog(self, self.config, self.api, _on_save)
         dlg.exec()
@@ -3534,7 +4635,8 @@ class QtMonitorWindow(QMainWindow):
         def _w() -> None:
             try:
                 res = check_for_updates(APP_VERSION)
-                self._silent_update_signal.emit(res)
+                if not self._did_shutdown:
+                    self._silent_update_signal.emit(res)
             except Exception:
                 pass
 
@@ -3563,32 +4665,71 @@ class QtMonitorWindow(QMainWindow):
 
     def _toggle_monitor(self) -> None:
         if self.monitor.is_running:
+            self._start_stopping = True
             self.monitor.stop()
-            self._start_btn.setText("Остановка...")
+            self._sync_start_btn_text()
+            self._set_pulse_state("paused")
+            self._pill_speed.set_value("остановка...", accent=UI_COLORS["amber_soft"])
             return
         self._sync_config_from_ui()
         if not self._ensure_prod_credentials():
             return
-        self._start_btn.setText("⏹ Стоп")
+        self._start_stopping = False
         self._start_btn.setProperty("running", "true")
         self._start_btn.style().unpolish(self._start_btn)
         self._start_btn.style().polish(self._start_btn)
+        self._set_pulse_state("running")
+        self._pill_speed.set_value("старт...", accent=UI_COLORS["green_soft"])
         self.monitor.start(self.config)
+        self._sync_start_btn_text()
+        self._update_empty_card_state()
         self._sync_poll_timer_interval()
+        show_toast(self, "Сканер запущен", kind="success")
 
     def _apply_progress_ui(self, latest_progress: tuple) -> None:
         self._last_progress_render_mono = time.monotonic()
         checked, total, skipped, found, rps, cur_name, rem, lim = latest_progress[1:9]
         cd = float(latest_progress[9]) if len(latest_progress) > 9 else 0.0
-        self._progress.setValue(int((checked / max(1, total)) * 100.0))
-        rl_txt = f" | Лимит: {rem}/{lim}" if rem is not None and lim is not None else ""
+        pct = int((checked / max(1, total)) * 100.0)
+        if self._progress.value() != pct:
+            self._progress.setValue(pct)
+
+        # Safely read optional extended speed/ETA metrics from progress[10] or monitor.scan_metrics
+        metrics = (
+            latest_progress[10]
+            if len(latest_progress) > 10 and isinstance(latest_progress[10], dict)
+            else (getattr(self.monitor, "scan_metrics", None) or {})
+        )
+        if not isinstance(metrics, dict):
+            metrics = {}
+        ips = metrics.get("items_per_sec")
+        eta_sec = metrics.get("eta_sec")
+        skipped_tot = metrics.get("skipped_total")
+        cache_hit = metrics.get("cache_hit_pct")
+        eta_txt = ""
+        if isinstance(eta_sec, (int, float)) and eta_sec > 0:
+            eta_i = int(round(eta_sec))
+            eta_txt = f" · ~{eta_i // 60}м {eta_i % 60:02d}с" if eta_i >= 60 else f" · ~{eta_i}с"
+
+        skip_display = int(skipped_tot) if isinstance(skipped_tot, (int, float)) and skipped_tot > skipped else skipped
+        cache_txt = f" | Кэш: {float(cache_hit):.0f}%" if isinstance(cache_hit, (int, float)) and cache_hit > 0 else ""
+        rl_txt = f" | Лимит API: {rem}/{lim}" if rem is not None and lim is not None else ""
         if cd >= 0.5:
+            self._set_pulse_state("paused")
+            self._pill_speed.set_value(f"пауза {cd:.0f}с", accent=UI_COLORS["amber_soft"])
             self._status_lbl.setText(
                 f"Проверено {checked}/{total} | Пауза лимита {cd:.0f}с{rl_txt} | Найдено: {found} | {cur_name}"
             )
         else:
+            self._set_pulse_state("running")
+            speed_str = (
+                f"{float(ips):.1f} пр/с{eta_txt}"
+                if isinstance(ips, (int, float)) and ips > 0
+                else f"~{rps:.1f} запр/с{eta_txt}"
+            )
+            self._pill_speed.set_value(speed_str, accent=UI_COLORS["green_soft"])
             self._status_lbl.setText(
-                f"Проверено {checked}/{total} (пустых: {skipped}) | ~{rps:.1f} запр/с{rl_txt} | Найдено: {found} | {cur_name}"
+                f"Проверено {checked}/{total} (пропущено: {skip_display}) | {speed_str}{cache_txt}{rl_txt} | Найдено: {found} | {cur_name}"
             )
 
     def _poll_events(self) -> None:
@@ -3597,6 +4738,7 @@ class QtMonitorWindow(QMainWindow):
         latest_progress = None
         latest_deals = None
         total_new_deals = 0
+        error_msgs: list[str] = []
 
         try:
             while True:
@@ -3612,17 +4754,29 @@ class QtMonitorWindow(QMainWindow):
                 elif kind == "status":
                     self._status_lbl.setText(str(ev[1]))
                 elif kind == "error":
-                    self._status_lbl.setText(f"Ошибка: {ev[1]}")
-                    QMessageBox.critical(self, "Ошибка API", str(ev[1]))
+                    msg = str(ev[1])
+                    if msg not in error_msgs:
+                        error_msgs.append(msg)
                 elif kind == "stopped":
                     stopped_seen = True
-                    self._start_btn.setText("▶ Старт")
+                    self._start_stopping = False
                     self._start_btn.setProperty("running", "false")
                     self._start_btn.style().unpolish(self._start_btn)
                     self._start_btn.style().polish(self._start_btn)
+                    self._sync_start_btn_text()
+                    self._set_pulse_state("idle")
+                    self._pill_speed.set_value("пауза", accent=UI_COLORS["text_secondary"])
+                    self._update_empty_card_state()
                     self._sync_poll_timer_interval()
+                    show_toast(self, "Сканер остановлен", kind="info")
         except queue.Empty:
             pass
+
+        if error_msgs:
+            self._set_pulse_state("error")
+            shown_err = error_msgs[-1] if len(error_msgs) == 1 else f"{error_msgs[-1]}\n(+ ещё {len(error_msgs) - 1} ошибок)"
+            self._status_lbl.setText(f"Ошибка: {error_msgs[-1]}")
+            QMessageBox.critical(self, "Ошибка API", shown_err)
 
         if latest_deals is not None:
             self.populate_deals(latest_deals, throttle=True)
@@ -3635,7 +4789,10 @@ class QtMonitorWindow(QMainWindow):
             self._deals_render_dirty
             and self._active_page == "monitor"
             and not self._is_window_hidden_or_minimized()
-            and (self.isActiveWindow() or (time.monotonic() - self._last_deals_render_mono) >= 2.0)
+            and (
+                (time.monotonic() - self._last_deals_render_mono)
+                >= (0.80 if self.isActiveWindow() else 2.0)
+            )
         ):
             self._deals_render_dirty = False
             self._render_deals()
@@ -3664,6 +4821,7 @@ class QtMonitorWindow(QMainWindow):
         self._did_shutdown = True
         self._poll_timer.stop()
         self._freshness_timer.stop()
+        self._save_config_timer.stop()
         self._ob_stop_event.set()
         self.market_page.shutdown()
         self.loot_page.shutdown()
@@ -3672,6 +4830,7 @@ class QtMonitorWindow(QMainWindow):
         self.player_page.shutdown()
         self.icon_loader.shutdown()
         self._sync_config_from_ui()
+        self._flush_config_save()
         self.monitor.stop()
         if hasattr(self.api, "close"):
             self.api.close()

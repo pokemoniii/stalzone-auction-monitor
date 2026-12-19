@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from analyzer import atomic_write_json
+
 
 REGIONS: tuple[str, ...] = ("ru", "eu", "na", "sea")
 MAX_RECENT_PLAYERS = 10
@@ -192,6 +194,7 @@ KNOWN_STATS: dict[str, tuple[str, str, str]] = {
     "completed-ops": ("Операций пройдено", "modes", ""),
     "big-cleanup-completed-ops": ("Операций «Большая уборка» пройдено", "modes", ""),
     "focus-completed-ops": ("Операций «Фокусировка» пройдено", "modes", ""),
+    "sea-alienation-completed-ops": ("Операций «Море отчуждения» пройдено", "modes", ""),
     "sea-anienation-completed-ops": ("Операций «Море отчуждения» пройдено", "modes", ""),
     "kills-ops": ("Противников убито в Операциях", "modes", ""),
     "big-cleanup-max-key-ops": ("Макс. допуск «Большая уборка»", "modes", ""),
@@ -794,7 +797,7 @@ def _build_computed_hidden_stats(stats: list[StatEntry]) -> list[StatEntry]:
             )
         )
 
-    kills = _get("kil", "kil-pla", "pla-kil", "kills")
+    kills = _get("kil", "kil-pla", "pla-kil", "kills", "player-kills")
     deaths = _get("dea", "deaths")
     assists = _get("ast", "assists")
     if kills is not None and deaths is not None and assists is not None and (kills + deaths + assists) > 0:
@@ -1001,9 +1004,8 @@ def load_recent_players(path: Path) -> list[RecentPlayerEntry]:
 
 def save_recent_players(path: Path, entries: list[RecentPlayerEntry]) -> None:
     """Persist recent player searches / bookmarks to JSON file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = [asdict(e) for e in entries]
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(path, payload, indent=2)
 
 
 def record_recent_player(
@@ -1189,10 +1191,7 @@ def _load_all_clan_histories(path: Path) -> dict[str, list[dict[str, Any]]]:
         return {}
 
 
-def load_player_clan_history(path: Path, region: str, username: str) -> list[ClanHistoryEvent]:
-    """Load locally tracked clan history events for a specific player (newest first)."""
-    all_hist = _load_all_clan_histories(path)
-    raw_events = all_hist.get(_player_history_key(region, username), [])
+def _parse_clan_history_events(raw_events: Any) -> list[ClanHistoryEvent]:
     out: list[ClanHistoryEvent] = []
     if not isinstance(raw_events, list):
         return out
@@ -1214,13 +1213,19 @@ def load_player_clan_history(path: Path, region: str, username: str) -> list[Cla
     return out
 
 
+def load_player_clan_history(path: Path, region: str, username: str) -> list[ClanHistoryEvent]:
+    """Load locally tracked clan history events for a specific player (newest first)."""
+    all_hist = _load_all_clan_histories(path)
+    return _parse_clan_history_events(all_hist.get(_player_history_key(region, username), []))
+
+
 def record_player_clan_snapshot(path: Path, profile: PlayerProfile) -> list[ClanHistoryEvent]:
     """Record a player's current clan state if it changed since the last observation."""
     if not profile.username:
         return []
     all_hist = _load_all_clan_histories(path)
     key = _player_history_key(profile.region, profile.username)
-    existing = load_player_clan_history(path, profile.region, profile.username)
+    existing = _parse_clan_history_events(all_hist.get(key, []))
 
     cur_cid = profile.clan.clan_id if profile.clan else ""
     cur_tag = profile.clan.tag if profile.clan else ""
@@ -1261,7 +1266,6 @@ def record_player_clan_snapshot(path: Path, profile: PlayerProfile) -> list[Clan
     )
     updated = [new_ev] + existing[:29]
     all_hist[key] = [asdict(e) for e in updated]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(all_hist, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(path, all_hist, indent=2)
     return updated
 
