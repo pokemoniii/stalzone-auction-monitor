@@ -12,3 +12,6 @@ venv/
 .env
 *.log
 updates/
+*.exe
+launcher/target/
+ui_backup/

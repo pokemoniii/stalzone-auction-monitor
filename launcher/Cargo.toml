@@ -1,0 +1,13 @@
+[package]
+name = "stalzone-launcher"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+strip = true
+opt-level = "s"
+lto = true
+codegen-units = 1

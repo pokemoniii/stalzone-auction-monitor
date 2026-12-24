@@ -162,6 +162,7 @@ def _make_inline_group(*widgets: QWidget, spacing: int = 6) -> QWidget:
     for w in widgets:
         lay.addWidget(w)
     return box
+from qt_hideout import QtHideoutCraftPage
 from qt_player import QtPlayerViewerPage
 from updater import (
     APP_VERSION,
@@ -2177,6 +2178,14 @@ class QtMonitorWindow(QMainWindow):
         )
         sb.addWidget(self._tab_player, 0, Qt.AlignHCenter)
 
+        self._tab_hideout = _make_dock_tab(
+            "🛠", "Убежище",
+            "Крафт в убежище (Ctrl+7)",
+            "Мониторинг цен ингредиентов и готового крафта: показывает, что выгодно покупать и крафтить в убежище.",
+            "hideout",
+        )
+        sb.addWidget(self._tab_hideout, 0, Qt.AlignHCenter)
+
         sb.addStretch(1)
 
         self._snow_btn = QPushButton("❄")
@@ -2714,6 +2723,21 @@ class QtMonitorWindow(QMainWindow):
         )
         self._pages.addWidget(self.player_page)
 
+        # Hideout Craft Profit Monitor page
+        self.hideout_page = QtHideoutCraftPage(
+            config=self.config,
+            catalog=self.catalog,
+            api=self.api,
+            cache=self.cache,
+            monitor=self.monitor,
+            icon_loader=self.icon_loader,
+            data_dir=data_dir,
+            on_status=self._set_status_safe,
+            on_ensure_credentials=self._ensure_prod_credentials,
+            on_open_in_market=self.open_item_in_market,
+        )
+        self._pages.addWidget(self.hideout_page)
+
         # 3. Footer
         footer = QFrame()
         footer.setObjectName("statusFooter")
@@ -2994,6 +3018,7 @@ class QtMonitorWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.switch_page("builds"))
         QShortcut(QKeySequence("Ctrl+5"), self, activated=lambda: self.switch_page("buyout"))
         QShortcut(QKeySequence("Ctrl+6"), self, activated=lambda: self.switch_page("player"))
+        QShortcut(QKeySequence("Ctrl+7"), self, activated=lambda: self.switch_page("hideout"))
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self._on_ctrl_v)
         QShortcut(
             QKeySequence("F5"),
@@ -3009,6 +3034,8 @@ class QtMonitorWindow(QMainWindow):
             self.buyout_page._start_fetch_prices(force_refresh=True)
         elif self._active_page == "player":
             self.player_page.refresh_current()
+        elif self._active_page == "hideout":
+            self.hideout_page.refresh_current()
 
     def _on_ctrl_v(self) -> None:
         if self._active_page != "loot":
@@ -3297,9 +3324,11 @@ class QtMonitorWindow(QMainWindow):
                 self.builds_page.on_context_changed()
                 self.buyout_page.on_context_changed()
                 self.player_page.on_context_changed()
+                self.hideout_page.on_context_changed()
             elif comm_changed:
                 self.loot_page.on_context_changed()
                 self.buyout_page.on_context_changed()
+                self.hideout_page._recalculate_and_render()
             if mode_changed or comm_changed or pct_changed:
                 self._render_deals()
 
@@ -3346,6 +3375,7 @@ class QtMonitorWindow(QMainWindow):
             self.builds_page.on_context_changed()
             self.buyout_page.on_context_changed()
             self.player_page.on_context_changed()
+            self.hideout_page.on_context_changed()
         self._save_config(save_credentials=False)
         self.monitor.update_config(self.config)
 
@@ -3499,6 +3529,7 @@ class QtMonitorWindow(QMainWindow):
             "builds": ("Конструктор сборок", "Подбор артефактов, контейнеров, брони и расчёт стоимости"),
             "buyout": ("Калькулятор скупки", "Быстрый расчёт офферов и генератор прайс-листов в чат"),
             "player": ("Профиль игрока и клана", "Поиск персонажа, статистика, достижения и состав клана"),
+            "hideout": ("Крафт в убежище", "Мониторинг ингредиентов и готовых крафтов · расчёт чистой прибыли и ROI"),
         }
         if hasattr(self, "_page_title_lbl") and page_name in _PAGE_META:
             t_txt, s_txt = _PAGE_META[page_name]
@@ -3510,6 +3541,7 @@ class QtMonitorWindow(QMainWindow):
         self._tab_builds.setChecked(page_name == "builds")
         self._tab_buyout.setChecked(page_name == "buyout")
         self._tab_player.setChecked(page_name == "player")
+        self._tab_hideout.setChecked(page_name == "hideout")
         prev_idx = self._pages.currentIndex()
         if page_name == "monitor":
             self.market_page.set_active(False)
@@ -3517,6 +3549,7 @@ class QtMonitorWindow(QMainWindow):
             self.builds_page.set_active(False)
             self.buyout_page.set_active(False)
             self.player_page.set_active(False)
+            self.hideout_page.set_active(False)
             self._pages.setCurrentIndex(0)
             self._snow.set_paused(self._should_pause_snow())
             if self._deals_render_dirty and not self._is_window_hidden_or_minimized():
@@ -3528,6 +3561,7 @@ class QtMonitorWindow(QMainWindow):
             self.builds_page.set_active(False)
             self.buyout_page.set_active(False)
             self.player_page.set_active(False)
+            self.hideout_page.set_active(False)
             self._pages.setCurrentIndex(1)
             if self._market_cat_dirty:
                 self._market_cat_dirty = False
@@ -3539,6 +3573,7 @@ class QtMonitorWindow(QMainWindow):
             self.builds_page.set_active(False)
             self.buyout_page.set_active(False)
             self.player_page.set_active(False)
+            self.hideout_page.set_active(False)
             self._pages.setCurrentIndex(2)
             self.loot_page.set_active(True)
         elif page_name == "builds":
@@ -3547,6 +3582,7 @@ class QtMonitorWindow(QMainWindow):
             self.loot_page.set_active(False)
             self.buyout_page.set_active(False)
             self.player_page.set_active(False)
+            self.hideout_page.set_active(False)
             self._pages.setCurrentIndex(3)
             self.builds_page.set_active(True)
         elif page_name == "buyout":
@@ -3555,16 +3591,27 @@ class QtMonitorWindow(QMainWindow):
             self.loot_page.set_active(False)
             self.builds_page.set_active(False)
             self.player_page.set_active(False)
+            self.hideout_page.set_active(False)
             self._pages.setCurrentIndex(4)
             self.buyout_page.set_active(True)
+        elif page_name == "player":
+            self._snow.set_paused(True)
+            self.market_page.set_active(False)
+            self.loot_page.set_active(False)
+            self.builds_page.set_active(False)
+            self.buyout_page.set_active(False)
+            self.hideout_page.set_active(False)
+            self._pages.setCurrentIndex(5)
+            self.player_page.set_active(True)
         else:
             self._snow.set_paused(True)
             self.market_page.set_active(False)
             self.loot_page.set_active(False)
             self.builds_page.set_active(False)
             self.buyout_page.set_active(False)
-            self._pages.setCurrentIndex(5)
-            self.player_page.set_active(True)
+            self.player_page.set_active(False)
+            self._pages.setCurrentIndex(6)
+            self.hideout_page.set_active(True)
 
         # AnimatedStackedWidget handles page transition automatically on setCurrentIndex
 
@@ -4828,6 +4875,7 @@ class QtMonitorWindow(QMainWindow):
         self.builds_page.shutdown()
         self.buyout_page.shutdown()
         self.player_page.shutdown()
+        self.hideout_page.shutdown()
         self.icon_loader.shutdown()
         self._sync_config_from_ui()
         self._flush_config_save()

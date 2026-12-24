@@ -19,6 +19,21 @@ LISTING_URLS = [
 
 UNTRADABLE_STATES = {"PERSONAL_ON_GET", "PERSONAL_DROP_ON_GET", "PERSONAL_ON_PICKUP"}
 
+# Translation key prefixes (name.key) for item classes that can never be listed on the auction
+NON_AUCTION_KEY_PREFIXES: tuple[str, ...] = (
+    "item.amm.",
+    "item.12738.",
+    "item.exp.",
+    "item.plate.",
+    "item.part.",
+    "item.tmp.",
+    "item.clan.",
+    "item.coupon.",
+    "item.keyholder.",
+    "item.stash_placer.",
+    "item.28625.",
+)
+
 CATEGORY_RU = {
     "artefact": "Артефакты",
     "armor": "Костюмы",
@@ -370,6 +385,9 @@ def parse_listing_entries(raw_entries: list[dict]) -> list[ItemInfo]:
             continue
 
         name_obj = entry.get("name")
+        name_key = name_obj.get("key", "") if isinstance(name_obj, dict) else ""
+        if isinstance(name_key, str) and name_key.startswith(NON_AUCTION_KEY_PREFIXES):
+            continue
         lines_obj = name_obj.get("lines") if isinstance(name_obj, dict) else None
         lines = lines_obj if isinstance(lines_obj, dict) else {}
         name_ru = (lines.get("ru") or lines.get("en") or item_id).strip()
@@ -603,7 +621,6 @@ class ItemCatalog:
             cat_ru = CATEGORY_RU[cat_key]
             cat_items = by_cat.get(cat_key, [])
             if not cat_items:
-                tree.append((cat_key, cat_ru, []))
                 continue
 
             has_named_subs = any(it.subcategory for it in cat_items)
