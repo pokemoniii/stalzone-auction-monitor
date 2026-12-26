@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::analyzer::{
     analyze_item_market, build_order_book, compact_lots, compute_liquidity_and_max_lot,
-    deal_matches_filters, evaluate_lots, is_history_stale_or_empty, safe_i64, DiskCache,
+    deal_matches_filters, evaluate_lots, format_remaining_time, is_history_stale_or_empty,
+    safe_i64, DiskCache,
 };
 use crate::api_client::{get_speed_preset, StalzoneApiClient};
 use crate::catalog::{is_deep_qlt_scan_id, ItemCatalog};
@@ -236,6 +237,7 @@ pub fn sort_deals_newest_first(deals: &mut [DealResult]) {
 
 struct MonitorState {
     deals: Vec<DealResult>,
+    deals_map: HashMap<String, DealResult>,
     seen_lot_keys: HashSet<String>,
     first_seen_ts: HashMap<String, f64>,
     hot_ids: HashSet<String>,
@@ -251,6 +253,7 @@ impl Default for MonitorState {
     fn default() -> Self {
         Self {
             deals: Vec::new(),
+            deals_map: HashMap::new(),
             seen_lot_keys: HashSet::new(),
             first_seen_ts: HashMap::new(),
             hot_ids: HashSet::new(),
@@ -384,6 +387,20 @@ impl AuctionMonitor {
         }
     }
 
+    pub fn clear_deals(&self) {
+        {
+            let mut st = self.state.lock();
+            st.deals.clear();
+            st.deals_map.clear();
+            st.seen_lot_keys.clear();
+            st.first_seen_ts.clear();
+        }
+        self.emit(MonitorEvent::Deals {
+            deals: Vec::new(),
+            new_count: 0,
+        });
+    }
+
     async fn run_loop(self: &Arc<Self>, cancel: CancellationToken) {
         let mut cycle_num = 0usize;
         self.emit(MonitorEvent::Status {
@@ -418,7 +435,6 @@ impl AuctionMonitor {
             let mut skipped_cold = 0usize;
             let mut skipped_cheap = 0usize;
             let mut skipped_filter = 0usize;
-            let mut cycle_deals: Vec<DealResult> = Vec::new();
             let mut new_deals_count = 0usize;
 
             let sem = Arc::new(Semaphore::new(workers));
@@ -482,7 +498,7 @@ impl AuctionMonitor {
                         if st.seen_lot_keys.insert(d.lot_key.clone()) {
                             new_deals_count += 1;
                         }
-                        cycle_deals.push(d);
+                        st.deals_map.insert(d.lot_key.clone(), d);
                     }
                     deals_dirty = true;
                 }
@@ -516,9 +532,13 @@ impl AuctionMonitor {
                     {
                         let mut st = self.state.lock();
                         st.metrics = metrics.clone();
-                        if deals_dirty && !cycle_deals.is_empty() {
-                            let mut sorted = cycle_deals.clone();
+                        if deals_dirty && !st.deals_map.is_empty() {
+                            let mut sorted: Vec<DealResult> =
+                                st.deals_map.values().cloned().collect();
                             sort_deals_newest_first(&mut sorted);
+                            if sorted.len() > 500 {
+                                sorted.truncate(500);
+                            }
                             st.deals = sorted.clone();
                             drop(st);
                             self.emit(MonitorEvent::Deals {
@@ -542,14 +562,27 @@ impl AuctionMonitor {
 
             if !cancel.is_cancelled() {
                 let mut st = self.state.lock();
+                // Prune only expired deals; keep previously seen active deals across cycles.
+                let now_utc = chrono::Utc::now();
+                st.deals_map.retain(|_, d| {
+                    d.end_time_iso.is_empty()
+                        || format_remaining_time(&d.end_time_iso, Some(now_utc)) != "истёк"
+                });
+                let mut sorted: Vec<DealResult> = st.deals_map.values().cloned().collect();
+                sort_deals_newest_first(&mut sorted);
+                if sorted.len() > 500 {
+                    sorted.truncate(500);
+                    let keep: HashSet<String> =
+                        sorted.iter().map(|d| d.lot_key.clone()).collect();
+                    st.deals_map.retain(|k, _| keep.contains(k));
+                }
                 let active_keys: HashSet<String> =
-                    cycle_deals.iter().map(|d| d.lot_key.clone()).collect();
+                    st.deals_map.keys().cloned().collect();
                 st.first_seen_ts.retain(|k, _| active_keys.contains(k));
-                sort_deals_newest_first(&mut cycle_deals);
-                st.deals = cycle_deals.clone();
+                st.deals = sorted.clone();
                 drop(st);
                 self.emit(MonitorEvent::Deals {
-                    deals: cycle_deals,
+                    deals: sorted,
                     new_count: new_deals_count,
                 });
             }

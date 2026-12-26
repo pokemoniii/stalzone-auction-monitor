@@ -86,20 +86,36 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
       ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
       : 0;
 
+  const latestAsset = result?.latest?.assets?.find(
+    (a) => a.name === "STALZONE-Auction-Monitor.exe"
+  ) ?? result?.latest?.assets?.[0];
+  const resolvedVersion = result?.latest_version || result?.latest?.version || null;
+  const resolvedName = result?.release_name || result?.latest?.name || "";
+  const resolvedAssetUrl = result?.asset_url || latestAsset?.download_url || null;
+  const resolvedAssetSize = result?.asset_size ?? latestAsset?.size ?? null;
+
   const handleInstall = async () => {
-    if (!result?.asset_url) return;
+    if (!resolvedAssetUrl) return;
     setDownloading(true);
     setError(null);
-    setProgress({ downloaded: 0, total: result.asset_size || 0 });
+    setProgress({ downloaded: 0, total: resolvedAssetSize || 0 });
     try {
-      await downloadAndApplyUpdate(result.asset_url, result.asset_size);
+      await downloadAndApplyUpdate(resolvedAssetUrl, resolvedAssetSize);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setDownloading(false);
     }
   };
 
-  const changelogText = result?.changelog || localChangelog || "Нет данных о списке изменений.";
+  const changelogText =
+    result?.changelog ||
+    (result?.releases?.length
+      ? result.releases
+          .map((r) => `## ${r.name || r.tag_name}\n${r.body || ""}`.trim())
+          .join("\n\n")
+      : "") ||
+    localChangelog ||
+    "Нет данных о списке изменений.";
 
   return (
     <div
@@ -156,13 +172,13 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
                   {checking
                     ? "Проверка релизов на GitHub..."
                     : result?.has_update
-                    ? `Доступна новая версия: v${result.latest_version}`
+                    ? `Доступна новая версия: v${resolvedVersion || "?"}`
                     : error
                     ? "Не удалось проверить обновления"
                     : "У вас установлена актуальная версия"}
                 </div>
                 <div className="form-hint">
-                  {result?.release_name ||
+                  {resolvedName ||
                     "Репозиторий: pokemoniii/stalzone-auction-monitor"}
                 </div>
               </div>
@@ -242,7 +258,7 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
             Закрыть
           </button>
 
-          {result?.has_update && result.asset_url && (
+          {result?.has_update && resolvedAssetUrl && (
             <button
               type="button"
               className="btn btn-success"
@@ -253,7 +269,7 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
               <span>
                 {downloading
                   ? "Установка..."
-                  : `Скачать и установить${result.asset_size ? ` (${formatBytes(result.asset_size)})` : ""}`}
+                  : `Скачать и установить${resolvedAssetSize ? ` (${formatBytes(resolvedAssetSize)})` : ""}`}
               </span>
             </button>
           )}

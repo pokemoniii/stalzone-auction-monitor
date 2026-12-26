@@ -587,15 +587,17 @@ export interface ReleaseInfo {
 
 export interface UpdateCheckResult {
   current_version: string;
-  latest_version: string | null;
+  latest_version?: string | null;
   has_update: boolean;
   release_name?: string;
-  changelog: string;
+  changelog?: string;
   release_url?: string;
   asset_name?: string | null;
   asset_url?: string | null;
   asset_size?: number | null;
   error?: string | null;
+  latest?: ReleaseInfo | null;
+  releases?: ReleaseInfo[];
   [key: string]: unknown;
 }
 

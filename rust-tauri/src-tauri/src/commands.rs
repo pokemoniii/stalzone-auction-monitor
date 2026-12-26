@@ -40,8 +40,8 @@ use crate::player_engine::{
     RecentPlayerEntry,
 };
 use crate::updater::{
-    apply_windows_exe_update, check_for_updates, download_release_asset, load_local_changelog,
-    UpdateCheckResult, APP_VERSION, GITHUB_REPO,
+    apply_windows_exe_update, check_for_updates, download_release_asset,
+    format_releases_changelog, load_local_changelog, APP_VERSION, GITHUB_REPO,
 };
 use crate::AppState;
 
@@ -409,6 +409,12 @@ pub fn stop_monitor(state: State<'_, AppState>) -> Result<(), AppError> {
 pub fn clear_dead_cache(state: State<'_, AppState>) -> Result<usize, AppError> {
     let cleared = state.cache.clear_all_dead();
     Ok(cleared)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn clear_monitor_deals(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.monitor.clear_deals();
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1494,8 +1500,23 @@ pub async fn download_loot_icons(
 // =============================================================================
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn check_updates() -> Result<UpdateCheckResult, AppError> {
-    check_for_updates(APP_VERSION, GITHUB_REPO).await
+pub async fn check_updates() -> Result<Value, AppError> {
+    let res = check_for_updates(APP_VERSION, GITHUB_REPO).await?;
+    let latest = res.latest.as_ref();
+    let changelog = format_releases_changelog(&res.releases);
+    Ok(json!({
+        "current_version": res.current_version,
+        "has_update": res.has_update,
+        "latest": res.latest,
+        "releases": res.releases,
+        "latest_version": latest.map(|r| r.version.as_str()).unwrap_or(""),
+        "release_name": latest.map(|r| r.name.as_str()).unwrap_or(""),
+        "changelog": changelog,
+        "release_url": latest.map(|r| r.html_url.as_str()).unwrap_or(""),
+        "asset_name": latest.and_then(|r| r.asset_name.as_deref()).unwrap_or(""),
+        "asset_url": latest.and_then(|r| r.asset_url.as_deref()).unwrap_or(""),
+        "asset_size": latest.and_then(|r| r.asset_size),
+    }))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1521,6 +1542,7 @@ pub async fn download_and_apply_update(
     })
     .await?;
     apply_windows_exe_update(&downloaded)?;
+    app.exit(0);
     Ok(())
 }
 

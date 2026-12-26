@@ -13,11 +13,12 @@ import {
   SlidersHorizontal,
   Square,
   Star,
+  Trash2,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
-import { fmtCompactRub, fmtRub, getDealOrderBook } from "../api";
+import { clearMonitorDeals, fmtCompactRub, fmtRub, getDealOrderBook } from "../api";
 import { CategoryDrawer } from "../components/CategoryDrawer";
 import { ItemIcon } from "../components/ItemIcon";
 import { RichTooltip } from "../components/RichTooltip";
@@ -74,26 +75,97 @@ function getReliabilityMeta(score: number, label?: string) {
   return { text: `${s} ${label || "Риск"}`, cls: "pill-red" };
 }
 
-function playDealChime() {
+let _sharedAudioCtx: AudioContext | null = null;
+
+function getSharedAudioCtx(): AudioContext | null {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(660, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.09);
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.26);
-    setTimeout(() => ctx.close().catch(() => {}), 350);
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!_sharedAudioCtx || _sharedAudioCtx.state === "closed") {
+      _sharedAudioCtx = new AudioCtx();
+    }
+    if (_sharedAudioCtx.state === "suspended") {
+      _sharedAudioCtx.resume().catch(() => {});
+    }
+    return _sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+type DealSoundTier = 1 | 2 | 3;
+
+function dealSoundTier(deal: DealResult): DealSoundTier {
+  const profit = Number(deal.profit_total ?? 0);
+  const pct = Number(deal.profit_pct ?? 0);
+  const qlt = Number(deal.quality ?? 0);
+  if (deal.is_watchlist || profit >= 500_000 || pct >= 35 || qlt >= 4) {
+    return 3;
+  }
+  if (profit >= 150_000 || pct >= 20 || qlt >= 2) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Pleasant synthesized Web Audio chimes scaled by deal quality/profit tier:
+ * - Tier 1 (normal): warm 2-note chime (C5 -> E5)
+ * - Tier 2 (good): bright 3-note major arpeggio (C5 -> E5 -> G5)
+ * - Tier 3 (jackpot/watchlist): shimmering 5-note arpeggio (C5 -> E5 -> G5 -> B5 -> D6)
+ */
+function playDealChime(tier: DealSoundTier = 1) {
+  const ctx = getSharedAudioCtx();
+  if (!ctx) return;
+  try {
+    const now = ctx.currentTime;
+    const notes: { freq: number; delay: number; dur: number; gain: number; type: OscillatorType }[] =
+      tier === 3
+        ? [
+            { freq: 523.25, delay: 0.0, dur: 0.34, gain: 0.075, type: "triangle" },
+            { freq: 659.25, delay: 0.07, dur: 0.36, gain: 0.075, type: "triangle" },
+            { freq: 783.99, delay: 0.14, dur: 0.38, gain: 0.08, type: "triangle" },
+            { freq: 987.77, delay: 0.21, dur: 0.42, gain: 0.075, type: "sine" },
+            { freq: 1174.66, delay: 0.28, dur: 0.52, gain: 0.085, type: "sine" },
+          ]
+        : tier === 2
+        ? [
+            { freq: 523.25, delay: 0.0, dur: 0.28, gain: 0.07, type: "triangle" },
+            { freq: 659.25, delay: 0.08, dur: 0.32, gain: 0.075, type: "triangle" },
+            { freq: 783.99, delay: 0.16, dur: 0.42, gain: 0.08, type: "sine" },
+          ]
+        : [
+            { freq: 523.25, delay: 0.0, dur: 0.24, gain: 0.06, type: "sine" },
+            { freq: 659.25, delay: 0.09, dur: 0.32, gain: 0.065, type: "sine" },
+          ];
+
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = n.type;
+      osc.frequency.setValueAtTime(n.freq, now + n.delay);
+      g.gain.setValueAtTime(0.0001, now + n.delay);
+      g.gain.linearRampToValueAtTime(n.gain, now + n.delay + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + n.delay + n.dur);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now + n.delay);
+      osc.stop(now + n.delay + n.dur + 0.02);
+    }
   } catch {
     // Ignore audio context errors when autoplay is blocked
   }
+}
+
+const ALL_UPGRADES = Array.from({ length: 16 }, (_, i) => i);
+
+function formatUpgradesSummary(allowed: number[] | null | undefined): string {
+  if (!allowed || allowed.length === 0 || allowed.length === 16) return "Все (+0…+15)";
+  const sorted = [...allowed].sort((a, b) => a - b);
+  if (sorted.length <= 4) return sorted.map((u) => `+${u}`).join(", ");
+  return `${sorted.length} ур. (+${sorted[0]}…+${sorted[sorted.length - 1]})`;
 }
 
 export const MonitorPage: React.FC<MonitorPageProps> = ({
@@ -117,7 +189,9 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
   const [sortDesc, setSortDesc] = useState(true);
   const [watchlistOnly, setWatchlistOnly] = useState(false);
   const [paramsOpen, setParamsOpen] = useState(false);
+  const [upgradesOpen, setUpgradesOpen] = useState(false);
   const [activePreset, setActivePreset] = useState<string>("all");
+  const testChimeTierRef = useRef<DealSoundTier>(1);
 
   const applyPreset = (preset: "reliable" | "all" | "big" | "arts") => {
     setActivePreset(preset);
@@ -156,6 +230,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
         min_profit_total: 0,
         min_upgrade_level: 0,
         max_upgrade_level: 15,
+        allowed_upgrades: null,
         allowed_qualities: [0, 1, 2, 3, 4, 5],
         show_common_artefacts: true,
       });
@@ -173,15 +248,16 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (paramsOpen) setParamsOpen(false);
+        if (upgradesOpen) setUpgradesOpen(false);
+        else if (paramsOpen) setParamsOpen(false);
         else if (activeDeal) setActiveDeal(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [paramsOpen, activeDeal]);
+  }, [upgradesOpen, paramsOpen, activeDeal]);
 
-  // Sound notification on newly appearing deal lot_keys
+  // Sound notification on newly appearing deal lot_keys (tiered by deal quality/profit)
   const seenLotKeysRef = useRef<Set<string>>(new Set());
   const initializedRef = useRef(false);
 
@@ -191,15 +267,20 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
       initializedRef.current = true;
       return;
     }
-    let foundNew = false;
+    if (deals.length === 0) {
+      seenLotKeysRef.current.clear();
+      return;
+    }
+    let bestTier: DealSoundTier | 0 = 0;
     for (const d of deals) {
       if (!seenLotKeysRef.current.has(d.lot_key)) {
-        foundNew = true;
         seenLotKeysRef.current.add(d.lot_key);
+        const t = dealSoundTier(d);
+        if (t > bestTier) bestTier = t;
       }
     }
-    if (foundNew && config.sound_enabled) {
-      playDealChime();
+    if (bestTier > 0 && config.sound_enabled) {
+      playDealChime(bestTier as DealSoundTier);
     }
   }, [deals, config.sound_enabled]);
 
@@ -268,10 +349,62 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
       min_profit_total: 0,
       min_upgrade_level: 0,
       max_upgrade_level: 15,
+      allowed_upgrades: null,
       allowed_qualities: [0, 1, 2, 3, 4, 5],
       show_common_artefacts: true,
     });
   };
+
+  const applyAllowedUpgrades = (levels: number[] | null) => {
+    const clean =
+      levels && levels.length > 0 && levels.length < 16
+        ? Array.from(new Set(levels.filter((u) => u >= 0 && u <= 15))).sort((a, b) => a - b)
+        : null;
+    onConfigChange({
+      ...config,
+      allowed_upgrades: clean,
+      min_upgrade_level: clean ? clean[0] : 0,
+      max_upgrade_level: clean ? clean[clean.length - 1] : 15,
+    });
+  };
+
+  const toggleUpgradeLevel = (lvl: number) => {
+    const cur = new Set(
+      config.allowed_upgrades && config.allowed_upgrades.length > 0
+        ? config.allowed_upgrades
+        : ALL_UPGRADES
+    );
+    if (cur.has(lvl)) {
+      if (cur.size === 1) return; // keep at least 1 selected
+      cur.delete(lvl);
+    } else {
+      cur.add(lvl);
+    }
+    applyAllowedUpgrades(Array.from(cur));
+  };
+
+  const handleClearDeals = async () => {
+    try {
+      await clearMonitorDeals();
+      seenLotKeysRef.current.clear();
+      onShowToast?.("Список сделок очищен");
+    } catch (err) {
+      onShowToast?.(`Ошибка очистки: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleTestSound = () => {
+    const tier = testChimeTierRef.current;
+    playDealChime(tier);
+    const label = tier === 1 ? "обычная сделка" : tier === 2 ? "хорошая сделка" : "топ / избранное";
+    onShowToast?.(`Тест звука (${tier}/3): ${label}`);
+    testChimeTierRef.current = (tier === 3 ? 1 : tier + 1) as DealSoundTier;
+  };
+
+  const allowedUpgradesSet = useMemo(() => {
+    if (!config.allowed_upgrades || config.allowed_upgrades.length === 0) return null;
+    return new Set(config.allowed_upgrades);
+  }, [config.allowed_upgrades]);
 
   const allowedQualitiesSet = useMemo(
     () => new Set(config.allowed_qualities ?? [0, 1, 2, 3, 4, 5]),
@@ -290,7 +423,11 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
       if (watchlistOnly && !(d.item_id in wl) && !d.is_watchlist) return false;
       if (!allowedQualitiesSet.has(d.quality)) return false;
       const upg = d.upgrade_level ?? 0;
-      if (upg < minUpg || upg > maxUpg) return false;
+      if (allowedUpgradesSet) {
+        if (!allowedUpgradesSet.has(upg)) return false;
+      } else if (upg < minUpg || upg > maxUpg) {
+        return false;
+      }
       if (d.reliability_score < minRel) return false;
       if (q) {
         const hay = `${d.display_name} ${d.item_name} ${d.category_ru} ${d.item_id}`.toLowerCase();
@@ -647,8 +784,25 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
 
             <RichTooltip
               placement="bottom"
+              title="Очистить список сделок"
+              body="Удалить все накопленные сделки из текущей ленты. Новые лоты появятся при следующем цикле сканирования."
+            >
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={deals.length === 0}
+                onClick={handleClearDeals}
+                style={{ color: deals.length > 0 ? "var(--red-soft)" : undefined }}
+              >
+                <Trash2 size={13} />
+                <span>Очистить</span>
+              </button>
+            </RichTooltip>
+
+            <RichTooltip
+              placement="bottom"
               title={config.sound_enabled ? "Звук уведомлений включён" : "Звук уведомлений выключен"}
-              body="Короткий звуковой сигнал при появлении новой выгодной сделки в ленте."
+              body="Многоуровневый звуковой сигнал: чем выгоднее или реже найденный лот, тем богаче аккорд."
             >
               <button
                 type="button"
@@ -662,6 +816,21 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                 ) : (
                   <VolumeX size={14} className="muted" />
                 )}
+              </button>
+            </RichTooltip>
+
+            <RichTooltip
+              placement="bottom"
+              title="Проверить звук"
+              body="Проиграть тестовый сигнал (по очереди: обычная → хорошая → топ-сделка)."
+            >
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={handleTestSound}
+                style={{ padding: "3px 7px", fontSize: 11 }}
+              >
+                ♪ Тест
               </button>
             </RichTooltip>
           </div>
@@ -747,54 +916,89 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                 </div>
               </RichTooltip>
 
-              <RichTooltip
-                placement="bottom"
-                title="Диапазон заточки"
-                body="Показывать предметы только с уровнем заточки в выбранном диапазоне (от +0 до +15)."
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                  <span className="form-label" style={{ cursor: "help" }}>Заточка:</span>
-                  <select
-                    className="select select-sm"
-                    style={{ width: 60 }}
-                    value={config.min_upgrade_level ?? 0}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      onConfigChange({
-                        ...config,
-                        min_upgrade_level: v,
-                        max_upgrade_level: Math.max(v, config.max_upgrade_level ?? 15),
-                      });
+              <div style={{ position: "relative" }}>
+                <RichTooltip
+                  placement="bottom"
+                  title="Выбор уровней заточки"
+                  body="Можно выбрать конкретные уровни заточки, например только +0 и +15."
+                >
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${allowedUpgradesSet ? "btn-primary" : ""}`}
+                    onClick={() => setUpgradesOpen((v) => !v)}
+                  >
+                    <span>Заточка: {formatUpgradesSummary(config.allowed_upgrades)}</span>
+                  </button>
+                </RichTooltip>
+
+                {upgradesOpen && (
+                  <div
+                    className="panel"
+                    style={{
+                      position: "absolute",
+                      top: "calc(100% + 6px)",
+                      right: 0,
+                      zIndex: 35,
+                      width: 286,
+                      padding: 12,
+                      boxShadow: "var(--shadow-popover)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
                     }}
                   >
-                    {Array.from({ length: 16 }, (_, i) => (
-                      <option key={i} value={i}>
-                        +{i}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="muted">—</span>
-                  <select
-                    className="select select-sm"
-                    style={{ width: 60 }}
-                    value={config.max_upgrade_level ?? 15}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      onConfigChange({
-                        ...config,
-                        max_upgrade_level: v,
-                        min_upgrade_level: Math.min(v, config.min_upgrade_level ?? 0),
-                      });
-                    }}
-                  >
-                    {Array.from({ length: 16 }, (_, i) => (
-                      <option key={i} value={i}>
-                        +{i}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </RichTooltip>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                      <span style={{ fontSize: 12, fontWeight: 700 }}>Уровни заточки</span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: 2 }}
+                        onClick={() => setUpgradesOpen(false)}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                      {[
+                        { label: "Все", levels: null },
+                        { label: "+0", levels: [0] },
+                        { label: "+5", levels: [5] },
+                        { label: "+10", levels: [10] },
+                        { label: "+15", levels: [15] },
+                        { label: "+0 и +15", levels: [0, 15] },
+                      ].map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ padding: "2px 7px", fontSize: 10.5 }}
+                          onClick={() => applyAllowedUpgrades(p.levels)}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 5 }}>
+                      {ALL_UPGRADES.map((lvl) => {
+                        const active = !allowedUpgradesSet || allowedUpgradesSet.has(lvl);
+                        return (
+                          <button
+                            key={lvl}
+                            type="button"
+                            className={`btn btn-sm mono ${active ? "btn-primary" : ""}`}
+                            style={{ padding: "4px 0", fontSize: 11 }}
+                            onClick={() => toggleUpgradeLevel(lvl)}
+                          >
+                            +{lvl}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <RichTooltip
                 placement="bottom"

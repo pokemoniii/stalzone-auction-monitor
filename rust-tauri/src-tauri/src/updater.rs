@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::models::{resolve_local_asset_path, AppError};
 
-pub const APP_VERSION: &str = "2.5.0";
+pub const APP_VERSION: &str = "2.5.1";
 pub const GITHUB_REPO: &str = "pokemoniii/stalzone-auction-monitor";
 pub const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/pokemoniii/stalzone-auction-monitor/releases";
@@ -292,7 +292,8 @@ where
     ));
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
         .user_agent(format!("STALZONE-Auction-Monitor/{APP_VERSION}"))
         .build()?;
     let mut resp = client.get(url).send().await?;
@@ -391,7 +392,10 @@ pub fn cleanup_stale_update_files(current_exe: Option<&Path>) -> Vec<PathBuf> {
 }
 
 pub fn apply_windows_exe_update(new_exe: &Path) -> Result<(), AppError> {
-    let cur = std::env::current_exe()?;
+    let cur = std::env::var_os("STALZONE_LAUNCHER_EXE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .unwrap_or(std::env::current_exe()?);
     let backup = cur.with_file_name(format!(
         ".{}.old",
         cur.file_name()

@@ -15,7 +15,7 @@ from typing import Callable
 
 import requests
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 GITHUB_REPO = "pokemoniii/stalzone-auction-monitor"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
@@ -321,9 +321,21 @@ def get_update_staging_path(current_exe: Path, pid: int | None = None) -> Path:
     return Path(tempfile.gettempdir()) / f"stalzone_update_{resolved_pid}" / Path(current_exe).name
 
 
+def _resolve_target_exe(current_exe: Path | None = None) -> Path:
+    """Return outer universal launcher EXE when set via STALZONE_LAUNCHER_EXE, else sys.executable."""
+    if current_exe is not None:
+        return Path(current_exe).resolve()
+    env_launcher = os.environ.get("STALZONE_LAUNCHER_EXE", "").strip()
+    if env_launcher:
+        candidate = Path(env_launcher)
+        if candidate.is_file():
+            return candidate.resolve()
+    return Path(sys.executable).resolve()
+
+
 def cleanup_stale_update_files(current_exe: Path | None = None) -> list[Path]:
     """Remove leftover update artifacts next to the executable, returning deleted paths."""
-    cur = Path(sys.executable).resolve() if current_exe is None else Path(current_exe).resolve()
+    cur = _resolve_target_exe(current_exe)
     cur_norm = os.path.normcase(str(cur))
     candidates = [
         cur.with_name(f"{cur.stem}.update.exe"),
@@ -737,7 +749,7 @@ def apply_windows_exe_update(
     allow_in_place_swap: bool = True,
 ) -> Path:
     """Swap the running .exe (in-place when possible), clean up old files, and restart."""
-    resolved_cur = Path(sys.executable).resolve() if current_exe is None else Path(current_exe).resolve()
+    resolved_cur = _resolve_target_exe(current_exe)
     resolved_new = Path(new_exe).resolve()
     resolved_pid = os.getpid() if pid is None else int(pid)
 

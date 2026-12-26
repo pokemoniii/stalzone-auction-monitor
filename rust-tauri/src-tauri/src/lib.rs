@@ -299,6 +299,7 @@ pub fn run() {
             commands::start_monitor,
             commands::stop_monitor,
             commands::clear_dead_cache,
+            commands::clear_monitor_deals,
             commands::get_monitor_snapshot,
             commands::get_deal_order_book,
             commands::fetch_market_item,

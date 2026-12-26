@@ -92,6 +92,9 @@ export const stopMonitor = (): Promise<void> => invoke<void>("stop_monitor");
 export const clearDeadCache = (): Promise<number> =>
   invoke<number>("clear_dead_cache");
 
+export const clearMonitorDeals = (): Promise<void> =>
+  invoke<void>("clear_monitor_deals");
+
 export const getMonitorSnapshot = (): Promise<MonitorSnapshotDto> =>
   invoke<MonitorSnapshotDto>("get_monitor_snapshot");
 

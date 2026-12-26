@@ -694,6 +694,7 @@ fn extract_and_launch(choice: Choice) -> Result<(), String> {
     Command::new(&target_exe)
         .current_dir(&runtime)
         .env("STALZONE_BASE_DIR", &runtime)
+        .env("STALZONE_LAUNCHER_EXE", &self_exe)
         .spawn()
         .map_err(|e| format!("spawn {}: {}", target_exe.display(), e))?;
 
