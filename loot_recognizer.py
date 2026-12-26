@@ -180,6 +180,25 @@ class LootIconIndex:
         self.raw_comps = raw_comps
         self.masks = masks
         self._id_to_idx = {iid: i for i, iid in enumerate(item_ids)}
+        self._feat_lock = threading.Lock()
+        self._tmpl_feat_cache: dict[int, tuple["np.ndarray", "np.ndarray", "np.ndarray"]] = {}
+
+    def _get_template_features(self, idx: int) -> tuple["np.ndarray", "np.ndarray", "np.ndarray"]:
+        """Lazily compute and cache (float32 BGR, gradient magnitude, float32 LAB) for a template."""
+        cached = self._tmpl_feat_cache.get(idx)
+        if cached is not None:
+            return cached
+        t_bgr = self.raw_comps[idx]
+        tf = t_bgr.astype(np.float32)
+        g = cv2.cvtColor(t_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+        tg = np.sqrt(gx * gx + gy * gy)
+        tl = cv2.cvtColor(t_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        val = (tf, tg, tl)
+        with self._feat_lock:
+            self._tmpl_feat_cache[idx] = val
+        return val
 
     @property
     def size(self) -> int:
@@ -645,40 +664,37 @@ class LootIconIndex:
             zncc, g_zncc = _zncc_pair(qf_img, qg_img, tf_img, tg_img, eff_m)
             return 0.42 * max(0.0, zncc) + 0.28 * max(0.0, g_zncc) + 0.30 * lab_sim
 
-        # Stage 1: fast unshifted (0, 0) score across all top_n candidates
+        # Stage 1: fast unshifted (0, 0) score across all top_n candidates using cached template features
         stage1: list[tuple[int, float]] = []
         for idx in top_indices:
-            t_bgr = self.raw_comps[idx]
-            full_m = self.masks[idx]
-            tf = t_bgr.astype(np.float32)
-            tg = _grad_mag(t_bgr)
-            tl = cv2.cvtColor(t_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+            ii = int(idx)
+            full_m = self.masks[ii]
+            tf, tg, tl = self._get_template_features(ii)
             s = _score_pair(q_f, q_gm_full, q_lab, tf, tg, tl, full_m)
             if q_crop is not q_res:
                 s_crop = _score_pair(q_crop_f, q_crop_gm, q_crop_lab, tf, tg, tl, full_m)
                 if s_crop > s:
                     s = s_crop
-            stage1.append((int(idx), s))
+            stage1.append((ii, s))
 
         stage1.sort(key=lambda x: x[1], reverse=True)
         refine_count = min(10, len(stage1))
 
-        # Stage 2: run 3x3 shift neighborhood only for the top candidates
+        # Stage 2: run 3x3 shift neighborhood only for the top candidates (warping cached features directly)
         scored: list[tuple[str, float, np.ndarray]] = []
         for rank, (idx, best_s) in enumerate(stage1):
-            t_bgr = self.raw_comps[idx]
             full_m = self.masks[idx]
             if rank < refine_count:
+                tf0, tg0, tl0 = self._get_template_features(idx)
                 for dx in (-2, 0, 2):
                     for dy in (-2, 0, 2):
                         if dx == 0 and dy == 0:
                             continue
                         mat = np.float32([[1, 0, dx], [0, 1, dy]])
-                        tb = cv2.warpAffine(t_bgr, mat, (sz, sz), borderValue=_SLOT_BG_BGR)
+                        tf = cv2.warpAffine(tf0, mat, (sz, sz), borderValue=_SLOT_BG_BGR)
+                        tg = cv2.warpAffine(tg0, mat, (sz, sz), borderValue=0.0)
+                        tl = cv2.warpAffine(tl0, mat, (sz, sz), borderValue=(0.0, 128.0, 128.0))
                         sm = cv2.warpAffine(full_m, mat, (sz, sz), borderValue=0)
-                        tf = tb.astype(np.float32)
-                        tg = _grad_mag(tb)
-                        tl = cv2.cvtColor(tb, cv2.COLOR_BGR2LAB).astype(np.float32)
                         s = _score_pair(q_f, q_gm_full, q_lab, tf, tg, tl, sm)
                         if s > best_s:
                             best_s = s
@@ -1230,16 +1246,15 @@ def recognize_screenshot_local(
 
     rects, grid_meta = detect_inventory_grid(img_bgr, roi=roi, manual_cell_size=manual_cell_size)
     spans = grid_meta.get("spans") or [(1, 1)] * len(rects)
-    slots: list[DetectedLootSlot] = []
 
-    for rect, span in zip(rects, spans):
+    def _recognize_one(rect: tuple[int, int, int, int], span: tuple[int, int]) -> DetectedLootSlot | None:
         x, y, w, h = rect
         patch = img_bgr[y : y + h, x : x + w]
         if patch.size == 0:
-            continue
+            return None
         matches = icon_index.match_patch(patch, span=span, top_k=5)
         if not matches:
-            continue
+            return None
         best_id, best_score, best_mask = matches[0]
         cands = [(iid, sc) for iid, sc, _ in matches]
 
@@ -1258,21 +1273,18 @@ def recognize_screenshot_local(
         )
         if not accepted:
             amount, amt_uncertain = detect_cell_quantity(patch)
-            slots.append(
-                DetectedLootSlot(
-                    cell_rect=rect,
-                    item_id="",
-                    confidence=best_score,
-                    candidates=cands,
-                    qlt=0,
-                    ptn=0,
-                    amount=amount,
-                    amount_uncertain=amt_uncertain,
-                    grid_span=span,
-                    is_unrecognized=True,
-                )
+            return DetectedLootSlot(
+                cell_rect=rect,
+                item_id="",
+                confidence=best_score,
+                candidates=cands,
+                qlt=0,
+                ptn=0,
+                amount=amount,
+                amount_uncertain=amt_uncertain,
+                grid_span=span,
+                is_unrecognized=True,
             )
-            continue
 
         item = catalog.by_id.get(best_id)
         qlt = detect_cell_rarity(patch, best_mask) if (item is not None and item.category == "artefact") else 0
@@ -1281,20 +1293,31 @@ def recognize_screenshot_local(
         else:
             amount, amt_uncertain = 1, False
 
-        slots.append(
-            DetectedLootSlot(
-                cell_rect=rect,
-                item_id=best_id,
-                confidence=best_score,
-                candidates=cands,
-                qlt=qlt,
-                ptn=0,
-                amount=amount,
-                amount_uncertain=amt_uncertain,
-                grid_span=span,
-                is_unrecognized=False,
-            )
+        return DetectedLootSlot(
+            cell_rect=rect,
+            item_id=best_id,
+            confidence=best_score,
+            candidates=cands,
+            qlt=qlt,
+            ptn=0,
+            amount=amount,
+            amount_uncertain=amt_uncertain,
+            grid_span=span,
+            is_unrecognized=False,
         )
+
+    pairs = list(zip(rects, spans))
+    if len(pairs) >= 6:
+        workers = min(os.cpu_count() or 4, 8, len(pairs))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="loot-rec") as pool:
+            raw_slots = list(pool.map(lambda rs: _recognize_one(rs[0], rs[1]), pairs))
+        slots = [s for s in raw_slots if s is not None]
+    else:
+        slots = []
+        for rect, span in pairs:
+            s = _recognize_one(rect, span)
+            if s is not None:
+                slots.append(s)
 
     return slots, grid_meta
 

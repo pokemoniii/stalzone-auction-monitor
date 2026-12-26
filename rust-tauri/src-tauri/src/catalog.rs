@@ -729,6 +729,10 @@ impl ItemCatalog {
         true
     }
 
+    pub fn replace_from(&self, other: ItemCatalog) {
+        *self.inner.write() = other.inner.into_inner();
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Vec<ItemInfo> {
         let q = query.trim().to_lowercase();
         let inner = self.inner.read();

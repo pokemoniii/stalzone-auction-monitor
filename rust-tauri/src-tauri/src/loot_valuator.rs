@@ -681,7 +681,7 @@ pub async fn fetch_entries_prices(
 
     let mut market_data: HashMap<String, (Vec<Value>, Vec<Value>)> = HashMap::new();
     if !auc_ids.is_empty() {
-        let sem = Arc::new(tokio::sync::Semaphore::new(6));
+        let sem = Arc::new(tokio::sync::Semaphore::new(12));
         let mut handles = Vec::with_capacity(auc_ids.len());
         for iid in auc_ids {
             let api_c = api.clone();
@@ -689,22 +689,18 @@ pub async fn fetch_entries_prices(
             let permit_sem = sem.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = permit_sem.acquire().await.ok();
-                let hist = match api_c.get_history(&reg, &iid, 200, 0, None).await {
-                    Ok(v) => v
-                        .get("prices")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                };
-                let lots = match api_c.get_lots(&reg, &iid, 200, 0, None).await {
-                    Ok(v) => v
-                        .get("lots")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                };
+                let (hist_res, lots_res) = tokio::join!(
+                    api_c.get_history(&reg, &iid, 200, 0, None),
+                    api_c.get_lots(&reg, &iid, 200, 0, None),
+                );
+                let hist = hist_res
+                    .ok()
+                    .and_then(|v| v.get("prices").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let lots = lots_res
+                    .ok()
+                    .and_then(|v| v.get("lots").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
                 (iid, hist, lots)
             }));
         }

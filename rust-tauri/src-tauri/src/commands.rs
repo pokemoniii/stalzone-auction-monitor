@@ -138,6 +138,7 @@ pub fn deal_to_fe_value(d: &DealResult, commission_pct: f64) -> Value {
         "end_time_iso": d.end_time_iso,
         "end_time_str": d.end_time_str,
         "start_time_iso": d.start_time_iso,
+        "first_seen_ts": d.first_seen_ts,
         "is_watchlist": d.is_watchlist,
         "volatile": d.volatile,
         "discount_pct": d.discount_pct,
@@ -357,8 +358,10 @@ pub async fn refresh_catalog(state: State<'_, AppState>, force: bool) -> Result<
     })
     .await
     .map_err(|e| AppError::Other(e.to_string()))??;
-    let total = loaded.len();
-    let cats: BTreeMap<String, usize> = loaded
+    state.catalog.replace_from(loaded);
+    let total = state.catalog.len();
+    let cats: BTreeMap<String, usize> = state
+        .catalog
         .category_counts()
         .into_iter()
         .map(|c| (c.key, c.count))
@@ -546,53 +549,50 @@ fn buyout_item_to_fe(it: &BuyoutItem) -> Value {
 }
 
 fn fe_to_buyout_item(v: &Value) -> BuyoutItem {
-    if let Ok(mut direct) = serde_json::from_value::<BuyoutItem>(v.clone()) {
-        if !direct.entry_id.is_empty() && !direct.name_ru.is_empty() && direct.amount > 0 {
-            return direct;
-        }
-        if direct.amount <= 0 {
-            direct.amount = 1;
-        }
-        if let Some(obj) = v.as_object() {
-            if direct.entry_id.is_empty() {
-                direct.entry_id = obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-            }
-            if direct.name_ru.is_empty() {
-                direct.name_ru = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&direct.item_id)
-                    .to_string();
-            }
-            if let Some(q) = obj.get("quantity").and_then(Value::as_i64) {
-                direct.amount = q.max(1);
-            }
-            if let Some(ql) = obj.get("quality").and_then(Value::as_i64) {
-                direct.qlt = ql.clamp(0, 5) as i32;
-            }
-            if let Some(pt) = obj.get("upgrade_level").and_then(Value::as_i64) {
-                direct.ptn = pt.clamp(0, 15) as i32;
-            }
-            if direct.optimal_sell_unit.is_none() {
-                direct.optimal_sell_unit = obj
-                    .get("market_unit")
-                    .or_else(|| obj.get("ref_unit"))
-                    .and_then(Value::as_f64);
-            }
-            if direct.discount_override_pct.is_none() {
-                direct.discount_override_pct = obj.get("discount_override_pct").and_then(Value::as_f64);
-            }
-            if direct.manual_ref_unit.is_none() {
-                direct.manual_ref_unit = obj.get("manual_ref_unit").and_then(Value::as_f64);
-            }
-        }
-        return direct;
+    let mut direct: BuyoutItem = serde_json::from_value::<BuyoutItem>(v.clone()).unwrap_or_default();
+    if direct.amount <= 0 {
+        direct.amount = 1;
     }
-    BuyoutItem::default()
+    if let Some(obj) = v.as_object() {
+        if let Some(id) = obj.get("id").and_then(Value::as_str) {
+            if !id.is_empty() && direct.entry_id.is_empty() {
+                direct.entry_id = id.to_string();
+            }
+        }
+        if let Some(n) = obj.get("name").and_then(Value::as_str) {
+            if !n.is_empty() && direct.name_ru.is_empty() {
+                direct.name_ru = n.to_string();
+            }
+        }
+        if direct.name_ru.is_empty() {
+            direct.name_ru = direct.item_id.clone();
+        }
+        if let Some(q) = obj.get("quantity").and_then(Value::as_i64) {
+            direct.amount = q.max(1);
+        }
+        if let Some(ql) = obj.get("quality").and_then(Value::as_i64) {
+            direct.qlt = ql.clamp(0, 5) as i32;
+        }
+        if let Some(pt) = obj.get("upgrade_level").and_then(Value::as_i64) {
+            direct.ptn = pt.clamp(0, 15) as i32;
+        }
+        if let Some(mu) = obj
+            .get("market_unit")
+            .or_else(|| obj.get("ref_unit"))
+            .and_then(Value::as_f64)
+        {
+            if direct.optimal_sell_unit.is_none() || obj.get("market_unit").is_some() {
+                direct.optimal_sell_unit = Some(mu);
+            }
+        }
+        if let Some(disc) = obj.get("discount_override_pct") {
+            direct.discount_override_pct = disc.as_f64();
+        }
+        if let Some(mref) = obj.get("manual_ref_unit") {
+            direct.manual_ref_unit = mref.as_f64();
+        }
+    }
+    direct
 }
 
 fn buyout_list_to_fe(bl: &BuyoutList) -> Value {
@@ -693,20 +693,40 @@ fn buyout_calc_to_fe(resp: &BuyoutCalcResponse) -> Value {
     })
 }
 
-fn build_config_to_fe(b: &BuildConfig) -> Value {
+fn build_config_to_fe(
+    b: &BuildConfig,
+    catalog: &crate::build_catalog::BuildCatalog,
+) -> Value {
+    let container_name = b
+        .container_id
+        .as_deref()
+        .and_then(|id| catalog.get_container(Some(id)))
+        .map(|c| c.name_ru);
+    let armor_name = b
+        .armor_id
+        .as_deref()
+        .and_then(|id| catalog.get_armor(Some(id)))
+        .map(|a| a.name_ru);
     let artifacts: Vec<Value> = b
         .slots
         .iter()
         .map(|slot_opt| match slot_opt {
-            Some(s) => json!({
-                "item_id": s.item_id,
-                "quality": s.quality,
-                "percent": s.percent,
-                "upgrade": s.upgrade,
-                "extra_stats": s.extra_stats,
-            }),
+            Some(s) => {
+                let name = catalog
+                    .get_artifact(Some(&s.item_id))
+                    .map(|a| a.name_ru);
+                json!({
+                    "item_id": s.item_id,
+                    "name": name,
+                    "quality": s.quality,
+                    "percent": s.percent,
+                    "upgrade": s.upgrade,
+                    "extra_stats": s.extra_stats,
+                })
+            }
             None => json!({
                 "item_id": Value::Null,
+                "name": Value::Null,
                 "quality": 0,
                 "percent": 100.0,
                 "upgrade": 0,
@@ -718,7 +738,9 @@ fn build_config_to_fe(b: &BuildConfig) -> Value {
         "id": b.id,
         "name": b.name,
         "container_id": b.container_id,
+        "container_name": container_name,
         "armor_id": b.armor_id,
+        "armor_name": armor_name,
         "armor_upgrade": b.armor_upgrade,
         "buff_ids": b.buff_ids,
         "artifacts": artifacts,
@@ -1026,7 +1048,7 @@ pub fn get_builds_state(state: State<'_, AppState>) -> Result<Value, AppError> {
         .builds_store
         .read()
         .iter()
-        .map(build_config_to_fe)
+        .map(|b| build_config_to_fe(b, &state.build_catalog))
         .collect();
     Ok(json!({
         "catalog_ready": state.build_catalog.total_count() > 0,
@@ -1059,7 +1081,7 @@ pub async fn sync_build_catalog(
         .builds_store
         .read()
         .iter()
-        .map(build_config_to_fe)
+        .map(|b| build_config_to_fe(b, &bc))
         .collect();
     Ok(json!({
         "catalog_ready": bc.total_count() > 0,
@@ -1076,6 +1098,20 @@ pub fn search_build_items(
     query: String,
 ) -> Result<Value, AppError> {
     Ok(state.build_catalog.search(&kind, &query, 60))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_artifact_extra_stats(
+    state: State<'_, AppState>,
+    item_id: String,
+    percent: f64,
+    upgrade: i32,
+) -> Result<Value, AppError> {
+    let Some(art_def) = state.build_catalog.get_artifact(Some(&item_id)) else {
+        return Ok(json!([]));
+    };
+    let opts = crate::build_engine::get_artifact_extra_stat_options(&art_def, percent, upgrade);
+    Ok(serde_json::to_value(opts)?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1335,11 +1371,11 @@ pub async fn recognize_loot_image(
     let idx_opt = state.loot_index.read().clone();
     let idx = idx_opt.unwrap_or_else(|| Arc::new(LootIconIndex::empty()));
     let cat = crate::loot_catalog::LootCatalog::new(state.loot_catalog.read().items.clone());
-    let cat_for_fe = crate::loot_catalog::LootCatalog::new(cat.items.clone());
     let min_conf = cfg.loot_min_confidence;
 
-    let (slots, meta) = tokio::task::spawn_blocking(move || {
-        recognize_screenshot_local(&img, &idx, &cat, roi, min_conf, None)
+    let (slots, meta, cat) = tokio::task::spawn_blocking(move || {
+        let (slots, meta) = recognize_screenshot_local(&img, &idx, &cat, roi, min_conf, None);
+        (slots, meta, cat)
     })
     .await
     .map_err(|e| AppError::Other(e.to_string()))?;
@@ -1347,7 +1383,7 @@ pub async fn recognize_loot_image(
     let entries: Vec<Value> = slots
         .iter()
         .enumerate()
-        .map(|(i, s)| detected_slot_to_fe(s, i, &cat_for_fe))
+        .map(|(i, s)| detected_slot_to_fe(s, i, &cat))
         .collect();
     Ok(json!({ "entries": entries, "meta": meta }))
 }

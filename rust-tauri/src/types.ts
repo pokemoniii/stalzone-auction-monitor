@@ -154,6 +154,8 @@ export interface DealResult {
   sales_72h?: number | null;
   end_time_iso?: string;
   end_time_str?: string;
+  start_time_iso?: string;
+  first_seen_ts?: number;
   found_at?: string;
   is_watchlist?: boolean;
   roll_pct?: number | null;
@@ -316,6 +318,8 @@ export interface BuyoutList {
   margin_mode: "from_auction" | "net_profit" | string;
   default_discount_pct: number;
   rounding_mode: "auto" | "none" | "100" | "500" | "1000" | "5000" | "10000" | string;
+  chat_prefix?: string;
+  chat_suffix?: string;
   compact_chat?: boolean;
   items: BuyoutItem[];
   updated_at?: string;
@@ -327,6 +331,7 @@ export interface BuyoutSummary {
   total_qty: number;
   total_buyout: number;
   total_market_value: number;
+  total_sell_net?: number;
   total_net_profit: number;
   avg_margin_pct: number;
   [key: string]: unknown;

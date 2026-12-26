@@ -457,6 +457,54 @@ def test_corrupted_build_isolation_and_color_hex() -> None:
     print("[test_corrupted_build_isolation_and_color_hex] OK")
 
 
+def test_auto_fill_extra_stats_thresholds() -> None:
+    from build_catalog import ArtifactDef, StatRange
+    from build_engine import ArtifactSlot, ExtraStatBonus, auto_fill_extra_stats, get_artifact_extra_stat_options
+
+    art = ArtifactDef(
+        item_id="5rwq",
+        name_ru="Осколок",
+        color="DEFAULT",
+        subcategory="thermal",
+        subcategory_ru="Термические",
+        icon_path="",
+        weight=0.5,
+        stats=[
+            StatRange("health_bonus", "Живучесть", 2.5, 4.0, 3.2, True),
+            StatRange("regeneration_bonus", "Регенерация здоровья", 1.5, 3.0, 2.1, True),
+            StatRange("radiation_accumulation", "Радиация", 1.0, 2.0, 1.5, False),
+        ],
+    )
+    slot = ArtifactSlot(item_id="5rwq", quality=5, percent=175.0, upgrade=0)
+    assert auto_fill_extra_stats(slot, art) == 0
+    assert slot.extra_stats == []
+
+    slot.upgrade = 5
+    assert auto_fill_extra_stats(slot, art) == 1
+    assert len(slot.extra_stats) == 1
+
+    slot.upgrade = 10
+    assert auto_fill_extra_stats(slot, art) == 1
+    assert len(slot.extra_stats) == 2
+
+    slot.upgrade = 15
+    assert auto_fill_extra_stats(slot, art) == 1
+    assert len(slot.extra_stats) == 3
+    expected_keys = [o.stat_key for o in get_artifact_extra_stat_options(art, 175.0, 15)]
+    assert [e.stat_key for e in slot.extra_stats] == expected_keys
+
+    # Preserves manual replacement on re-run at +15
+    slot.extra_stats[1] = ExtraStatBonus(stat_key="max_weight_bonus", value=5.0)
+    assert auto_fill_extra_stats(slot, art) == 0
+    assert slot.extra_stats[1].stat_key == "max_weight_bonus"
+
+    # Trims on downgrade
+    slot.upgrade = 5
+    assert auto_fill_extra_stats(slot, art) == 0
+    assert len(slot.extra_stats) == 1
+    print("[test_auto_fill_extra_stats_thresholds] OK")
+
+
 if __name__ == "__main__":
     test_build_catalog_parsing_and_cache()
     test_build_engine_math_and_comparison()
@@ -464,4 +512,5 @@ if __name__ == "__main__":
     test_builds_persistence()
     test_qt_builds_page_smoke()
     test_corrupted_build_isolation_and_color_hex()
+    test_auto_fill_extra_stats_thresholds()
     print("ALL BUILD TESTS PASSED")

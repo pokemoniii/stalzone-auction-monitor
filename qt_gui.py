@@ -126,6 +126,7 @@ from ui_helpers import (
     MetricPill,
     PresetPillBar,
     StatusPulseDot,
+    apply_app_theme,
     apply_dark_palette,
     build_shared_qss,
     fade_in_widget,
@@ -134,6 +135,7 @@ from ui_helpers import (
     format_rich_tooltip,
     get_cached_font,
     make_pill_style,
+    open_theme_dialog,
     parse_target_price,
     reliability_badge_info,
     resolve_app_icon_path,
@@ -1859,10 +1861,10 @@ class QtMonitorWindow(QMainWindow):
         check_updates_on_start: bool = False,
     ) -> None:
         super().__init__()
+        self.config = config
         app = QApplication.instance()
         if isinstance(app, QApplication):
-            _apply_dark_palette(app)
-        self.config = config
+            apply_app_theme(app, config.theme_preset, config.theme_custom)
         self.config_path = Path(config_path)
         self.credentials_path = Path(credentials_path) if credentials_path is not None else None
         self.catalog = catalog
@@ -2304,6 +2306,18 @@ class QtMonitorWindow(QMainWindow):
         )
         self._params_btn.clicked.connect(self._open_params_menu)
         ch.addWidget(self._params_btn)
+
+        self._theme_btn = QPushButton("🎨 Тема")
+        self._theme_btn.setObjectName("headerUtilBtn")
+        self._theme_btn.setCursor(Qt.PointingHandCursor)
+        self._theme_btn.setToolTip(
+            format_rich_tooltip(
+                "Цветовая тема интерфейса",
+                "Выберите готовую палитру или настройте цвета фона, карточек, акцента и текста вручную.",
+            )
+        )
+        self._theme_btn.clicked.connect(self._open_theme_dialog)
+        ch.addWidget(self._theme_btn)
 
         self._api_btn = QPushButton("🔑 API")
         self._api_btn.setObjectName("headerUtilBtn")
@@ -3224,6 +3238,16 @@ class QtMonitorWindow(QMainWindow):
             self._pill_best.set_value(f"+{format_compact_price(best)} ₽", accent=UI_COLORS["green_soft"])
         else:
             self._pill_best.set_value("—", accent=UI_COLORS["text_muted"])
+
+    def _open_theme_dialog(self) -> None:
+        def _on_theme_change(preset_key: str, custom: dict[str, str]) -> None:
+            self.config.theme_preset = preset_key
+            self.config.theme_custom = dict(custom)
+            self._save_config(save_credentials=False)
+            self.setStyleSheet(build_shared_qss())
+            self._render_deals()
+
+        open_theme_dialog(self, self.config.theme_preset, self.config.theme_custom, _on_theme_change)
 
     def _open_params_menu(self) -> None:
         menu = QMenu(self)

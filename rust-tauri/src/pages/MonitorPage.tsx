@@ -45,6 +45,7 @@ export interface MonitorPageProps {
 }
 
 type SortKey =
+  | "newest"
   | "profit_total"
   | "profit_pct"
   | "reliability_score"
@@ -112,7 +113,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
   // Filters & sorting
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("all");
-  const [sortBy, setSortBy] = useState<SortKey>("profit_total");
+  const [sortBy, setSortBy] = useState<SortKey>("newest");
   const [sortDesc, setSortDesc] = useState(true);
   const [watchlistOnly, setWatchlistOnly] = useState(false);
   const [paramsOpen, setParamsOpen] = useState(false);
@@ -259,7 +260,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
     setSelectedCategory("all");
     setSearchQuery("");
     setWatchlistOnly(false);
-    setSortBy("profit_total");
+    setSortBy("newest");
     setSortDesc(true);
     onConfigChange({
       ...config,
@@ -299,6 +300,24 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
     });
 
     out.sort((a, b) => {
+      if (sortBy === "newest") {
+        const firstSeen = (d: DealResult) =>
+          typeof d.first_seen_ts === "number" && Number.isFinite(d.first_seen_ts)
+            ? d.first_seen_ts
+            : 0;
+        const recency = (d: DealResult) => {
+          const fs = firstSeen(d);
+          if (!d.start_time_iso) return fs;
+          const parsed = Date.parse(d.start_time_iso);
+          return Number.isFinite(parsed) ? parsed / 1000 : fs;
+        };
+        const dir = sortDesc ? -1 : 1;
+        const fsDiff = firstSeen(a) - firstSeen(b);
+        if (fsDiff !== 0) return fsDiff * dir;
+        const recDiff = recency(a) - recency(b);
+        if (recDiff !== 0) return recDiff * dir;
+        return (Number(a.profit_total ?? 0) - Number(b.profit_total ?? 0)) * dir;
+      }
       if (sortBy === "end_time_str") {
         const ae = a.end_time_iso || "";
         const be = b.end_time_iso || "";
@@ -540,6 +559,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                   value={sortBy}
                   onChange={(e) => setSortBy(e.target.value as SortKey)}
                 >
+                  <option value="newest">Свежие</option>
                   <option value="profit_total">Профит (₽)</option>
                   <option value="profit_pct">Профит (%)</option>
                   <option value="reliability_score">Надёжность</option>
@@ -1308,7 +1328,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                           </span>
                           <span className="muted">Чистая прибыль:</span>
                           <span className="mono text-green" style={{ fontWeight: 700 }}>
-                            +{fmtRub(deal.profit_total)} ₽ (+{deal.profit_pct.toFixed(1)}%)
+                            +{fmtRub(deal.profit_total)} ₽ (+{(Number.isFinite(deal.profit_pct) ? deal.profit_pct : 0).toFixed(1)}%)
                           </span>
                           <span className="muted">Надёжность:</span>
                           <span className="mono">{rel.text}</span>
@@ -1343,7 +1363,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                         <span className="pill pill-green" style={{ padding: "1px 6px", fontSize: 10 }}>
-                          +{deal.profit_pct.toFixed(1)}%
+                          +{(Number.isFinite(deal.profit_pct) ? deal.profit_pct : 0).toFixed(1)}%
                         </span>
                         <span className={`pill ${rel.cls}`} style={{ padding: "1px 6px", fontSize: 10 }}>
                           {rel.text}

@@ -358,6 +358,8 @@ pub struct DealResult {
     #[serde(default)]
     pub start_time_iso: String,
     #[serde(default)]
+    pub first_seen_ts: f64,
+    #[serde(default)]
     pub second_ask_unit: Option<f64>,
     #[serde(default)]
     pub spread_to_second_pct: Option<f64>,

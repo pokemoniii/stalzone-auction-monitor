@@ -83,6 +83,7 @@ export interface NavRailProps {
   onSelectTab: (tab: TabId) => void;
   snowEnabled: boolean;
   onToggleSnow: () => void;
+  onOpenTheme?: () => void;
   onOpenUpdater: () => void;
   hasUpdate?: boolean;
   version?: string;
@@ -93,6 +94,7 @@ export const NavRail: React.FC<NavRailProps> = ({
   onSelectTab,
   snowEnabled,
   onToggleSnow,
+  onOpenTheme,
   onOpenUpdater,
   hasUpdate = false,
   version,
@@ -141,6 +143,24 @@ export const NavRail: React.FC<NavRailProps> = ({
       </nav>
 
       <div className="nav-rail-footer">
+        {onOpenTheme && (
+          <RichTooltip
+            placement="right"
+            title="Тема оформления"
+            body="Выберите готовый цветовой пресет или настройте свои цвета фона, панелей, акцента и текста."
+          >
+            <button
+              type="button"
+              className="nav-util-btn"
+              onClick={onOpenTheme}
+              style={{ width: 44, height: 32, fontSize: 14 }}
+              aria-label="Тема оформления"
+            >
+              🎨
+            </button>
+          </RichTooltip>
+        )}
+
         <RichTooltip
           placement="right"
           title={snowEnabled ? "Выключить снегопад" : "Включить снегопад"}

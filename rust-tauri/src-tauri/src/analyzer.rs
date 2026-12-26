@@ -1261,6 +1261,7 @@ pub fn evaluate_lots(
             reliability_label: rel_label,
             discount_pct: disc_pct,
             start_time_iso,
+            first_seen_ts: 0.0,
             second_ask_unit: second_ask,
             spread_to_second_pct: spread_2nd,
             deal_reason: reason,
@@ -1999,6 +2000,23 @@ impl DiskCache {
     pub fn get_history_any_age(&self, item_id: &str, mode: &str, region: &str) -> Option<Vec<Value>> {
         let key = Self::ns_key(mode, region, item_id);
         self.history.read().get(&key).map(|e| e.prices.clone())
+    }
+
+    pub fn get_history_max_age(
+        &self,
+        item_id: &str,
+        mode: &str,
+        region: &str,
+        max_age_sec: f64,
+    ) -> Option<Vec<Value>> {
+        let key = Self::ns_key(mode, region, item_id);
+        let map = self.history.read();
+        let entry = map.get(&key)?;
+        if (unix_now_sec() - entry.ts) <= max_age_sec {
+            Some(entry.prices.clone())
+        } else {
+            None
+        }
     }
 
     pub fn set_history(&self, item_id: &str, prices: Vec<Value>, mode: &str, region: &str) {

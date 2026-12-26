@@ -1260,6 +1260,16 @@ impl LootIconIndex {
         span: (i32, i32),
         top_k: usize,
     ) -> Vec<(String, f64, [u8; PATCH_PIXELS])> {
+        self.match_patch_internal(patch_bgr, span, top_k, true)
+    }
+
+    fn match_patch_internal(
+        &self,
+        patch_bgr: &BgrImage,
+        span: (i32, i32),
+        top_k: usize,
+        parallel_inner: bool,
+    ) -> Vec<(String, f64, [u8; PATCH_PIXELS])> {
         if self.size() == 0 {
             return Vec::new();
         }
@@ -1334,27 +1344,32 @@ impl LootIconIndex {
 
         let (qv, qgm) = compute_bgr_grad_vecs(&q_res, &eff_m);
 
-        // Coarse score across all icons (parallel with rayon)
-        let mut coarse: Vec<(usize, f32)> = (0..self.size())
-            .into_par_iter()
-            .map(|idx| {
-                let cv = &self.comp_vecs[idx];
-                let gv = &self.grad_vecs[idx];
-                let mut dot_c = 0.0f32;
-                for (a, b) in cv.iter().zip(qv.iter()) {
-                    dot_c += a * b;
-                }
-                let mut dot_g = 0.0f32;
-                for (a, b) in gv.iter().zip(qgm.iter()) {
-                    dot_g += a * b;
-                }
-                (idx, 0.25 * dot_c + 0.75 * dot_g)
-            })
-            .collect();
+        // Coarse score across all icons (parallel with rayon only when outer loop is sequential)
+        let score_coarse = |idx: usize| -> (usize, f32) {
+            let cv = &self.comp_vecs[idx];
+            let gv = &self.grad_vecs[idx];
+            let mut dot_c = 0.0f32;
+            for (a, b) in cv.iter().zip(qv.iter()) {
+                dot_c += a * b;
+            }
+            let mut dot_g = 0.0f32;
+            for (a, b) in gv.iter().zip(qgm.iter()) {
+                dot_g += a * b;
+            }
+            (idx, 0.25 * dot_c + 0.75 * dot_g)
+        };
+        let mut coarse: Vec<(usize, f32)> = if parallel_inner {
+            (0..self.size()).into_par_iter().map(score_coarse).collect()
+        } else {
+            (0..self.size()).map(score_coarse).collect()
+        };
 
         let top_n = 40.min(coarse.len());
+        if coarse.len() > top_n {
+            coarse.select_nth_unstable_by(top_n - 1, |a, b| b.1.total_cmp(&a.1));
+            coarse.truncate(top_n);
+        }
         coarse.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        coarse.truncate(top_n);
 
         // Precompute query LAB + gradient magnitude
         let q_lab = bgr_48_to_lab(&q_res);
@@ -1454,57 +1469,60 @@ impl LootIconIndex {
         };
 
         // Stage 1: unshifted score across top_n candidates
-        let mut stage1: Vec<(usize, f32)> = coarse
-            .par_iter()
-            .map(|&(idx, _)| {
-                let t_bgr = &self.raw_comps[idx];
-                let full_m = &self.masks[idx];
-                let tg = sobel_3x3_mag(&bgr_to_gray_f32(t_bgr), PATCH_SIZE, PATCH_SIZE);
-                let tl = bgr_48_to_lab(t_bgr);
-                let mut s = score_pair(&q_res, &q_gm, &q_lab, t_bgr, &tg, &tl, full_m);
-                if let Some((qc, ref qcg, ref qcl)) = q_crop_data {
-                    let s_crop = score_pair(qc, qcg, qcl, t_bgr, &tg, &tl, full_m);
-                    if s_crop > s {
-                        s = s_crop;
-                    }
+        let score_s1 = |&(idx, _): &(usize, f32)| -> (usize, f32) {
+            let t_bgr = &self.raw_comps[idx];
+            let full_m = &self.masks[idx];
+            let tg = sobel_3x3_mag(&bgr_to_gray_f32(t_bgr), PATCH_SIZE, PATCH_SIZE);
+            let tl = bgr_48_to_lab(t_bgr);
+            let mut s = score_pair(&q_res, &q_gm, &q_lab, t_bgr, &tg, &tl, full_m);
+            if let Some((qc, ref qcg, ref qcl)) = q_crop_data {
+                let s_crop = score_pair(qc, qcg, qcl, t_bgr, &tg, &tl, full_m);
+                if s_crop > s {
+                    s = s_crop;
                 }
-                (idx, s)
-            })
-            .collect();
+            }
+            (idx, s)
+        };
+        let mut stage1: Vec<(usize, f32)> = if parallel_inner {
+            coarse.par_iter().map(score_s1).collect()
+        } else {
+            coarse.iter().map(score_s1).collect()
+        };
 
         stage1.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         let refine_count = 10.min(stage1.len());
 
         // Stage 2: 3×3 shift neighborhood on top candidates
-        let mut scored: Vec<(String, f64, [u8; PATCH_PIXELS])> = stage1
-            .into_iter()
-            .enumerate()
-            .map(|(rank, (idx, mut best_s))| {
-                let t_bgr = &self.raw_comps[idx];
-                let full_m = &self.masks[idx];
-                if rank < refine_count {
-                    for &dx in &[-2i32, 0, 2] {
-                        for &dy in &[-2i32, 0, 2] {
-                            if dx == 0 && dy == 0 {
-                                continue;
-                            }
-                            let (tb, sm) = shift_patch_48(t_bgr, full_m, dx, dy);
-                            let tg = sobel_3x3_mag(&bgr_to_gray_f32(&tb), PATCH_SIZE, PATCH_SIZE);
-                            let tl = bgr_48_to_lab(&tb);
-                            let s = score_pair(&q_res, &q_gm, &q_lab, &tb, &tg, &tl, &sm);
-                            if s > best_s {
-                                best_s = s;
-                            }
+        let score_s2 = |(rank, (idx, mut best_s)): (usize, (usize, f32))| -> (String, f64, [u8; PATCH_PIXELS]) {
+            let t_bgr = &self.raw_comps[idx];
+            let full_m = &self.masks[idx];
+            if rank < refine_count {
+                for &dx in &[-2i32, 0, 2] {
+                    for &dy in &[-2i32, 0, 2] {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (tb, sm) = shift_patch_48(t_bgr, full_m, dx, dy);
+                        let tg = sobel_3x3_mag(&bgr_to_gray_f32(&tb), PATCH_SIZE, PATCH_SIZE);
+                        let tl = bgr_48_to_lab(&tb);
+                        let s = score_pair(&q_res, &q_gm, &q_lab, &tb, &tg, &tl, &sm);
+                        if s > best_s {
+                            best_s = s;
                         }
                     }
                 }
-                (
-                    self.item_ids[idx].clone(),
-                    (best_s as f64).min(1.0),
-                    *full_m,
-                )
-            })
-            .collect();
+            }
+            (
+                self.item_ids[idx].clone(),
+                (best_s as f64).min(1.0),
+                *full_m,
+            )
+        };
+        let mut scored: Vec<(String, f64, [u8; PATCH_PIXELS])> = if parallel_inner {
+            stage1.into_par_iter().enumerate().map(score_s2).collect()
+        } else {
+            stage1.into_iter().enumerate().map(score_s2).collect()
+        };
 
         scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(top_k);
@@ -2620,91 +2638,94 @@ pub fn recognize_screenshot_local(
     }
 
     let (rects, grid_meta) = detect_inventory_grid(img, roi, manual_cell_size);
-    let mut slots = Vec::with_capacity(rects.len());
-
-    for (i, &rect) in rects.iter().enumerate() {
-        let span = grid_meta.spans.get(i).copied().unwrap_or((1, 1));
-        let (x, y, w, h) = rect;
-        if w <= 0 || h <= 0 {
-            continue;
-        }
-        let patch = img.crop(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize);
-        if patch.width == 0 || patch.height == 0 {
-            continue;
-        }
-
-        let matches = icon_index.match_patch(&patch, span, 5);
-        if matches.is_empty() {
-            continue;
-        }
-        let (best_id, best_score, best_mask) = matches[0].clone();
-        let cands: Vec<(String, f64)> = matches.into_iter().map(|(id, sc, _)| (id, sc)).collect();
-
-        let best_name = catalog
-            .by_id
-            .get(&best_id)
-            .map(|it| it.name_ru.as_str())
-            .unwrap_or(&best_id);
-        let mut second_score = 0.0f64;
-        for (cid, csc) in cands.iter().skip(1) {
-            let cname = catalog
-                .by_id
-                .get(cid)
-                .map(|it| it.name_ru.as_str())
-                .unwrap_or(cid.as_str());
-            if cname != best_name {
-                second_score = *csc;
-                break;
+    let parallel_outer = rects.len() >= 4;
+    let process_cell = |(i, &rect): (usize, &(i32, i32, i32, i32))| -> Option<DetectedLootSlot> {
+            let span = grid_meta.spans.get(i).copied().unwrap_or((1, 1));
+            let (x, y, w, h) = rect;
+            if w <= 0 || h <= 0 {
+                return None;
             }
-        }
+            let patch = img.crop(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize);
+            if patch.width == 0 || patch.height == 0 {
+                return None;
+            }
 
-        let accepted = best_score >= min_confidence
-            || (best_score >= (0.48f64).max(min_confidence - 0.08)
-                && (best_score - second_score) >= 0.08);
-        if !accepted {
-            let (amount, amt_unc) = detect_cell_quantity(&patch);
-            slots.push(DetectedLootSlot {
+            let matches = icon_index.match_patch_internal(&patch, span, 5, !parallel_outer);
+            if matches.is_empty() {
+                return None;
+            }
+            let (best_id, best_score, best_mask) = matches[0].clone();
+            let cands: Vec<(String, f64)> = matches.into_iter().map(|(id, sc, _)| (id, sc)).collect();
+
+            let best_name = catalog
+                .by_id
+                .get(&best_id)
+                .map(|it| it.name_ru.as_str())
+                .unwrap_or(&best_id);
+            let mut second_score = 0.0f64;
+            for (cid, csc) in cands.iter().skip(1) {
+                let cname = catalog
+                    .by_id
+                    .get(cid)
+                    .map(|it| it.name_ru.as_str())
+                    .unwrap_or(cid.as_str());
+                if cname != best_name {
+                    second_score = *csc;
+                    break;
+                }
+            }
+
+            let accepted = best_score >= min_confidence
+                || (best_score >= (0.48f64).max(min_confidence - 0.08)
+                    && (best_score - second_score) >= 0.08);
+            if !accepted {
+                let (amount, amt_unc) = detect_cell_quantity(&patch);
+                return Some(DetectedLootSlot {
+                    cell_rect: rect,
+                    item_id: String::new(),
+                    confidence: best_score,
+                    candidates: cands,
+                    qlt: 0,
+                    ptn: 0,
+                    amount,
+                    amount_uncertain: amt_unc,
+                    grid_span: span,
+                    is_unrecognized: true,
+                });
+            }
+
+            let item = catalog.by_id.get(&best_id);
+            let qlt = if item.map(|it| it.category == "artefact").unwrap_or(false) {
+                detect_cell_rarity(&patch, Some(&best_mask))
+            } else {
+                0
+            };
+            let (amount, amt_unc) = match item {
+                None => detect_cell_quantity(&patch),
+                Some(it) if STACKABLE_CATS.contains(&it.category.as_str()) => {
+                    detect_cell_quantity(&patch)
+                }
+                Some(_) => (1, false),
+            };
+
+            Some(DetectedLootSlot {
                 cell_rect: rect,
-                item_id: String::new(),
+                item_id: best_id,
                 confidence: best_score,
                 candidates: cands,
-                qlt: 0,
+                qlt,
                 ptn: 0,
                 amount,
                 amount_uncertain: amt_unc,
                 grid_span: span,
-                is_unrecognized: true,
-            });
-            continue;
-        }
-
-        let item = catalog.by_id.get(&best_id);
-        let qlt = if item.map(|it| it.category == "artefact").unwrap_or(false) {
-            detect_cell_rarity(&patch, Some(&best_mask))
-        } else {
-            0
-        };
-        let (amount, amt_unc) = match item {
-            None => detect_cell_quantity(&patch),
-            Some(it) if STACKABLE_CATS.contains(&it.category.as_str()) => {
-                detect_cell_quantity(&patch)
-            }
-            Some(_) => (1, false),
-        };
-
-        slots.push(DetectedLootSlot {
-            cell_rect: rect,
-            item_id: best_id,
-            confidence: best_score,
-            candidates: cands,
-            qlt,
-            ptn: 0,
-            amount,
-            amount_uncertain: amt_unc,
-            grid_span: span,
-            is_unrecognized: false,
-        });
-    }
+                is_unrecognized: false,
+            })
+    };
+    let slots: Vec<DetectedLootSlot> = if parallel_outer {
+        rects.par_iter().enumerate().filter_map(process_cell).collect()
+    } else {
+        rects.iter().enumerate().filter_map(process_cell).collect()
+    };
 
     (slots, grid_meta)
 }

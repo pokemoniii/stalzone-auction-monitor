@@ -310,6 +310,7 @@ pub fn run() {
             commands::get_builds_state,
             commands::sync_build_catalog,
             commands::search_build_items,
+            commands::get_artifact_extra_stats,
             commands::calculate_build,
             commands::save_builds,
             commands::fetch_build_prices,

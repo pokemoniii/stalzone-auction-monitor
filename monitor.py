@@ -72,6 +72,8 @@ class MonitorConfig:
     loot_vision_model: str = "gemini-2.5-flash"
     loot_vision_base_url: str = ""
     loot_vision_api_key: str = ""
+    theme_preset: str = "twilight"
+    theme_custom: dict[str, str] = field(default_factory=dict)
 
     def snapshot(self) -> "MonitorConfig":
         return MonitorConfig(
@@ -103,6 +105,8 @@ class MonitorConfig:
             loot_vision_model=self.loot_vision_model,
             loot_vision_base_url=self.loot_vision_base_url,
             loot_vision_api_key=self.loot_vision_api_key,
+            theme_preset=self.theme_preset,
+            theme_custom=dict(self.theme_custom),
         )
 
     @classmethod
@@ -253,6 +257,16 @@ class MonitorConfig:
             cfg.loot_vision_provider = "gemini"
         cfg.loot_vision_model = str(cfg.loot_vision_model or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
         cfg.loot_vision_base_url = str(cfg.loot_vision_base_url or "").strip()
+        cfg.theme_preset = str(cfg.theme_preset or "twilight").strip().lower() or "twilight"
+        if isinstance(cfg.theme_custom, dict):
+            clean_theme: dict[str, str] = {}
+            for tk in ("bg_app", "bg_surface", "accent", "text_primary"):
+                tv = cfg.theme_custom.get(tk)
+                if isinstance(tv, str) and tv.strip().startswith("#") and len(tv.strip()) in (4, 7):
+                    clean_theme[tk] = tv.strip()
+            cfg.theme_custom = clean_theme
+        else:
+            cfg.theme_custom = {}
 
         if isinstance(cfg.selected_categories, list):
             clean_cats: list[str] = []
@@ -1092,7 +1106,7 @@ class AuctionMonitor:
                         sample_offsets.append(off)
 
                 if sample_offsets:
-                    pool_samp = ThreadPoolExecutor(max_workers=min(6, len(sample_offsets)))
+                    pool_samp = self._get_page_pool()
                     futs = {pool_samp.submit(_call_hist, 50, off): off for off in sample_offsets}
                     try:
                         for fut in as_completed(futs):
@@ -1119,7 +1133,6 @@ class AuctionMonitor:
                         if ev.is_set():
                             for pf in futs:
                                 pf.cancel()
-                        pool_samp.shutdown(wait=not ev.is_set(), cancel_futures=True)
 
         if ev.is_set():
             return self.cache.get_history_any_age(item_id, mode=config.mode, region=config.region), existing_meta

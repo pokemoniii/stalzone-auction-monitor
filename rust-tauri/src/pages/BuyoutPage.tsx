@@ -18,6 +18,7 @@ import {
   fetchBuyoutPrices,
   fmtRub,
   getBuyoutLists,
+  isTauriEnv,
   parseBuyoutBulkText,
   recalcBuyoutList,
   saveBuyoutLists,
@@ -74,6 +75,8 @@ function createDefaultList(name = "Основная скупка"): BuyoutList {
     margin_mode: "from_auction",
     default_discount_pct: 15,
     rounding_mode: "auto",
+    chat_prefix: "Скупаю:",
+    chat_suffix: "в ЛС",
     compact_chat: false,
     items: [],
     updated_at: new Date().toISOString(),
@@ -86,8 +89,122 @@ function emptySummary(): BuyoutSummary {
     total_qty: 0,
     total_buyout: 0,
     total_market_value: 0,
+    total_sell_net: 0,
     total_net_profit: 0,
     avg_margin_pct: 0,
+  };
+}
+
+function safeNum(val: unknown, fallback = 0): number {
+  const n = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function safeFixed(val: unknown, digits = 1): string {
+  const n = safeNum(val, 0);
+  return n.toFixed(digits);
+}
+
+function normalizeBuyoutItem(raw: unknown): BuyoutItem {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const itemId =
+    typeof obj.item_id === "string"
+      ? obj.item_id
+      : typeof obj.id === "string"
+        ? obj.id
+        : "";
+  const name =
+    typeof obj.name === "string" && obj.name
+      ? obj.name
+      : typeof obj.name_ru === "string" && obj.name_ru
+        ? obj.name_ru
+        : itemId || "Предмет";
+  const qty = Math.max(1, Math.round(safeNum(obj.quantity ?? obj.amount, 1)));
+  return {
+    ...(obj as BuyoutItem),
+    id:
+      typeof obj.id === "string" && obj.id
+        ? obj.id
+        : typeof obj.entry_id === "string" && obj.entry_id
+          ? obj.entry_id
+          : makeId("item"),
+    item_id: itemId,
+    name,
+    display_name:
+      typeof obj.display_name === "string" && obj.display_name
+        ? obj.display_name
+        : name,
+    quantity: qty,
+    quality:
+      obj.quality === null || obj.quality === undefined
+        ? typeof obj.qlt === "number"
+          ? obj.qlt
+          : null
+        : safeNum(obj.quality, 0),
+    upgrade_level:
+      obj.upgrade_level === null || obj.upgrade_level === undefined
+        ? typeof obj.ptn === "number"
+          ? obj.ptn
+          : null
+        : safeNum(obj.upgrade_level, 0),
+    manual_ref_unit:
+      typeof obj.manual_ref_unit === "number" && Number.isFinite(obj.manual_ref_unit)
+        ? obj.manual_ref_unit
+        : null,
+    discount_override_pct:
+      typeof obj.discount_override_pct === "number" && Number.isFinite(obj.discount_override_pct)
+        ? obj.discount_override_pct
+        : null,
+  };
+}
+
+function normalizeBuyoutList(raw: unknown): BuyoutList {
+  if (!raw || typeof raw !== "object") return createDefaultList();
+  const obj = raw as Record<string, unknown>;
+  const id =
+    typeof obj.id === "string" && obj.id
+      ? obj.id
+      : typeof obj.list_id === "string" && obj.list_id
+        ? obj.list_id
+        : makeId("buyout");
+  const itemsRaw = Array.isArray(obj.items) ? obj.items : [];
+  return {
+    ...(obj as Partial<BuyoutList>),
+    id,
+    name: typeof obj.name === "string" && obj.name ? obj.name : "Список скупки",
+    margin_mode:
+      typeof obj.margin_mode === "string" && obj.margin_mode
+        ? obj.margin_mode
+        : typeof obj.discount_mode === "string" && obj.discount_mode
+          ? obj.discount_mode
+          : "from_auction",
+    default_discount_pct: safeNum(obj.default_discount_pct ?? obj.discount_pct, 15),
+    rounding_mode:
+      typeof obj.rounding_mode === "string" && obj.rounding_mode
+        ? obj.rounding_mode
+        : "auto",
+    chat_prefix:
+      typeof obj.chat_prefix === "string" ? obj.chat_prefix : "Скупаю:",
+    chat_suffix:
+      typeof obj.chat_suffix === "string" ? obj.chat_suffix : "в ЛС",
+    compact_chat: Boolean(obj.compact_chat ?? obj.chat_compact ?? false),
+    items: itemsRaw.map(normalizeBuyoutItem),
+    updated_at:
+      typeof obj.updated_at === "string" ? obj.updated_at : new Date().toISOString(),
+  };
+}
+
+function normalizeBuyoutSummary(raw: unknown): BuyoutSummary {
+  if (!raw || typeof raw !== "object") return emptySummary();
+  const obj = raw as Record<string, unknown>;
+  return {
+    total_items: safeNum(obj.total_items ?? obj.total_positions, 0),
+    total_qty: safeNum(obj.total_qty ?? obj.total_units, 0),
+    total_buyout: safeNum(obj.total_buyout ?? obj.total_buy_cost, 0),
+    total_market_value: safeNum(obj.total_market_value ?? obj.total_sell_gross, 0),
+    total_sell_net: safeNum(obj.total_sell_net ?? obj.total_market_value ?? obj.total_sell_gross, 0),
+    total_net_profit: safeNum(obj.total_net_profit ?? obj.total_profit, 0),
+    avg_margin_pct: safeNum(obj.avg_margin_pct ?? obj.total_roi_pct, 0),
   };
 }
 
@@ -136,10 +253,6 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
   const [manualRefIdx, setManualRefIdx] = useState<number | null>(null);
   const [manualRefDraft, setManualRefDraft] = useState<string>("");
 
-  // Chat prefix / suffix (cosmetic wrapper around backend chat_spam)
-  const [chatPrefix, setChatPrefix] = useState<string>("");
-  const [chatSuffix, setChatSuffix] = useState<string>("");
-
   const saveTimerRef = useRef<number | null>(null);
   const recalcTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -168,11 +281,20 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
   useEffect(() => {
     let cancelled = false;
     setLoadingLists(true);
+    if (!isTauriEnv()) {
+      const fallback = createDefaultList();
+      setLists([fallback]);
+      setActiveListId(fallback.id);
+      setLoadingLists(false);
+      return;
+    }
     getBuyoutLists()
       .then((loaded) => {
         if (cancelled) return;
         const normalized =
-          Array.isArray(loaded) && loaded.length > 0 ? loaded : [createDefaultList()];
+          Array.isArray(loaded) && loaded.length > 0
+            ? loaded.map(normalizeBuyoutList)
+            : [createDefaultList()];
         setLists(normalized);
         setActiveListId(normalized[0].id);
       })
@@ -211,6 +333,7 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
 
   const persistLists = useCallback(
     (nextLists: BuyoutList[], immediate = false) => {
+      if (!isTauriEnv()) return;
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       const run = () => {
         saveBuyoutLists(nextLists).catch((err) => {
@@ -225,10 +348,19 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
 
   const runRecalc = useCallback(
     (targetList: BuyoutList, immediate = false) => {
+      if (!isTauriEnv()) return;
       if (recalcTimerRef.current) window.clearTimeout(recalcTimerRef.current);
       const exec = () => {
         recalcBuyoutList(targetList, config.commission_pct)
-          .then((res) => setCalcResult(res))
+          .then((res) => {
+            if (!res || typeof res !== "object") return;
+            setCalcResult({
+              list: normalizeBuyoutList(res.list),
+              summary: normalizeBuyoutSummary(res.summary),
+              chat_spam: typeof res.chat_spam === "string" ? res.chat_spam : "",
+              pm_offer: typeof res.pm_offer === "string" ? res.pm_offer : "",
+            });
+          })
           .catch(() => {});
       };
       if (immediate) exec();
@@ -386,6 +518,9 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
       item_id: item.id,
       name: item.name_ru,
       display_name: item.name_ru,
+      category: item.category || "",
+      category_ru: item.category_ru || "",
+      color: item.color || "DEFAULT",
       quantity: Math.max(1, Math.round(qty)),
       quality: isArt ? (qlt ?? 0) : null,
       upgrade_level: isArt || isGear ? (ptn ?? 0) : null,
@@ -469,9 +604,15 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
     setFetchingPrices(true);
     try {
       const res = await fetchBuyoutPrices(activeList, config.commission_pct, forceRefresh);
-      setCalcResult(res);
+      const normalizedList = res?.list ? normalizeBuyoutList(res.list) : activeList;
+      setCalcResult({
+        list: normalizedList,
+        summary: normalizeBuyoutSummary(res?.summary),
+        chat_spam: typeof res?.chat_spam === "string" ? res.chat_spam : "",
+        pm_offer: typeof res?.pm_offer === "string" ? res.pm_offer : "",
+      });
       if (res?.list) {
-        const nextLists = lists.map((l) => (l.id === activeList.id ? res.list : l));
+        const nextLists = lists.map((l) => (l.id === activeList.id ? normalizedList : l));
         setLists(nextLists);
         persistLists(nextLists, true);
       }
@@ -514,17 +655,15 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
       ? calcResult.list.items
       : activeList?.items ?? [];
 
-  const summary =
-    calcResult?.list?.id === activeList?.id && calcResult?.summary
-      ? calcResult.summary
-      : emptySummary();
+  const summary = useMemo(
+    () =>
+      calcResult?.list?.id === activeList?.id && calcResult?.summary
+        ? normalizeBuyoutSummary(calcResult.summary)
+        : emptySummary(),
+    [calcResult, activeList?.id]
+  );
 
-  const rawChatSpam = calcResult?.list?.id === activeList?.id ? calcResult.chat_spam : "";
-  const chatSpam = useMemo(() => {
-    if (!rawChatSpam) return "";
-    const parts = [chatPrefix.trim(), rawChatSpam, chatSuffix.trim()].filter(Boolean);
-    return parts.join(" ");
-  }, [rawChatSpam, chatPrefix, chatSuffix]);
+  const chatSpam = calcResult?.list?.id === activeList?.id ? calcResult.chat_spam : "";
 
   const pmOffer = calcResult?.list?.id === activeList?.id ? calcResult.pm_offer : "";
   const chatLen = chatSpam.length;
@@ -574,7 +713,7 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
                 >
                   {list.name}
                   <span className="muted" style={{ fontSize: 10.5, marginLeft: 4 }}>
-                    {list.items.length}
+                    {Array.isArray(list.items) ? list.items.length : 0}
                   </span>
                 </button>
               );
@@ -1140,9 +1279,9 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
                           >
                             {profit >= 0 ? "+" : ""}
                             {fmtRub(profit)} ₽
-                            {profitPct != null && (
+                            {profitPct != null && Number.isFinite(Number(profitPct)) && (
                               <span style={{ fontSize: 10.5, marginLeft: 4, opacity: 0.85 }}>
-                                ({profitPct.toFixed(1)}%)
+                                ({safeFixed(profitPct, 1)}%)
                               </span>
                             )}
                           </span>
@@ -1240,7 +1379,7 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
                 АУКЦИОН (ЧИСТЫМИ)
               </div>
               <div className="mono" style={{ fontSize: 15, fontWeight: 800, color: "var(--text-primary)", marginTop: 3 }}>
-                {fmtRub(summary.total_market_value)} ₽
+                {fmtRub(summary.total_sell_net ?? summary.total_market_value)} ₽
               </div>
             </div>
 
@@ -1267,7 +1406,7 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
                 {summary.total_net_profit >= 0 ? "+" : ""}
                 {fmtRub(summary.total_net_profit)} ₽
               </div>
-              <div className="form-hint">ROI: {summary.avg_margin_pct.toFixed(1)}%</div>
+              <div className="form-hint">ROI: {safeFixed(summary.avg_margin_pct, 1)}%</div>
             </div>
           </div>
 
@@ -1313,16 +1452,20 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
               className="input input-sm"
               style={{ width: 96 }}
               placeholder="Скупаю:"
-              value={chatPrefix}
-              onChange={(e) => setChatPrefix(e.target.value)}
+              value={activeList?.chat_prefix ?? ""}
+              onChange={(e) =>
+                updateActiveList((prev) => ({ ...prev, chat_prefix: e.target.value }))
+              }
             />
             <span className="form-label">Конец:</span>
             <input
               className="input input-sm"
               style={{ width: 78 }}
               placeholder="в ЛС"
-              value={chatSuffix}
-              onChange={(e) => setChatSuffix(e.target.value)}
+              value={activeList?.chat_suffix ?? ""}
+              onChange={(e) =>
+                updateActiveList((prev) => ({ ...prev, chat_suffix: e.target.value }))
+              }
             />
             <label
               style={{

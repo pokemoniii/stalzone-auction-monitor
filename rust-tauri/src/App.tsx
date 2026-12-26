@@ -16,10 +16,19 @@ import {
   stopMonitor,
 } from "./api";
 import { ApiSettingsModal } from "./components/ApiSettingsModal";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { HeaderBar, type HeaderKpi } from "./components/HeaderBar";
 import { NAV_TABS, NavRail } from "./components/NavRail";
 import { SnowfallOverlay } from "./components/SnowfallOverlay";
+import { ThemeSettingsModal } from "./components/ThemeSettingsModal";
 import { UpdaterModal } from "./components/UpdaterModal";
+import {
+  applyThemeToDocument,
+  loadStoredTheme,
+  normalizeTheme,
+  saveStoredTheme,
+  type StoredTheme,
+} from "./theme";
 import { BuildsPage } from "./pages/BuildsPage";
 import { BuyoutPage } from "./pages/BuyoutPage";
 import { HideoutPage } from "./pages/HideoutPage";
@@ -89,10 +98,17 @@ export function App() {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [apiModalOpen, setApiModalOpen] = useState(false);
+  const [themeModalOpen, setThemeModalOpen] = useState(false);
+  const [theme, setTheme] = useState<StoredTheme>(() => loadStoredTheme());
   const [updaterOpen, setUpdaterOpen] = useState(false);
   const [hasUpdate, setHasUpdate] = useState(false);
   const [marketItemId, setMarketItemId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    applyThemeToDocument(theme);
+    saveStoredTheme(theme);
+  }, [theme]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -126,6 +142,10 @@ export function App() {
       .then((state) => {
         if (cancelled) return;
         setConfig(state.config);
+        if (state.config && typeof state.config === "object" && state.config.ui_theme) {
+          const loadedTheme = normalizeTheme(state.config.ui_theme);
+          setTheme(loadedTheme);
+        }
         setVersion(state.version || "2.4.1");
         setCategoryTree(state.category_tree || []);
         setCatalogTotal(state.catalog_summary?.total_items || 0);
@@ -206,6 +226,17 @@ export function App() {
     handleConfigChange({ ...config, snow_enabled: !config.snow_enabled });
   }, [config, handleConfigChange]);
 
+  const handleThemeChange = useCallback(
+    (nextTheme: StoredTheme) => {
+      const normalized = normalizeTheme(nextTheme);
+      setTheme(normalized);
+      applyThemeToDocument(normalized);
+      saveStoredTheme(normalized);
+      handleConfigChange({ ...config, ui_theme: normalized });
+    },
+    [config, handleConfigChange]
+  );
+
   const handleStart = useCallback(async () => {
     try {
       await startMonitor();
@@ -282,6 +313,7 @@ export function App() {
         onSelectTab={setActiveTab}
         snowEnabled={Boolean(config.snow_enabled)}
         onToggleSnow={handleToggleSnow}
+        onOpenTheme={() => setThemeModalOpen(true)}
         onOpenUpdater={() => setUpdaterOpen(true)}
         hasUpdate={hasUpdate}
         version={version}
@@ -306,67 +338,72 @@ export function App() {
 
         <div className="app-canvas">
           <main className="app-page-container">
-            {activeTab === "monitor" && (
-              <MonitorPage
-                config={config}
-                onConfigChange={handleConfigChange}
-                categoryTree={categoryTree}
-                deals={deals}
-                metrics={metrics}
-                isRunning={isRunning}
-                onStart={handleStart}
-                onStop={handleStop}
-                drawerOpen={drawerOpen}
-                onDrawerOpenChange={setDrawerOpen}
-                onOpenMarketItem={handleOpenMarketItem}
-                onShowToast={showToast}
-              />
-            )}
-            {activeTab === "market" && (
-              <MarketPage
-                config={config}
-                categoryTree={categoryTree}
-                initialItemId={marketItemId}
-                drawerOpen={drawerOpen}
-                onDrawerOpenChange={setDrawerOpen}
-              />
-            )}
-            {activeTab === "loot" && (
-              <LootPage
-                config={config}
-                onConfigChange={handleConfigChange}
-                drawerOpen={drawerOpen}
-                onDrawerOpenChange={setDrawerOpen}
-              />
-            )}
-            {activeTab === "builds" && (
-              <BuildsPage
-                config={config}
-                drawerOpen={drawerOpen}
-                onDrawerOpenChange={setDrawerOpen}
-              />
-            )}
-            {activeTab === "buyout" && (
-              <BuyoutPage
-                config={config}
-                drawerOpen={drawerOpen}
-                onDrawerOpenChange={setDrawerOpen}
-              />
-            )}
-            {activeTab === "player" && (
-              <PlayerPage
-                config={config}
-                drawerOpen={drawerOpen}
-                onDrawerOpenChange={setDrawerOpen}
-              />
-            )}
-            {activeTab === "hideout" && (
-              <HideoutPage
-                config={config}
-                onOpenMarketItem={handleOpenMarketItem}
-                onShowToast={showToast}
-              />
-            )}
+            <ErrorBoundary
+              resetKey={activeTab}
+              fallbackTitle={`Ошибка на вкладке «${activeTabDef.label}»`}
+            >
+              {activeTab === "monitor" && (
+                <MonitorPage
+                  config={config}
+                  onConfigChange={handleConfigChange}
+                  categoryTree={categoryTree}
+                  deals={deals}
+                  metrics={metrics}
+                  isRunning={isRunning}
+                  onStart={handleStart}
+                  onStop={handleStop}
+                  drawerOpen={drawerOpen}
+                  onDrawerOpenChange={setDrawerOpen}
+                  onOpenMarketItem={handleOpenMarketItem}
+                  onShowToast={showToast}
+                />
+              )}
+              {activeTab === "market" && (
+                <MarketPage
+                  config={config}
+                  categoryTree={categoryTree}
+                  initialItemId={marketItemId}
+                  drawerOpen={drawerOpen}
+                  onDrawerOpenChange={setDrawerOpen}
+                />
+              )}
+              {activeTab === "loot" && (
+                <LootPage
+                  config={config}
+                  onConfigChange={handleConfigChange}
+                  drawerOpen={drawerOpen}
+                  onDrawerOpenChange={setDrawerOpen}
+                />
+              )}
+              {activeTab === "builds" && (
+                <BuildsPage
+                  config={config}
+                  drawerOpen={drawerOpen}
+                  onDrawerOpenChange={setDrawerOpen}
+                />
+              )}
+              {activeTab === "buyout" && (
+                <BuyoutPage
+                  config={config}
+                  drawerOpen={drawerOpen}
+                  onDrawerOpenChange={setDrawerOpen}
+                />
+              )}
+              {activeTab === "player" && (
+                <PlayerPage
+                  config={config}
+                  drawerOpen={drawerOpen}
+                  onDrawerOpenChange={setDrawerOpen}
+                />
+              )}
+              {activeTab === "hideout" && (
+                <HideoutPage
+                  config={config}
+                  onOpenMarketItem={handleOpenMarketItem}
+                  onShowToast={showToast}
+                />
+              )}
+            </ErrorBoundary>
           </main>
 
           <footer className="status-footer">
@@ -393,6 +430,13 @@ export function App() {
         currentVersion={version}
         onClose={() => setUpdaterOpen(false)}
         onUpdateFound={setHasUpdate}
+      />
+
+      <ThemeSettingsModal
+        open={themeModalOpen}
+        theme={theme}
+        onChange={handleThemeChange}
+        onClose={() => setThemeModalOpen(false)}
       />
 
       {toast && <div className="toast-banner">{toast}</div>}

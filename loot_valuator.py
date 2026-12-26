@@ -447,7 +447,7 @@ def fetch_entries_prices(
         return iid, hist, lots_list
 
     if missing_auc:
-        pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="loot-auc")
+        pool = ThreadPoolExecutor(max_workers=min(12, len(missing_auc)), thread_name_prefix="loot-auc")
         cancelled = False
         try:
             futs = [pool.submit(_fetch_auc_one, iid) for iid in missing_auc]

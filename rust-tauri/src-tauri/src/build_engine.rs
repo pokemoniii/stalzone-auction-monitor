@@ -634,7 +634,14 @@ pub fn calculate_artifact_stats(
         let val = if extra.value.abs() > 1e-6 {
             extra.value
         } else {
-            auto_map.get(&extra.stat_key).copied().unwrap_or(0.0)
+            auto_map
+                .get(&extra.stat_key)
+                .copied()
+                .unwrap_or_else(|| {
+                    let pct_scale = slot.percent / 100.0;
+                    let upg_scale = 1.0 + 0.02 * slot.upgrade.clamp(0, 15) as f64;
+                    extra_stat_default_base(&extra.stat_key) * pct_scale * upg_scale
+                })
         };
         if val.abs() < 1e-6 {
             continue;

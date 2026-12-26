@@ -466,6 +466,218 @@ UI_ANIM_MS: dict[str, int] = {
 }
 
 
+THEME_PRESETS: dict[str, dict[str, str]] = {
+    "twilight": {
+        "label": "Сумерки (по умолчанию)",
+        "bg_app": "#151923",
+        "bg_rail": "#0d1017",
+        "bg_surface": "#1b202d",
+        "bg_surface_alt": "#222838",
+        "bg_card": "#1d2331",
+        "bg_card_hover": "#242b3c",
+        "bg_input": "#11151f",
+        "bg_hover": "#283044",
+        "bg_selected": "#263047",
+        "border": "#2c3448",
+        "border_subtle": "#222838",
+        "border_strong": "#3e4964",
+        "text_primary": "#f1f3f8",
+        "text_secondary": "#a5b0c7",
+        "text_muted": "#74809b",
+        "copper": "#e5a96b",
+        "copper_soft": "#f3c591",
+    },
+    "obsidian": {
+        "label": "Обсидиан",
+        "bg_app": "#101216",
+        "bg_rail": "#090a0d",
+        "bg_surface": "#171a20",
+        "bg_surface_alt": "#1f232b",
+        "bg_card": "#1a1d24",
+        "bg_card_hover": "#22262f",
+        "bg_input": "#0d0f13",
+        "bg_hover": "#262b36",
+        "bg_selected": "#2a303d",
+        "border": "#2d323e",
+        "border_subtle": "#20242d",
+        "border_strong": "#424a5c",
+        "text_primary": "#f4f6fa",
+        "text_secondary": "#a9b1c2",
+        "text_muted": "#737b8c",
+        "copper": "#60a5fa",
+        "copper_soft": "#93c5fd",
+    },
+    "zone_amber": {
+        "label": "Зона / Янтарь",
+        "bg_app": "#171411",
+        "bg_rail": "#0f0d0a",
+        "bg_surface": "#201b16",
+        "bg_surface_alt": "#29221c",
+        "bg_card": "#231e18",
+        "bg_card_hover": "#2c261f",
+        "bg_input": "#13100d",
+        "bg_hover": "#342c24",
+        "bg_selected": "#3b3126",
+        "border": "#3c3228",
+        "border_subtle": "#2a231c",
+        "border_strong": "#574838",
+        "text_primary": "#f7efe6",
+        "text_secondary": "#c3b29e",
+        "text_muted": "#8e7f6d",
+        "copper": "#f59e0b",
+        "copper_soft": "#fbbf24",
+    },
+    "emerald": {
+        "label": "Изумруд",
+        "bg_app": "#101916",
+        "bg_rail": "#090f0d",
+        "bg_surface": "#16221e",
+        "bg_surface_alt": "#1d2d28",
+        "bg_card": "#192622",
+        "bg_card_hover": "#21312c",
+        "bg_input": "#0c1411",
+        "bg_hover": "#243831",
+        "bg_selected": "#233c34",
+        "border": "#283f37",
+        "border_subtle": "#1d2f29",
+        "border_strong": "#3a5b50",
+        "text_primary": "#ecf8f3",
+        "text_secondary": "#9ec2b5",
+        "text_muted": "#6c8f82",
+        "copper": "#34d399",
+        "copper_soft": "#6ee7b7",
+    },
+    "cobalt": {
+        "label": "Кобальт",
+        "bg_app": "#0f172a",
+        "bg_rail": "#090e1a",
+        "bg_surface": "#162038",
+        "bg_surface_alt": "#1d2b49",
+        "bg_card": "#18233d",
+        "bg_card_hover": "#202e4e",
+        "bg_input": "#0b1120",
+        "bg_hover": "#24355a",
+        "bg_selected": "#283b66",
+        "border": "#2b3d63",
+        "border_subtle": "#1e2c4a",
+        "border_strong": "#3e5587",
+        "text_primary": "#eef4ff",
+        "text_secondary": "#a3b8dc",
+        "text_muted": "#6e84ab",
+        "copper": "#38bdf8",
+        "copper_soft": "#7dd3fc",
+    },
+    "crimson": {
+        "label": "Багрянец",
+        "bg_app": "#1a1216",
+        "bg_rail": "#110b0e",
+        "bg_surface": "#24191f",
+        "bg_surface_alt": "#2f2028",
+        "bg_card": "#271b21",
+        "bg_card_hover": "#32222a",
+        "bg_input": "#150e12",
+        "bg_hover": "#3a2731",
+        "bg_selected": "#422a36",
+        "border": "#422b37",
+        "border_subtle": "#2e1f27",
+        "border_strong": "#5e3e4f",
+        "text_primary": "#faf0f4",
+        "text_secondary": "#c9abb9",
+        "text_muted": "#917583",
+        "copper": "#fb7185",
+        "copper_soft": "#fda4af",
+    },
+}
+
+
+def _hex_to_rgb(hex_color: str, fallback: tuple[int, int, int] = (229, 169, 107)) -> tuple[int, int, int]:
+    s = str(hex_color or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        return fallback
+    try:
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except ValueError:
+        return fallback
+
+
+def _rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{max(0, min(255, int(r))):02x}{max(0, min(255, int(g))):02x}{max(0, min(255, int(b))):02x}"
+
+
+def _shift_hex(hex_color: str, delta: float) -> str:
+    """Shift hex brightness toward white (delta > 0) or black (delta < 0)."""
+    r, g, b = _hex_to_rgb(hex_color, (27, 32, 45))
+    if delta >= 0:
+        r = round(r + (255 - r) * delta)
+        g = round(g + (255 - g) * delta)
+        b = round(b + (255 - b) * delta)
+    else:
+        f = max(0.0, 1.0 + delta)
+        r = round(r * f)
+        g = round(g * f)
+        b = round(b * f)
+    return _rgb_to_hex(r, g, b)
+
+
+def _is_valid_hex_color(val: object) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip().lstrip("#")
+    if len(s) not in (3, 6):
+        return False
+    try:
+        int(s, 16)
+        return True
+    except ValueError:
+        return False
+
+
+def apply_theme_colors(preset_key: str = "twilight", custom: dict[str, str] | None = None) -> dict[str, str]:
+    """Mutate UI_COLORS in place from a curated preset plus optional custom overrides."""
+    base = THEME_PRESETS.get(preset_key) or THEME_PRESETS["twilight"]
+    for k, v in base.items():
+        if k != "label":
+            UI_COLORS[k] = v
+
+    overrides = custom or {}
+    bg_app = overrides.get("bg_app", "")
+    if _is_valid_hex_color(bg_app):
+        UI_COLORS["bg_app"] = bg_app
+        UI_COLORS["bg_rail"] = _shift_hex(bg_app, -0.35)
+        UI_COLORS["bg_input"] = _shift_hex(bg_app, -0.22)
+
+    bg_surface = overrides.get("bg_surface", "")
+    if _is_valid_hex_color(bg_surface):
+        UI_COLORS["bg_surface"] = bg_surface
+        UI_COLORS["bg_card"] = _shift_hex(bg_surface, 0.03)
+        UI_COLORS["bg_card_hover"] = _shift_hex(bg_surface, 0.09)
+        UI_COLORS["bg_surface_alt"] = _shift_hex(bg_surface, 0.07)
+        UI_COLORS["bg_hover"] = _shift_hex(bg_surface, 0.13)
+        UI_COLORS["bg_selected"] = _shift_hex(bg_surface, 0.16)
+        UI_COLORS["border"] = _shift_hex(bg_surface, 0.16)
+        UI_COLORS["border_subtle"] = _shift_hex(bg_surface, 0.08)
+        UI_COLORS["border_strong"] = _shift_hex(bg_surface, 0.28)
+
+    accent = overrides.get("accent", "")
+    if _is_valid_hex_color(accent):
+        UI_COLORS["copper"] = accent
+        UI_COLORS["copper_soft"] = _shift_hex(accent, 0.28)
+
+    text_primary = overrides.get("text_primary", "")
+    if _is_valid_hex_color(text_primary):
+        UI_COLORS["text_primary"] = text_primary
+        UI_COLORS["text_secondary"] = _shift_hex(text_primary, -0.28)
+        UI_COLORS["text_muted"] = _shift_hex(text_primary, -0.48)
+
+    cr, cg, cb = _hex_to_rgb(UI_COLORS["copper"])
+    sr, sg, sb = _hex_to_rgb(UI_COLORS["copper_soft"])
+    UI_COLORS["copper_bg"] = f"rgba({cr}, {cg}, {cb}, 0.15)"
+    UI_COLORS["copper_border"] = f"rgba({sr}, {sg}, {sb}, 0.44)"
+    return UI_COLORS
+
+
 def make_pill_style(
     color_hex: str,
     *,
@@ -1137,9 +1349,9 @@ if _QT_AVAILABLE:
             _FONT_CACHE[key] = f
         return f
 
-    def apply_dark_palette(app: QApplication) -> None:
+    def apply_dark_palette(app: QApplication, *, force: bool = False) -> None:
         """Apply the cohesive dark Fusion palette so Windows light theme never bleeds through."""
-        if app.property("_sz_dark_applied"):
+        if not force and app.property("_sz_dark_applied"):
             return
         app.setProperty("_sz_dark_applied", True)
         app.setStyle("Fusion")
@@ -1149,7 +1361,7 @@ if _QT_AVAILABLE:
         pal.setColor(QPalette.WindowText, QColor(c["text_primary"]))
         pal.setColor(QPalette.Base, QColor(c["bg_input"]))
         pal.setColor(QPalette.AlternateBase, QColor(c["bg_surface_alt"]))
-        pal.setColor(QPalette.ToolTipBase, QColor("#1c2231"))
+        pal.setColor(QPalette.ToolTipBase, QColor(c["bg_surface"]))
         pal.setColor(QPalette.ToolTipText, QColor(c["text_primary"]))
         pal.setColor(QPalette.Text, QColor(c["text_primary"]))
         pal.setColor(QPalette.Button, QColor(c["bg_surface_alt"]))
@@ -1162,6 +1374,161 @@ if _QT_AVAILABLE:
         pal.setColor(QPalette.Disabled, QPalette.Text, QColor(c["text_disabled"]))
         pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(c["text_disabled"]))
         app.setPalette(pal)
+
+    def apply_app_theme(
+        app: QApplication | None,
+        preset_key: str = "twilight",
+        custom: dict[str, str] | None = None,
+    ) -> str:
+        """Update UI_COLORS, rebuild shared QSS, and apply live to the QApplication."""
+        apply_theme_colors(preset_key, custom)
+        qss = build_shared_qss()
+        if app is not None:
+            apply_dark_palette(app, force=True)
+            app.setStyleSheet(qss)
+        return qss
+
+    def open_theme_dialog(
+        parent: QWidget,
+        preset_key: str,
+        custom: dict[str, str],
+        on_change: Callable[[str, dict[str, str]], None],
+    ) -> None:
+        """Open a live-preview theme customization dialog with curated presets and color pickers."""
+        from PySide6.QtWidgets import QColorDialog, QDialog, QGridLayout
+
+        dlg = QDialog(parent)
+        dlg.setWindowTitle("Тема оформления")
+        dlg.resize(480, 400)
+
+        working_preset = preset_key if preset_key in THEME_PRESETS else "twilight"
+        working_custom = dict(custom or {})
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
+
+        hdr = QLabel("Цветовая тема интерфейса")
+        hdr.setStyleSheet(f"font-size: 14px; font-weight: 800; color: {UI_COLORS['text_primary']};")
+        lay.addWidget(hdr)
+
+        sub = QLabel("Выберите готовую палитру или настройте цвета вручную — изменения применяются сразу.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet(f"font-size: 11px; color: {UI_COLORS['text_secondary']};")
+        lay.addWidget(sub)
+
+        presets_lbl = QLabel("Готовые темы:")
+        presets_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {UI_COLORS['text_secondary']};")
+        lay.addWidget(presets_lbl)
+
+        preset_grid = QGridLayout()
+        preset_grid.setSpacing(8)
+        preset_btns: dict[str, QPushButton] = {}
+
+        def _sync_preset_checks() -> None:
+            for k, b in preset_btns.items():
+                b.setChecked(k == working_preset and not working_custom)
+
+        def _apply_live() -> None:
+            app = QApplication.instance()
+            apply_app_theme(app if isinstance(app, QApplication) else None, working_preset, working_custom)
+            on_change(working_preset, dict(working_custom))
+            _sync_preset_checks()
+            _refresh_swatch_buttons()
+
+        for idx, (pk, pdata) in enumerate(THEME_PRESETS.items()):
+            btn = QPushButton(f"● {pdata['label']}")
+            btn.setObjectName("pillBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            accent_hex = pdata["copper"]
+            bg_hex = pdata["bg_surface"]
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {bg_hex}; border: 1px solid {pdata['border_strong']}; "
+                f"border-radius: 9px; color: {pdata['text_primary']}; padding: 8px 10px; font-weight: 700; text-align: left; }}"
+                f"QPushButton:checked {{ border: 2px solid {accent_hex}; color: {accent_hex}; }}"
+                f"QPushButton:hover {{ border-color: {accent_hex}; }}"
+            )
+            btn.clicked.connect(lambda _c=False, k=pk: _select_preset(k))
+            preset_grid.addWidget(btn, idx // 2, idx % 2)
+            preset_btns[pk] = btn
+
+        def _select_preset(pk: str) -> None:
+            nonlocal working_preset, working_custom
+            working_preset = pk
+            working_custom = {}
+            _apply_live()
+
+        lay.addLayout(preset_grid)
+
+        custom_lbl = QLabel("Свои цвета:")
+        custom_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {UI_COLORS['text_secondary']};")
+        lay.addWidget(custom_lbl)
+
+        custom_grid = QGridLayout()
+        custom_grid.setSpacing(8)
+        swatch_btns: dict[str, QPushButton] = {}
+        fields = (
+            ("bg_app", "Фон приложения", "bg_app"),
+            ("bg_surface", "Карточки и панели", "bg_surface"),
+            ("accent", "Акцент", "copper"),
+            ("text_primary", "Основной текст", "text_primary"),
+        )
+
+        def _refresh_swatch_buttons() -> None:
+            for key, _lbl, ui_key in fields:
+                btn = swatch_btns[key]
+                col_hex = working_custom.get(key) or UI_COLORS[ui_key]
+                r, g, b = _hex_to_rgb(col_hex)
+                lum = 0.299 * r + 0.587 * g + 0.114 * b
+                fg = "#0d1017" if lum > 145 else "#f8fafc"
+                btn.setText(col_hex.upper())
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {col_hex}; color: {fg}; "
+                    f"border: 1px solid {UI_COLORS['border_strong']}; border-radius: 7px; "
+                    "padding: 6px 10px; font-weight: 700; font-family: monospace; }}"
+                )
+
+        def _pick_color(field_key: str, ui_key: str) -> None:
+            cur_hex = working_custom.get(field_key) or UI_COLORS[ui_key]
+            picked = QColorDialog.getColor(QColor(cur_hex), dlg, "Выберите цвет")
+            if picked.isValid():
+                working_custom[field_key] = picked.name()
+                _apply_live()
+
+        for idx, (fkey, label, ui_key) in enumerate(fields):
+            row_w = QWidget()
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(8)
+            rl.addWidget(QLabel(label), 1)
+            sw = QPushButton()
+            sw.setFixedWidth(96)
+            sw.setCursor(Qt.PointingHandCursor)
+            sw.clicked.connect(lambda _c=False, fk=fkey, uk=ui_key: _pick_color(fk, uk))
+            swatch_btns[fkey] = sw
+            rl.addWidget(sw)
+            custom_grid.addWidget(row_w, idx // 2, idx % 2)
+
+        lay.addLayout(custom_grid)
+        lay.addStretch(1)
+
+        btn_row = QHBoxLayout()
+        reset_btn = QPushButton("↺ Сбросить")
+        reset_btn.setCursor(Qt.PointingHandCursor)
+        reset_btn.clicked.connect(lambda: _select_preset("twilight"))
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+        ok_btn = QPushButton("Готово")
+        ok_btn.setObjectName("primaryBtn")
+        ok_btn.setCursor(Qt.PointingHandCursor)
+        ok_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(ok_btn)
+        lay.addLayout(btn_row)
+
+        _sync_preset_checks()
+        _refresh_swatch_buttons()
+        dlg.exec()
 
     def _animations_disabled_for(widget: QWidget | None) -> bool:
         """Return True when animations should skip straight to the end state (offscreen or hidden)."""

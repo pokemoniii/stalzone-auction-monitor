@@ -48,6 +48,7 @@ from build_engine import (
     ExtraStatBonus,
     artifact_negative_stat_keys,
     artifact_positive_stat_keys,
+    auto_fill_extra_stats,
     calculate_artifact_stats,
     calculate_build_stats,
     clamp_percent_to_quality,
@@ -1891,11 +1892,23 @@ class QtBuildCalculatorPage(QWidget):
         _clear_layout(self._extra_chips_lay)
 
         chosen_keys: set[str] = set()
+        opts_by_key = (
+            {
+                opt.stat_key: opt
+                for opt in get_artifact_extra_stat_options(art, slot.percent, slot.upgrade)
+            }
+            if art is not None
+            else {}
+        )
         for es in active_extras:
             if not es.stat_key:
                 continue
             chosen_keys.add(es.stat_key)
             m = get_stat_meta(es.stat_key)
+            opt_val = es.value if abs(es.value) > 1e-6 else (
+                opts_by_key[es.stat_key].value if es.stat_key in opts_by_key else 0.0
+            )
+            chip_txt = f"{m.name_ru}  {_fmt_stat_val(opt_val, m.unit, signed=True)}" if abs(opt_val) > 1e-6 else m.name_ru
             chip = QFrame()
             chip.setStyleSheet(
                 f"QFrame {{ background-color: {c['bg_surface_alt']}; border: 1px solid {c['border_strong']}; border-radius: 7px; }}"
@@ -1904,7 +1917,7 @@ class QtBuildCalculatorPage(QWidget):
             cl = QHBoxLayout(chip)
             cl.setContentsMargins(8, 3, 5, 3)
             cl.setSpacing(5)
-            cl.addWidget(QLabel(m.name_ru))
+            cl.addWidget(QLabel(chip_txt))
             rem = QPushButton("✕")
             rem.setFixedSize(16, 16)
             rem.setCursor(Qt.PointingHandCursor)
@@ -2303,19 +2316,8 @@ class QtBuildCalculatorPage(QWidget):
         if slot is None:
             return
         slot.upgrade = int(val)
-        max_ext = slot.upgrade // 5
-        if len(slot.extra_stats) > max_ext:
-            slot.extra_stats = slot.extra_stats[:max_ext]
-        if slot.upgrade == 15:
-            art = self.catalog.get_artifact(slot.item_id)
-            if art is not None:
-                existing = {e.stat_key for e in slot.extra_stats if e.stat_key}
-                for opt in get_artifact_extra_stat_options(art, slot.percent, 15):
-                    if len(slot.extra_stats) >= 3:
-                        break
-                    if opt.stat_key not in existing:
-                        slot.extra_stats.append(ExtraStatBonus(stat_key=opt.stat_key, value=0.0))
-                        existing.add(opt.stat_key)
+        art = self.catalog.get_artifact(slot.item_id)
+        auto_fill_extra_stats(slot, art)
         self._prices_by_build.pop(self.current_build.id, None)
         self._save_builds()
         self._refresh_all()

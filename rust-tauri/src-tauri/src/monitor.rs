@@ -17,7 +17,8 @@ use crate::api_client::{get_speed_preset, StalzoneApiClient};
 use crate::catalog::{is_deep_qlt_scan_id, ItemCatalog};
 use crate::config::MonitorConfig;
 use crate::models::{
-    DealResult, ItemAnalytics, ItemInfo, OrderBookEntry, OrderBookSummary, SaleRecord, ScanMetrics,
+    parse_iso_dt, DealResult, ItemAnalytics, ItemInfo, OrderBookEntry, OrderBookSummary,
+    SaleRecord, ScanMetrics,
 };
 
 pub const DEEP_QLT_MAX_LOTS: usize = 1200;
@@ -142,45 +143,101 @@ pub fn should_fetch_history(
 }
 
 pub async fn fetch_lots_paginated(
-    api: &StalzoneApiClient,
+    api: &Arc<StalzoneApiClient>,
     region: &str,
     item_id: &str,
     max_lots: usize,
     cancel: Option<&CancellationToken>,
 ) -> Result<(usize, Vec<Value>), crate::models::AppError> {
-    let mut all = Vec::new();
-    let mut total = 0usize;
-    let mut offset = 0usize;
     let page_size = 200usize;
+    if max_lots == 0 || cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+        return Ok((0, Vec::new()));
+    }
 
-    while offset < max_lots {
-        if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
-            break;
-        }
-        let resp = api
-            .get_lots(region, item_id, page_size, offset, cancel)
-            .await?;
-        let raw_lots = resp
-            .get("lots")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if offset == 0 {
-            total = safe_i64(resp.get("total"), raw_lots.len() as i64).max(0) as usize;
-        }
-        let got = raw_lots.len();
-        all.extend(raw_lots);
-        if got < page_size || all.len() >= total {
-            break;
-        }
+    // Fetch page 0 first to discover total count.
+    let first_resp = api.get_lots(region, item_id, page_size, 0, cancel).await?;
+    let first_lots = first_resp
+        .get("lots")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total = safe_i64(first_resp.get("total"), first_lots.len() as i64).max(0) as usize;
+    let first_len = first_lots.len();
+
+    let mut all = first_lots;
+    if first_len < page_size || all.len() >= total || page_size >= max_lots {
+        return Ok((total.max(all.len()), compact_lots(&all)));
+    }
+
+    // Fetch remaining pages concurrently; AdaptiveRateLimiter enforces safe global RPS.
+    let target_end = total.min(max_lots);
+    let mut offsets = Vec::new();
+    let mut offset = page_size;
+    while offset < target_end {
+        offsets.push(offset);
         offset += page_size;
     }
+
+    let mut pages_out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(offsets.len());
+    let mut join_set = tokio::task::JoinSet::new();
+    for off in offsets {
+        let api_c = api.clone();
+        let reg = region.to_string();
+        let iid = item_id.to_string();
+        let tok = cancel.cloned();
+        join_set.spawn(async move {
+            if tok.as_ref().map(|c| c.is_cancelled()).unwrap_or(false) {
+                return (off, Vec::new());
+            }
+            let resp = api_c
+                .get_lots(&reg, &iid, page_size, off, tok.as_ref())
+                .await;
+            match resp {
+                Ok(v) => {
+                    let raw = v
+                        .get("lots")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    (off, raw)
+                }
+                Err(_) => (off, Vec::new()),
+            }
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(pair) = res {
+            pages_out.push(pair);
+        }
+    }
+    pages_out.sort_unstable_by_key(|(off, _)| *off);
+    for (_, lots) in pages_out {
+        all.extend(lots);
+    }
+
     Ok((total.max(all.len()), compact_lots(&all)))
+}
+
+pub fn sort_deals_newest_first(deals: &mut [DealResult]) {
+    let key = |d: &DealResult| -> (f64, f64, f64) {
+        let recency = parse_iso_dt(&d.start_time_iso)
+            .map(|dt| dt.timestamp() as f64)
+            .unwrap_or(d.first_seen_ts);
+        (d.first_seen_ts, recency, d.profit_total)
+    };
+    deals.sort_by(|a, b| {
+        let ka = key(a);
+        let kb = key(b);
+        kb.0.total_cmp(&ka.0)
+            .then_with(|| kb.1.total_cmp(&ka.1))
+            .then_with(|| kb.2.total_cmp(&ka.2))
+    });
 }
 
 struct MonitorState {
     deals: Vec<DealResult>,
     seen_lot_keys: HashSet<String>,
+    first_seen_ts: HashMap<String, f64>,
     hot_ids: HashSet<String>,
     metrics: ScanMetrics,
     lots_cache: HashMap<String, CachedLots>,
@@ -195,6 +252,7 @@ impl Default for MonitorState {
         Self {
             deals: Vec::new(),
             seen_lot_keys: HashSet::new(),
+            first_seen_ts: HashMap::new(),
             hot_ids: HashSet::new(),
             metrics: ScanMetrics::default(),
             lots_cache: HashMap::new(),
@@ -393,6 +451,7 @@ impl AuctionMonitor {
             });
 
             let mut last_emit = Instant::now();
+            let mut deals_dirty = false;
             while let Some(res) = rx.recv().await {
                 if cancel.is_cancelled() {
                     break;
@@ -414,14 +473,18 @@ impl AuctionMonitor {
                     skipped_filter += 1;
                 }
                 if !res.deals.is_empty() {
+                    let now = unix_now_sec();
                     let mut st = self.state.lock();
-                    for d in res.deals {
+                    for mut d in res.deals {
                         st.hot_ids.insert(d.item_id.clone());
+                        let ts = *st.first_seen_ts.entry(d.lot_key.clone()).or_insert(now);
+                        d.first_seen_ts = ts;
                         if st.seen_lot_keys.insert(d.lot_key.clone()) {
                             new_deals_count += 1;
                         }
                         cycle_deals.push(d);
                     }
+                    deals_dirty = true;
                 }
                 if let Some(err_msg) = res.error {
                     self.emit(MonitorEvent::Error { message: err_msg });
@@ -453,13 +516,9 @@ impl AuctionMonitor {
                     {
                         let mut st = self.state.lock();
                         st.metrics = metrics.clone();
-                        if !cycle_deals.is_empty() {
+                        if deals_dirty && !cycle_deals.is_empty() {
                             let mut sorted = cycle_deals.clone();
-                            sorted.sort_by(|a, b| {
-                                b.profit_total
-                                    .partial_cmp(&a.profit_total)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            });
+                            sort_deals_newest_first(&mut sorted);
                             st.deals = sorted.clone();
                             drop(st);
                             self.emit(MonitorEvent::Deals {
@@ -467,6 +526,7 @@ impl AuctionMonitor {
                                 new_count: new_deals_count,
                             });
                             new_deals_count = 0;
+                            deals_dirty = false;
                         }
                     }
                     self.emit(MonitorEvent::Progress {
@@ -482,11 +542,10 @@ impl AuctionMonitor {
 
             if !cancel.is_cancelled() {
                 let mut st = self.state.lock();
-                cycle_deals.sort_by(|a, b| {
-                    b.profit_total
-                        .partial_cmp(&a.profit_total)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                let active_keys: HashSet<String> =
+                    cycle_deals.iter().map(|d| d.lot_key.clone()).collect();
+                st.first_seen_ts.retain(|k, _| active_keys.contains(k));
+                sort_deals_newest_first(&mut cycle_deals);
                 st.deals = cycle_deals.clone();
                 drop(st);
                 self.emit(MonitorEvent::Deals {
@@ -570,6 +629,9 @@ impl AuctionMonitor {
                 self.cache.mark_non_auction(&cfg.region, &item.item_id);
                 self.catalog.exclude_id(&item.item_id);
                 self.emit(MonitorEvent::CatalogUpdated {});
+            } else if !is_wl {
+                self.cache
+                    .mark_dead(&item.item_id, "no_lots", &cfg.mode, &cfg.region);
             }
             res.skipped_dead = true;
             return res;
@@ -596,42 +658,120 @@ impl AuctionMonitor {
             }
         }
 
-        // Lazy /history fetch: only hit API if cache missing/empty
+        // Lazy /history fetch with stale-history (<7d) fastpath:
+        // 1) If fresh history exists in cache, use it directly.
+        // 2) Otherwise, if <7d stale history exists, evaluate candidate deals first;
+        //    only hit /history API when a candidate deal passes filters.
+        let allowed_q = (!cfg.allowed_qualities.is_empty()).then_some(cfg.allowed_qualities.as_slice());
+        let allowed_u = cfg.allowed_upgrades.as_deref();
+        let target_price = cfg.watchlist.get(&item.item_id).copied().flatten();
+        let is_deep = is_deep_qlt_scan_id(&item.item_id);
+
         let cached_hist = self
             .cache
             .get_history(&item.item_id, &cfg.mode, &cfg.region);
-        let hist = if !should_fetch_history(&lots, cached_hist.as_ref()) {
+        let mut need_fresh_hist = should_fetch_history(&lots, cached_hist.as_ref());
+        let mut fastpath_hist: Option<Vec<Value>> = None;
+
+        if need_fresh_hist && !is_wl {
+            if let Some(stale_h) = self.cache.get_history_max_age(
+                &item.item_id,
+                &cfg.mode,
+                &cfg.region,
+                7.0 * 86400.0,
+            ) {
+                if !stale_h.is_empty() {
+                    let probe_deals = evaluate_lots(
+                        item,
+                        &lots,
+                        &stale_h,
+                        cfg.commission_pct,
+                        cfg.min_profit_pct,
+                        cfg.min_profit_total,
+                        target_price,
+                        is_wl,
+                        None,
+                        Some(true),
+                        is_deep,
+                    );
+                    let has_candidate = probe_deals.iter().any(|d| {
+                        deal_matches_filters(
+                            d,
+                            allowed_q,
+                            cfg.min_upgrade_level,
+                            cfg.max_upgrade_level,
+                            allowed_u,
+                            cfg.min_reliability,
+                        )
+                    });
+                    if !has_candidate {
+                        need_fresh_hist = false;
+                        fastpath_hist = Some(stale_h);
+                    }
+                }
+            }
+        }
+
+        let hist = if !need_fresh_hist {
             res.used_cache = true;
-            cached_hist.unwrap_or_default()
+            fastpath_hist
+                .or(cached_hist)
+                .unwrap_or_default()
         } else {
-            let pages = if is_deep_qlt_scan_id(&item.item_id) {
+            let pages = if is_deep {
                 DEEP_QLT_HISTORY_PAGES
             } else {
                 1
             };
             let mut all_prices = Vec::new();
-            for page in 0..pages {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                match self
+            if !cancel.is_cancelled() {
+                if let Ok(first_resp) = self
                     .api
-                    .get_history(&cfg.region, &item.item_id, 200, page * 200, Some(cancel))
+                    .get_history(&cfg.region, &item.item_id, 200, 0, Some(cancel))
                     .await
                 {
-                    Ok(resp) => {
-                        let p = resp
-                            .get("prices")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let got = p.len();
-                        all_prices.extend(p);
-                        if got < 200 {
-                            break;
+                    let p0 = first_resp
+                        .get("prices")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let got0 = p0.len();
+                    all_prices.extend(p0);
+                    if got0 >= 200 && pages > 1 && !cancel.is_cancelled() {
+                        let mut join_set = tokio::task::JoinSet::new();
+                        for page in 1..pages {
+                            let api_c = self.api.clone();
+                            let reg = cfg.region.clone();
+                            let iid = item.item_id.clone();
+                            let tok = cancel.clone();
+                            join_set.spawn(async move {
+                                if tok.is_cancelled() {
+                                    return (page, Vec::new());
+                                }
+                                match api_c.get_history(&reg, &iid, 200, page * 200, Some(&tok)).await {
+                                    Ok(resp) => {
+                                        let p = resp
+                                            .get("prices")
+                                            .and_then(Value::as_array)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        (page, p)
+                                    }
+                                    Err(_) => (page, Vec::new()),
+                                }
+                            });
+                        }
+                        let mut extra = Vec::with_capacity(pages - 1);
+                        while let Some(res) = join_set.join_next().await {
+                            if let Ok(pair) = res {
+                                extra.push(pair);
+                            }
+                        }
+                        extra.sort_unstable_by_key(|(p, _)| *p);
+                        for (_, prices) in extra {
+                            all_prices.extend(prices);
                         }
                     }
-                    Err(_) => break,
                 }
             }
             if !all_prices.is_empty() {
@@ -654,7 +794,6 @@ impl AuctionMonitor {
             st.item_max_val.insert(item.item_id.clone(), max_val);
         }
 
-        let target_price = cfg.watchlist.get(&item.item_id).copied().flatten();
         let raw_deals = evaluate_lots(
             item,
             &lots,
@@ -666,11 +805,9 @@ impl AuctionMonitor {
             is_wl,
             None,
             Some(true),
-            is_deep_qlt_scan_id(&item.item_id),
+            is_deep,
         );
 
-        let allowed_q = (!cfg.allowed_qualities.is_empty()).then_some(cfg.allowed_qualities.as_slice());
-        let allowed_u = cfg.allowed_upgrades.as_deref();
         for d in raw_deals {
             if deal_matches_filters(
                 &d,
@@ -779,27 +916,50 @@ impl AuctionMonitor {
         item_id: &str,
         max_pages: usize,
     ) -> Vec<Value> {
-        let mut all = Vec::new();
-        for page in 0..max_pages {
-            match self
-                .api
-                .get_history(region, item_id, 200, page * 200, None)
-                .await
-            {
-                Ok(resp) => {
-                    let p = resp
-                        .get("prices")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let got = p.len();
-                    all.extend(p);
-                    if got < 200 {
-                        break;
+        if max_pages == 0 {
+            return Vec::new();
+        }
+        let first_resp = match self.api.get_history(region, item_id, 200, 0, None).await {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        let mut all = first_resp
+            .get("prices")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if all.len() < 200 || max_pages <= 1 {
+            return all;
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for page in 1..max_pages {
+            let api_c = self.api.clone();
+            let reg = region.to_string();
+            let iid = item_id.to_string();
+            join_set.spawn(async move {
+                match api_c.get_history(&reg, &iid, 200, page * 200, None).await {
+                    Ok(resp) => {
+                        let p = resp
+                            .get("prices")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        (page, p)
                     }
+                    Err(_) => (page, Vec::new()),
                 }
-                Err(_) => break,
+            });
+        }
+        let mut extra = Vec::with_capacity(max_pages - 1);
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(pair) = res {
+                extra.push(pair);
             }
+        }
+        extra.sort_unstable_by_key(|(p, _)| *p);
+        for (_, prices) in extra {
+            all.extend(prices);
         }
         all
     }
@@ -834,6 +994,65 @@ mod tests {
             subcategory_ru: String::new(),
             search_aliases: Vec::new(),
         }
+    }
+
+    #[test]
+    fn test_sort_deals_newest_first_orders_by_first_seen_then_recency_then_profit() {
+        let mk_deal = |key: &str, first_seen: f64, start_iso: &str, profit: f64| DealResult {
+            lot_key: key.to_string(),
+            item_id: "i1".to_string(),
+            item_name: "Item".to_string(),
+            display_name: "Item".to_string(),
+            category_ru: "Misc".to_string(),
+            amount: 1,
+            buyout_price: 1000,
+            unit_buyout: 1000.0,
+            market_unit: 2000.0,
+            market_source: "history".to_string(),
+            profit_unit: profit,
+            profit_total: profit,
+            profit_pct: 50.0,
+            end_time_str: "10ч".to_string(),
+            is_watchlist: false,
+            end_time_iso: String::new(),
+            volatile: false,
+            is_common_artefact: false,
+            tier: (0, 0),
+            category: "misc".to_string(),
+            item_color: "DEFAULT".to_string(),
+            sales_24h: Some(1),
+            sales_24h_tier: Some(1),
+            sales_24h_capped: false,
+            is_tiered: false,
+            sales_72h: Some(1),
+            order_book_count: Some(1),
+            reliability_score: 80,
+            reliability_label: "Надёжно".to_string(),
+            discount_pct: 50.0,
+            start_time_iso: start_iso.to_string(),
+            first_seen_ts: first_seen,
+            second_ask_unit: None,
+            spread_to_second_pct: None,
+            deal_reason: String::new(),
+        };
+
+        let mut deals = vec![
+            mk_deal("old_huge_profit", 100.0, "2026-12-26T10:00:00Z", 500_000.0),
+            mk_deal("new_low_profit", 200.0, "2026-12-26T10:01:00Z", 10_000.0),
+            mk_deal("same_seen_newer_start", 200.0, "2026-12-26T10:05:00Z", 5_000.0),
+            mk_deal("same_seen_same_start_hi", 200.0, "2026-12-26T10:05:00Z", 20_000.0),
+        ];
+        sort_deals_newest_first(&mut deals);
+        let keys: Vec<&str> = deals.iter().map(|d| d.lot_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "same_seen_same_start_hi",
+                "same_seen_newer_start",
+                "new_low_profit",
+                "old_huge_profit",
+            ]
+        );
     }
 
     #[test]

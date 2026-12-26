@@ -9,6 +9,7 @@ from typing import Callable
 
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QDragEnterEvent,
     QDragLeaveEvent,
@@ -110,6 +111,36 @@ _CHANNEL_COLORS = {
     SELL_PERSONAL: UI_COLORS["text_secondary"],
     SELL_UNKNOWN: UI_COLORS["text_muted"],
 }
+
+# High-contrast artifact quality palette (distinct bg, border, and crisp text for instant visual recognition)
+_ARTIFACT_QUALITY_STYLES: dict[int, dict[str, object]] = {
+    0: {"rgb": (148, 163, 184), "fg": "#f1f5f9", "row_alpha": 46, "badge_alpha": 72, "border": "#cbd5e1"},   # Обычный
+    1: {"rgb": (34, 197, 94),   "fg": "#bbf7d0", "row_alpha": 58, "badge_alpha": 92, "border": "#4ade80"},   # Необычный
+    2: {"rgb": (59, 130, 246),  "fg": "#bfdbfe", "row_alpha": 62, "badge_alpha": 96, "border": "#60a5fa"},   # Особый
+    3: {"rgb": (168, 85, 247),  "fg": "#e9d5ff", "row_alpha": 66, "badge_alpha": 102, "border": "#c084fc"},  # Редкий
+    4: {"rgb": (239, 68, 68),   "fg": "#fecaca", "row_alpha": 70, "badge_alpha": 108, "border": "#f87171"},  # Исключительный
+    5: {"rgb": (245, 158, 11),  "fg": "#fef08a", "row_alpha": 76, "badge_alpha": 116, "border": "#fbbf24"},  # Легендарный
+}
+
+
+def _artifact_quality_style(qlt: int) -> dict[str, object]:
+    return _ARTIFACT_QUALITY_STYLES.get(max(0, min(5, int(qlt))), _ARTIFACT_QUALITY_STYLES[0])
+
+
+def _artifact_combo_qss(qlt: int) -> str:
+    st = _artifact_quality_style(qlt)
+    r, g, b = st["rgb"]  # type: ignore[misc]
+    fg = st["fg"]
+    bd = st["border"]
+    a = st["badge_alpha"]
+    return (
+        f"QComboBox {{ background-color: rgba({r}, {g}, {b}, {a / 255.0:.2f}); "
+        f"border: 2px solid {bd}; border-radius: 6px; color: {fg}; "
+        "font-weight: 800; padding: 2px 6px; min-height: 22px; }"
+        f"QComboBox:hover {{ background-color: rgba({r}, {g}, {b}, {min(1.0, (a + 32) / 255.0):.2f}); }}"
+        f"QComboBox QAbstractItemView {{ background-color: {UI_COLORS['bg_surface']}; "
+        f"border: 1px solid {bd}; color: {UI_COLORS['text_primary']}; }}"
+    )
 
 
 def _qimage_to_bgr(img: QImage) -> "np.ndarray":
@@ -343,11 +374,19 @@ class LootImageCanvas(QWidget):
                 cx, cy, cw, ch = e.cell_rect
                 sr = QRectF(dr.x() + cx * sx, dr.y() + cy * sy, cw * sx, ch * sy)
                 is_sel = e.entry_id == self._selected_entry_id
-                col_hex = c["blue_soft"] if is_sel else _CHANNEL_COLORS.get(e.sell_channel, c["text_muted"])
-                col = QColor(col_hex)
-                fill = QColor(col)
-                fill.setAlpha(52 if is_sel else 24)
-                p.setPen(QPen(col, 2.5 if is_sel else 1.5))
+                if e.category == "artefact":
+                    q_st = _artifact_quality_style(e.qlt)
+                    col_hex = c["blue_soft"] if is_sel else str(q_st["border"])
+                    col = QColor(col_hex)
+                    fill = QColor(col)
+                    fill.setAlpha(96 if is_sel else 68)
+                    p.setPen(QPen(col, 3.0 if is_sel else 2.2))
+                else:
+                    col_hex = c["blue_soft"] if is_sel else _CHANNEL_COLORS.get(e.sell_channel, c["text_muted"])
+                    col = QColor(col_hex)
+                    fill = QColor(col)
+                    fill.setAlpha(52 if is_sel else 24)
+                    p.setPen(QPen(col, 2.5 if is_sel else 1.5))
                 p.setBrush(fill)
                 p.drawRect(sr)
 
@@ -1702,6 +1741,7 @@ class QtLootCalculatorPage(QWidget):
         if entry is None:
             return
         entry.qlt = int(qlt)
+        self._render_table_and_summary()
         self._start_price_fetch(force_refresh=False)
 
     def _on_ptn_changed(self, entry_id: str, ptn: int) -> None:
@@ -1760,6 +1800,19 @@ class QtLootCalculatorPage(QWidget):
                     if e.category == "artefact"
                     else get_rarity_hex(e.category, e.color)
                 )
+                if e.category == "artefact":
+                    q_st = _artifact_quality_style(e.qlt)
+                    qr, qg, qb = q_st["rgb"]  # type: ignore[misc]
+                    q_row_bg = QBrush(QColor(qr, qg, qb, int(q_st["row_alpha"])))
+                    q_badge_bg = QBrush(QColor(qr, qg, qb, int(q_st["badge_alpha"])))
+                    q_fg = QColor(str(q_st["fg"]))
+                    q_border = str(q_st["border"])
+                else:
+                    q_row_bg = None
+                    q_badge_bg = None
+                    q_fg = None
+                    q_border = ""
+
                 if e.is_unrecognized:
                     name_item.setForeground(QColor(c["text_secondary"]))
                     crop_ico = None
@@ -1773,8 +1826,15 @@ class QtLootCalculatorPage(QWidget):
                     name_item.setIcon(crop_ico if crop_ico is not None else QIcon(make_fallback_pixmap(24, c["text_muted"])))
                     name_item.setToolTip("Предмет отсутствует в открытой базе EXBO. Нажмите ✎ чтобы выбрать вручную.")
                 else:
-                    if rarity_col:
+                    if q_fg is not None:
+                        name_item.setForeground(q_fg)
+                        name_f = name_item.font()
+                        name_f.setBold(True)
+                        name_item.setFont(name_f)
+                    elif rarity_col:
                         name_item.setForeground(QColor(rarity_col))
+                    if q_badge_bg is not None:
+                        name_item.setBackground(q_badge_bg)
                     ico = self.icon_loader.get_icon(e.item_id, 24, fetch_if_missing=True)
                     if ico is not None:
                         name_item.setIcon(ico)
@@ -1786,10 +1846,15 @@ class QtLootCalculatorPage(QWidget):
                 # Col 1: Variant (Rarity + Upgrade for artefacts/gear)
                 if e.category == "artefact":
                     var_w = QWidget()
+                    if q_border:
+                        var_w.setStyleSheet(
+                            f"background-color: rgba({qr}, {qg}, {qb}, {int(q_st['row_alpha']) / 255.0:.2f}); border-radius: 6px;"
+                        )
                     vl = QHBoxLayout(var_w)
                     vl.setContentsMargins(2, 2, 2, 2)
                     vl.setSpacing(4)
                     q_cb = QComboBox()
+                    q_cb.setStyleSheet(_artifact_combo_qss(e.qlt))
                     for q in ALL_QUALITIES:
                         q_cb.addItem(QUALITY_NAMES.get(q, str(q)), q)
                     q_cb.setCurrentIndex(max(0, min(5, e.qlt)))
@@ -1801,6 +1866,10 @@ class QtLootCalculatorPage(QWidget):
                     p_sb.setPrefix("+")
                     p_sb.setValue(e.ptn)
                     p_sb.setFixedWidth(54)
+                    if q_border:
+                        p_sb.setStyleSheet(
+                            f"QSpinBox {{ border: 1px solid {q_border}; border-radius: 5px; font-weight: 700; }}"
+                        )
                     p_sb.valueChanged.connect(lambda v, eid=e.entry_id: self._on_ptn_changed(eid, v))
                     vl.addWidget(q_cb)
                     vl.addWidget(p_sb)
@@ -1825,6 +1894,8 @@ class QtLootCalculatorPage(QWidget):
                 auc_txt = "..." if e.price_loading else (f"{fmt_rub(e.auction_net_unit)} ₽" if e.auction_net_unit else "—")
                 auc_item = QTableWidgetItem(auc_txt)
                 auc_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if q_row_bg is not None:
+                    auc_item.setBackground(q_row_bg)
                 if e.auction_source:
                     auc_item.setToolTip(f"Источник: {e.auction_source} | Продаж 24ч: {e.sales_24h}, 72ч: {e.sales_72h}")
                 self._table.setItem(r_i, 3, auc_item)
@@ -1854,6 +1925,8 @@ class QtLootCalculatorPage(QWidget):
                     fnc_txt = "..." if e.price_loading else (f"{fmt_rub(e.vendor_unit)} ₽" if e.vendor_unit else "—")
                     fnc_item = QTableWidgetItem(fnc_txt)
                     fnc_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if q_row_bg is not None:
+                        fnc_item.setBackground(q_row_bg)
                     self._table.setItem(r_i, 4, fnc_item)
 
                 # Col 5: Sell channel
@@ -1869,6 +1942,8 @@ class QtLootCalculatorPage(QWidget):
                 ch_item = QTableWidgetItem(ch_txt)
                 ch_item.setTextAlignment(Qt.AlignCenter)
                 ch_item.setForeground(QColor(ch_col))
+                if q_row_bg is not None:
+                    ch_item.setBackground(q_row_bg)
                 ch_item.setToolTip(e.sell_reason)
                 self._table.setItem(r_i, 5, ch_item)
 
@@ -1877,6 +1952,8 @@ class QtLootCalculatorPage(QWidget):
                 tot_item = QTableWidgetItem(tot_txt)
                 tot_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 tot_item.setForeground(QColor(c["text_primary"]))
+                if q_row_bg is not None:
+                    tot_item.setBackground(q_row_bg)
                 self._table.setItem(r_i, 6, tot_item)
 
                 # Col 7: Actions

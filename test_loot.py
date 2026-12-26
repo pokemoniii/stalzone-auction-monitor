@@ -951,6 +951,42 @@ def test_upgraded_non_artefact_sales_24h_fallback() -> None:
     print("[upgraded non-artefact sales_24h fallback] OK")
 
 
+def test_artifact_quality_contrast_and_feature_cache() -> None:
+    from qt_loot import _artifact_combo_qss, _artifact_quality_style
+
+    seen_borders: set[str] = set()
+    for qlt in range(6):
+        st = _artifact_quality_style(qlt)
+        assert int(st["row_alpha"]) >= 40, f"Low contrast row alpha for qlt={qlt}"
+        assert int(st["badge_alpha"]) >= 68, f"Low contrast badge alpha for qlt={qlt}"
+        bd = str(st["border"])
+        assert bd.startswith("#") and bd not in seen_borders
+        seen_borders.add(bd)
+        qss = _artifact_combo_qss(qlt)
+        assert "border: 2px solid" in qss and bd in qss
+
+    # Verify LootIconIndex lazy template feature caching
+    from loot_recognizer import HAS_CV2, LootIconIndex
+    if not HAS_CV2:
+        return
+    import numpy as np
+
+    raw = np.full((1, 48, 48, 3), 80, dtype=np.uint8)
+    raw[0, 12:36, 12:36, 2] = 200
+    masks = np.ones((1, 48, 48), dtype=np.uint8)
+    idx = LootIconIndex(
+        item_ids=["art_test"],
+        comp_vecs=np.zeros((1, 48 * 48 * 3), dtype=np.float32),
+        grad_vecs=np.zeros((1, 48 * 48), dtype=np.float32),
+        raw_comps=raw,
+        masks=masks,
+    )
+    f1 = idx._get_template_features(0)
+    f2 = idx._get_template_features(0)
+    assert f1 is f2, "Expected cached template feature tuple"
+    print("[artifact quality contrast & feature cache] OK")
+
+
 if __name__ == "__main__":
     test_loot_catalog_and_vendor_cache()
     test_loot_valuator_and_report()
@@ -964,4 +1000,5 @@ if __name__ == "__main__":
     test_buyout_table_prices()
     test_multires_8x7_grid_no_harmonic_merging()
     test_upgraded_non_artefact_sales_24h_fallback()
+    test_artifact_quality_contrast_and_feature_cache()
     print("ALL LOOT TESTS PASSED")

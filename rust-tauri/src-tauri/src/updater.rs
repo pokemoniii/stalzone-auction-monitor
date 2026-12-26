@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::models::{resolve_local_asset_path, AppError};
 
-pub const APP_VERSION: &str = "2.4.1";
+pub const APP_VERSION: &str = "2.5.0";
 pub const GITHUB_REPO: &str = "pokemoniii/stalzone-auction-monitor";
 pub const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/pokemoniii/stalzone-auction-monitor/releases";

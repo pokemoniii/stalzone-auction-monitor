@@ -45,13 +45,65 @@ export interface LootPageProps {
   onDrawerOpenChange: (open: boolean) => void;
 }
 
-const QUALITY_LABELS: Record<number, { label: string; color: string }> = {
-  0: { label: "Обычный", color: "#9ca3af" },
-  1: { label: "Необычный", color: "#4ade80" },
-  2: { label: "Особый", color: "#5b9bff" },
-  3: { label: "Редкий", color: "#d273ff" },
-  4: { label: "Исключительный", color: "#ff5252" },
-  5: { label: "Легендарный", color: "#ffd43b" },
+const QUALITY_LABELS: Record<
+  number,
+  {
+    label: string;
+    color: string;
+    rowBg: string;
+    badgeBg: string;
+    badgeText: string;
+    iconBg: string;
+  }
+> = {
+  0: {
+    label: "Обычный",
+    color: "#cbd5e1",
+    rowBg: "rgba(148, 163, 184, 0.14)",
+    badgeBg: "rgba(148, 163, 184, 0.28)",
+    badgeText: "#f1f5f9",
+    iconBg: "rgba(148, 163, 184, 0.22)",
+  },
+  1: {
+    label: "Необычный",
+    color: "#4ade80",
+    rowBg: "rgba(34, 197, 94, 0.18)",
+    badgeBg: "rgba(34, 197, 94, 0.34)",
+    badgeText: "#dcfce7",
+    iconBg: "rgba(34, 197, 94, 0.26)",
+  },
+  2: {
+    label: "Особый",
+    color: "#60a5fa",
+    rowBg: "rgba(59, 130, 246, 0.20)",
+    badgeBg: "rgba(59, 130, 246, 0.36)",
+    badgeText: "#dbeafe",
+    iconBg: "rgba(59, 130, 246, 0.28)",
+  },
+  3: {
+    label: "Редкий",
+    color: "#c084fc",
+    rowBg: "rgba(168, 85, 247, 0.22)",
+    badgeBg: "rgba(168, 85, 247, 0.38)",
+    badgeText: "#f3e8ff",
+    iconBg: "rgba(168, 85, 247, 0.30)",
+  },
+  4: {
+    label: "Исключительный",
+    color: "#f87171",
+    rowBg: "rgba(239, 68, 68, 0.22)",
+    badgeBg: "rgba(239, 68, 68, 0.40)",
+    badgeText: "#fee2e2",
+    iconBg: "rgba(239, 68, 68, 0.32)",
+  },
+  5: {
+    label: "Легендарный",
+    color: "#facc15",
+    rowBg: "rgba(234, 179, 8, 0.24)",
+    badgeBg: "rgba(234, 179, 8, 0.42)",
+    badgeText: "#fef9c3",
+    iconBg: "rgba(234, 179, 8, 0.34)",
+  },
 };
 
 const CHANNEL_META: Record<string, { label: string; pillClass: string; borderColor: string }> = {
@@ -1077,7 +1129,8 @@ export const LootPage: React.FC<LootPageProps> = ({
                 <LootKpi
                   label="⚖ ВЕС / ПРОЧЕЕ"
                   value={
-                    effectiveSummary?.total_weight
+                    effectiveSummary?.total_weight != null &&
+                    Number.isFinite(effectiveSummary.total_weight)
                       ? `${effectiveSummary.total_weight.toFixed(1)} кг`
                       : "0.0 кг"
                   }
@@ -1243,17 +1296,34 @@ export const LootPage: React.FC<LootPageProps> = ({
                             key={uid}
                             className={isSel ? "selected" : ""}
                             onClick={() => setSelectedUid(uid)}
+                            style={{
+                              backgroundColor: isSel ? undefined : qMeta.rowBg,
+                              boxShadow: `inset 4px 0 0 ${qMeta.color}`,
+                            }}
                           >
                             <td>
                               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                                <ItemIcon
-                                  itemId={entry.item_id}
-                                  alt={entry.name}
-                                  size={28}
-                                  rarityColor={qMeta.color}
-                                />
+                                <div
+                                  style={{
+                                    padding: 2,
+                                    borderRadius: 7,
+                                    backgroundColor: qMeta.iconBg,
+                                    border: `1.5px solid ${qMeta.color}`,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <ItemIcon
+                                    itemId={entry.item_id}
+                                    alt={entry.name}
+                                    size={28}
+                                    rarityColor={qMeta.color}
+                                  />
+                                </div>
                                 <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontWeight: 600, fontSize: 12 }}>
+                                  <div style={{ fontWeight: 700, fontSize: 12 }}>
                                     {entry.name}
                                   </div>
                                   {entry.confidence != null && (
@@ -1266,8 +1336,19 @@ export const LootPage: React.FC<LootPageProps> = ({
                             </td>
 
                             <td>
-                              <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                                <span style={{ fontSize: 10.5, color: qMeta.color, fontWeight: 600 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    padding: "2px 7px",
+                                    borderRadius: 999,
+                                    backgroundColor: qMeta.badgeBg,
+                                    border: `1px solid ${qMeta.color}`,
+                                    color: qMeta.badgeText,
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
                                   {qMeta.label}
                                 </span>
                                 {entry.upgrade_level ? (

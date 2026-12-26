@@ -3890,5 +3890,41 @@ def main() -> None:
     print("ALL TESTS PASSED")
 
 
+def test_theme_presets_custom_colors_and_persistence() -> None:
+    from ui_helpers import THEME_PRESETS, UI_COLORS, apply_theme_colors, build_shared_qss
+
+    assert len(THEME_PRESETS) >= 5
+    orig_preset = "twilight"
+    try:
+        apply_theme_colors("emerald")
+        assert UI_COLORS["copper"] == THEME_PRESETS["emerald"]["copper"]
+        assert UI_COLORS["bg_app"] == THEME_PRESETS["emerald"]["bg_app"]
+
+        apply_theme_colors(
+            "obsidian",
+            {"bg_app": "#112233", "bg_surface": "#223344", "accent": "#ff8800", "text_primary": "#fafafa"},
+        )
+        assert UI_COLORS["bg_app"] == "#112233"
+        assert UI_COLORS["bg_surface"] == "#223344"
+        assert UI_COLORS["copper"] == "#ff8800"
+        assert UI_COLORS["text_primary"] == "#fafafa"
+        qss = build_shared_qss()
+        assert "#ff8800" in qss and "#112233" in qss
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cred_path = Path(td) / "credentials.json"
+            cfg = MonitorConfig(
+                theme_preset="cobalt",
+                theme_custom={"accent": "#00ccff", "bad_key": "nope"},
+            )
+            cfg.save(cfg_path, credentials_path=cred_path)
+            loaded = MonitorConfig.load(cfg_path, credentials_path=cred_path)
+            assert loaded.theme_preset == "cobalt"
+            assert loaded.theme_custom == {"accent": "#00ccff"}
+    finally:
+        apply_theme_colors(orig_preset)
+
+
 if __name__ == "__main__":
     main()

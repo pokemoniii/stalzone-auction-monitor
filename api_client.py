@@ -143,7 +143,8 @@ class AdaptiveRateLimiter:
                         return
                     wait_sec = (1.0 - self.tokens) / eff_rps
 
-                wait_sec = max(0.012, min(wait_sec, 0.12))
+                max_wait = 0.25 if now < self._cooldown_until else 0.12
+                wait_sec = max(0.004, min(wait_sec, max_wait))
                 if stop_event is None:
                     self._cond.wait(wait_sec)
                     continue

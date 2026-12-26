@@ -973,7 +973,7 @@ pub async fn fetch_buyout_prices(
         }
     }
 
-    let sem = Arc::new(Semaphore::new(6));
+    let sem = Arc::new(Semaphore::new(12));
     let mut handles = Vec::with_capacity(unique_ids.len());
     for iid in unique_ids {
         let api = api.clone();
@@ -989,27 +989,6 @@ pub async fn fetch_buyout_prices(
 
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.ok();
-            let hist = if !force_refresh {
-                cache.get_history(&iid, &mode_s, &reg_s)
-            } else {
-                None
-            };
-            let hist = match hist {
-                Some(h) => h,
-                None => match api.get_history(&reg_s, &iid, 200, 0, tok.as_ref()).await {
-                    Ok(resp) => {
-                        let prices = resp
-                            .get("prices")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        cache.set_history(&iid, prices.clone(), &mode_s, &reg_s);
-                        prices
-                    }
-                    Err(_) => cache.get_history_any_age(&iid, &mode_s, &reg_s).unwrap_or_default(),
-                },
-            };
-
             let max_pages = if is_deep_qlt_scan_id(&iid) {
                 10
             } else if is_multi {
@@ -1017,28 +996,85 @@ pub async fn fetch_buyout_prices(
             } else {
                 2
             };
-            let mut all_lots = Vec::new();
-            for page in 0..max_pages {
-                if tok.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
-                    break;
-                }
-                match api.get_lots(&reg_s, &iid, 200, page * 200, tok.as_ref()).await {
-                    Ok(resp) => {
-                        let raw_lots = resp
-                            .get("lots")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let total = safe_i64(resp.get("total"), raw_lots.len() as i64) as usize;
-                        let count = raw_lots.len();
-                        all_lots.extend(raw_lots);
-                        if count < 200 || all_lots.len() >= total {
-                            break;
+
+            let hist_fut = async {
+                let cached = if !force_refresh {
+                    cache.get_history(&iid, &mode_s, &reg_s)
+                } else {
+                    None
+                };
+                match cached {
+                    Some(h) => h,
+                    None => match api.get_history(&reg_s, &iid, 200, 0, tok.as_ref()).await {
+                        Ok(resp) => {
+                            let prices = resp
+                                .get("prices")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            cache.set_history(&iid, prices.clone(), &mode_s, &reg_s);
+                            prices
                         }
-                    }
-                    Err(_) => break,
+                        Err(_) => cache.get_history_any_age(&iid, &mode_s, &reg_s).unwrap_or_default(),
+                    },
                 }
-            }
+            };
+
+            let lots_fut = async {
+                if tok.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
+                    return Vec::new();
+                }
+                let first_resp = match api.get_lots(&reg_s, &iid, 200, 0, tok.as_ref()).await {
+                    Ok(r) => r,
+                    Err(_) => return Vec::new(),
+                };
+                let mut all_lots = first_resp
+                    .get("lots")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let total = safe_i64(first_resp.get("total"), all_lots.len() as i64) as usize;
+                if all_lots.len() < 200 || all_lots.len() >= total || max_pages <= 1 {
+                    return all_lots;
+                }
+                let target_pages = ((total + 199) / 200).min(max_pages);
+                let mut join_set = tokio::task::JoinSet::new();
+                for page in 1..target_pages {
+                    let api_c = api.clone();
+                    let reg_c = reg_s.clone();
+                    let iid_c = iid.clone();
+                    let tok_c = tok.clone();
+                    join_set.spawn(async move {
+                        if tok_c.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
+                            return (page, Vec::new());
+                        }
+                        match api_c.get_lots(&reg_c, &iid_c, 200, page * 200, tok_c.as_ref()).await {
+                            Ok(resp) => {
+                                let raw_lots = resp
+                                    .get("lots")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                (page, raw_lots)
+                            }
+                            Err(_) => (page, Vec::new()),
+                        }
+                    });
+                }
+                let mut extra = Vec::with_capacity(target_pages.saturating_sub(1));
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok(pair) = res {
+                        extra.push(pair);
+                    }
+                }
+                extra.sort_unstable_by_key(|(p, _)| *p);
+                for (_, lots) in extra {
+                    all_lots.extend(lots);
+                }
+                all_lots
+            };
+
+            let (hist, all_lots) = tokio::join!(hist_fut, lots_fut);
             (iid, hist, compact_lots(&all_lots))
         }));
     }

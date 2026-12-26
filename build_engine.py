@@ -403,6 +403,32 @@ def get_artifact_extra_stat_options(
     return options
 
 
+def auto_fill_extra_stats(
+    slot: ArtifactSlot,
+    art_def: ArtifactDef | None,
+) -> int:
+    """Populate unlocked bonus stat slots (+5/+10/+15) with artifact defaults without duplicating keys.
+
+    Trims any extra stats beyond the currently unlocked count (slot.upgrade // 5).
+    Returns the number of bonus stats newly added.
+    """
+    max_ext = max(0, min(3, int(slot.upgrade) // 5))
+    if len(slot.extra_stats) > max_ext:
+        slot.extra_stats = slot.extra_stats[:max_ext]
+    if max_ext == 0 or art_def is None or len(slot.extra_stats) >= max_ext:
+        return 0
+    existing = {e.stat_key for e in slot.extra_stats if e.stat_key}
+    added = 0
+    for opt in get_artifact_extra_stat_options(art_def, slot.percent, slot.upgrade):
+        if len(slot.extra_stats) >= max_ext:
+            break
+        if opt.stat_key not in existing:
+            slot.extra_stats.append(ExtraStatBonus(stat_key=opt.stat_key, value=0.0))
+            existing.add(opt.stat_key)
+            added += 1
+    return added
+
+
 def artifact_positive_stat_keys(catalog: BuildCatalog) -> list[tuple[str, str]]:
     """Return sorted (stat_key, name_ru) of beneficial stats appearing on artifacts."""
     found: dict[str, str] = {}

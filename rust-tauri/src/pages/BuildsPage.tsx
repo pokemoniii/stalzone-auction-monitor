@@ -72,10 +72,15 @@ const EXTRA_STAT_OPTIONS: { key: string; label: string; unit: string }[] = [
   { key: "heal_efficiency", label: "Эффективность лечения", unit: "%" },
   { key: "stopping_protection", label: "Стойкость", unit: "%" },
   { key: "speed_modifier", label: "Скорость передвижения", unit: "%" },
+  { key: "sprint_speed_modifier", label: "Скорость бега", unit: "%" },
   { key: "stamina_bonus", label: "Выносливость", unit: "%" },
   { key: "stamina_regeneration_bonus", label: "Восст. выносливости", unit: "%" },
   { key: "max_weight_bonus", label: "Переносимый вес", unit: " кг" },
   { key: "bleeding_protection", label: "Защита от кровотечения", unit: "%" },
+  { key: "bleeding_accumulation", label: "Кровотечение", unit: "" },
+  { key: "tear_dmg_factor", label: "Защита от разрыва", unit: "" },
+  { key: "explosion_dmg_factor", label: "Защита от взрыва", unit: "" },
+  { key: "electra_dmg_factor", label: "Электрозащита", unit: "" },
   { key: "radiation_protection", label: "Защита от радиации", unit: "" },
   { key: "biological_protection", label: "Защита от биозаражения", unit: "" },
   { key: "thermal_protection", label: "Защита от температуры", unit: "" },
@@ -136,6 +141,78 @@ function makeId(prefix = "build"): string {
     return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
   }
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+const ARTIFACT_AUTO_EXTRA_STATS: Record<string, [string, string, string]> = {
+  rn1z: ["stamina_bonus", "bullet_dmg_factor", "stopping_protection"],
+  wg53: ["bleeding_accumulation", "stamina_regeneration_bonus", "health_bonus"],
+  zjzn: ["regeneration_bonus", "stamina_regeneration_bonus", "bullet_dmg_factor"],
+  g34p: ["tear_dmg_factor", "explosion_dmg_factor", "bleeding_accumulation"],
+  y5yw: ["health_bonus", "max_weight_bonus", "heal_efficiency"],
+  kqgy: ["health_bonus", "speed_modifier", "stamina_regeneration_bonus"],
+  kqr0: ["speed_modifier", "regeneration_bonus", "stopping_protection"],
+  y5k0: ["speed_modifier", "sprint_speed_modifier", "electra_dmg_factor"],
+  "5rwq": ["health_bonus", "regeneration_bonus", "heal_efficiency"],
+  y5w3: ["bullet_dmg_factor", "explosion_dmg_factor", "stopping_protection"],
+  "4lml": ["health_bonus", "speed_modifier", "sprint_speed_modifier"],
+  w4jo: ["health_bonus", "stamina_regeneration_bonus", "bullet_dmg_factor"],
+};
+
+const DEFAULT_AUTO_EXTRA_STATS: [string, string, string] = [
+  "health_bonus",
+  "bullet_dmg_factor",
+  "speed_modifier",
+];
+
+function extraStatDefaultValue(key: string): number {
+  switch (key) {
+    case "health_bonus": return 0.9;
+    case "bullet_dmg_factor": return 5.0;
+    case "regeneration_bonus": return 1.5;
+    case "heal_efficiency": return 5.0;
+    case "stopping_protection": return 2.5;
+    case "speed_modifier": return 1.2;
+    case "sprint_speed_modifier": return 1.2;
+    case "stamina_bonus": return 6.0;
+    case "stamina_regeneration_bonus": return 2.5;
+    case "max_weight_bonus": return 8.0;
+    case "bleeding_protection": return 15.0;
+    case "bleeding_accumulation": return -20.0;
+    case "tear_dmg_factor": return 5.0;
+    case "explosion_dmg_factor": return 5.0;
+    case "electra_dmg_factor": return 8.0;
+    default: return 1.0;
+  }
+}
+
+function unlockedExtraSlotsForUpgrade(upgrade: number): number {
+  if (upgrade >= 15) return 3;
+  if (upgrade >= 10) return 2;
+  if (upgrade >= 5) return 1;
+  return 0;
+}
+
+function autoPopulateExtraStatsForUpgrade(
+  slot: ArtifactSlot,
+  nextUpgrade: number
+): ExtraStatBonus[] {
+  const targetCount = unlockedExtraSlotsForUpgrade(nextUpgrade);
+  const current = Array.isArray(slot.extra_stats) ? [...slot.extra_stats] : [];
+  if (current.length >= targetCount) return current;
+
+  const preferred =
+    (slot.item_id && ARTIFACT_AUTO_EXTRA_STATS[slot.item_id.toLowerCase()]) ||
+    DEFAULT_AUTO_EXTRA_STATS;
+  const used = new Set(current.map((e) => e.stat_key));
+  const pool = [...preferred, ...EXTRA_STAT_OPTIONS.map((o) => o.key)];
+
+  for (const key of pool) {
+    if (current.length >= targetCount) break;
+    if (used.has(key)) continue;
+    used.add(key);
+    current.push({ stat_key: key, value: extraStatDefaultValue(key) });
+  }
+  return current;
 }
 
 function emptySlot(): ArtifactSlot {
@@ -550,9 +627,14 @@ export const BuildsPage: React.FC<BuildsPageProps> = () => {
     } else if (pickerTarget.kind === "artifact") {
       const idx = pickerTarget.slotIndex;
       updateActiveBuild((prev) => {
-        const artifacts = prev.artifacts.map((slot, i) =>
-          i === idx ? { ...slot, item_id: item.id, name: item.name_ru } : slot
-        );
+        const artifacts = prev.artifacts.map((slot, i) => {
+          if (i !== idx) return slot;
+          const nextSlot: ArtifactSlot = { ...slot, item_id: item.id, name: item.name_ru };
+          return {
+            ...nextSlot,
+            extra_stats: autoPopulateExtraStatsForUpgrade(nextSlot, nextSlot.upgrade),
+          };
+        });
         return { ...prev, artifacts };
       }, true);
       setSelectedSlotIdx(idx);
@@ -565,7 +647,21 @@ export const BuildsPage: React.FC<BuildsPageProps> = () => {
   const updateArtifactSlot = (idx: number, patch: Partial<ArtifactSlot>) => {
     updateActiveBuild((prev) => ({
       ...prev,
-      artifacts: prev.artifacts.map((slot, i) => (i === idx ? { ...slot, ...patch } : slot)),
+      artifacts: prev.artifacts.map((slot, i) => {
+        if (i !== idx) return slot;
+        const merged: ArtifactSlot = { ...slot, ...patch };
+        if (typeof patch.upgrade === "number" && patch.extra_stats === undefined) {
+          if (patch.upgrade > slot.upgrade) {
+            merged.extra_stats = autoPopulateExtraStatsForUpgrade(merged, patch.upgrade);
+          } else if (patch.upgrade < slot.upgrade) {
+            const maxSlots = unlockedExtraSlotsForUpgrade(patch.upgrade);
+            if (merged.extra_stats.length > maxSlots) {
+              merged.extra_stats = merged.extra_stats.slice(0, maxSlots);
+            }
+          }
+        }
+        return merged;
+      }),
     }));
   };
 
@@ -862,7 +958,7 @@ export const BuildsPage: React.FC<BuildsPageProps> = () => {
                         </div>
                         <div className="muted" style={{ fontSize: 10.5, marginTop: 1 }}>
                           {slot.item_id
-                            ? `${qMeta.short} · ${slot.percent.toFixed(0)}% · +${slot.upgrade}${
+                            ? `${qMeta.short} · ${(Number.isFinite(slot.percent) ? slot.percent : 100).toFixed(0)}% · +${slot.upgrade}${
                                 price?.min_buyout != null ? ` · ${fmtRub(price.min_buyout)} ₽` : ""
                               }`
                             : "Нажмите, чтобы выбрать артефакт"}
@@ -1217,11 +1313,29 @@ export const BuildsPage: React.FC<BuildsPageProps> = () => {
 
                   {/* Дополнительные свойства (+5 / +10 / +15) */}
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div style={{ fontSize: 12, fontWeight: 700 }}>
-                      Дополнительные свойства ({selectedSlot.extra_stats.length}/3)
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ fontSize: 12, fontWeight: 700 }}>
+                        Дополнительные свойства ({selectedSlot.extra_stats.length}/3)
+                      </div>
+                      {selectedSlot.extra_stats.length < unlockedExtraSlotsForUpgrade(selectedSlot.upgrade) && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            updateArtifactSlot(selectedSlotIdx, {
+                              extra_stats: autoPopulateExtraStatsForUpgrade(
+                                selectedSlot,
+                                selectedSlot.upgrade
+                              ),
+                            })
+                          }
+                        >
+                          Заполнить авто
+                        </button>
+                      )}
                     </div>
                     <div className="form-hint">
-                      Открываются на +5, +10 и +15 (укажите доп. бонус и значение)
+                      Автоматически заполняются на +5, +10 и +15 — можно менять вручную
                     </div>
 
                     {selectedSlot.extra_stats.map((es, esIdx) => (
