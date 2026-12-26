@@ -49,11 +49,13 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
     message: string;
   } | null>(null);
 
+  const wasOpenRef = React.useRef(false);
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setDraft({ ...config });
       setTestResult(null);
     }
+    wasOpenRef.current = open;
   }, [open, config]);
 
   if (!open) return null;

@@ -305,6 +305,9 @@ class SnowOverlayWidget(QWidget):
     def _step(self) -> None:
         if not self._enabled or self._paused or not self.isVisible():
             return
+        win = self.window()
+        if win is not None and win.isMinimized():
+            return
         w = max(400, self.width())
         h = max(300, self.height())
         for f in self._flakes:
@@ -1964,7 +1967,6 @@ class QtMonitorWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(1420, 860)
         self.setMinimumSize(880, 600)
-        self.setStyleSheet(APP_QSS)
         _apply_dark_titlebar(self)
 
         self._build_ui()
@@ -3244,7 +3246,6 @@ class QtMonitorWindow(QMainWindow):
             self.config.theme_preset = preset_key
             self.config.theme_custom = dict(custom)
             self._save_config(save_credentials=False)
-            self.setStyleSheet(build_shared_qss())
             self._render_deals()
 
         open_theme_dialog(self, self.config.theme_preset, self.config.theme_custom, _on_theme_change)
@@ -3543,7 +3544,7 @@ class QtMonitorWindow(QMainWindow):
         self._status_lbl.setText(msg)
 
     def switch_page(self, page_name: str) -> None:
-        if page_name not in ("monitor", "market", "loot", "builds", "buyout", "player"):
+        if page_name not in ("monitor", "market", "loot", "builds", "buyout", "player", "hideout"):
             return
         self._active_page = page_name
         _PAGE_META = {

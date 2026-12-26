@@ -23,7 +23,8 @@ DEAD_CACHE_PATH = DATA_DIR / "dead_cache.json"
 
 def _load_or_fallback_catalog(excluded_ids: set[str] | None = None) -> ItemCatalog:
     try:
-        return ItemCatalog.load(LISTING_PATH, excluded_ids=excluded_ids)
+        # Never block startup up to 30s on GitHub if a local/bundled listing exists.
+        return ItemCatalog.load(LISTING_PATH, excluded_ids=excluded_ids, local_only=True)
     except Exception:
         # Offline fallback for smoke-testing without network
         return ItemCatalog(

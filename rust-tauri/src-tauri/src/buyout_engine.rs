@@ -416,7 +416,7 @@ pub fn analyze_auction_for_buyout(
     let active_lots_count = matched.len();
     let active_units_total: i64 = matched.iter().map(|x| x.1).sum();
     let max_lot_amt = matched.iter().map(|x| x.1).max().unwrap_or(0);
-    let is_stackable = is_stackable_category(category) || max_lot_amt > 1 || qty > 1;
+    let is_stackable = is_stackable_category(category) || max_lot_amt > 1;
 
     if matched.is_empty() {
         return match median_sell_unit.filter(|&m| m > 0.0) {
@@ -805,14 +805,41 @@ pub fn recalc_buyout_list(list: &mut BuyoutList, commission_pct: f64) -> BuyoutC
     }
 }
 
+struct BulkParseRegexes {
+    re_bullet: Regex,
+    re_ptn: Regex,
+    re_x_qty: Regex,
+    re_suffix_x_qty: Regex,
+    re_sht: Regex,
+    re_tail: Regex,
+    re_head: Regex,
+    re_spaces: Regex,
+    qlt_patterns: Vec<(Regex, i32)>,
+}
+
+fn bulk_parse_regexes() -> &'static BulkParseRegexes {
+    static RE: std::sync::OnceLock<BulkParseRegexes> = std::sync::OnceLock::new();
+    RE.get_or_init(|| BulkParseRegexes {
+        re_bullet: Regex::new(r"^(?:[\-\*•]+\s*|\d+[\.\)]\s+)+").unwrap(),
+        re_ptn: Regex::new(r"(?:^|\s)\+(\d{1,2})(?:\s|$|,)").unwrap(),
+        re_x_qty: Regex::new(r"(?i)(?:^|\s)[xх×*]\s*(\d{1,6})(?:\s|$)").unwrap(),
+        re_suffix_x_qty: Regex::new(r"(?i)(?:^|\s)(\d{1,6})\s*[xх×](?:\s|$)").unwrap(),
+        re_sht: Regex::new(r"(?i)(?:^|\s)(\d{1,6})\s*(?:шт\.?|штук|ед\.?)(?:\s|$)").unwrap(),
+        re_tail: Regex::new(r"\s+(\d{1,6})$").unwrap(),
+        re_head: Regex::new(r"^(\d{1,6})\s+(.+)$").unwrap(),
+        re_spaces: Regex::new(r"\s+").unwrap(),
+        qlt_patterns: QLT_PARSE_TOKENS
+            .iter()
+            .filter_map(|&(tok, q_val)| {
+                let pat = format!(r"(?:^|[\s\[\(]){}\.?(?:[\s\]\)]|$)", regex::escape(tok));
+                Regex::new(&pat).ok().map(|r| (r, q_val))
+            })
+            .collect(),
+    })
+}
+
 pub fn parse_bulk_item_lines(raw_text: &str, catalog: &ItemCatalog) -> (Vec<BuyoutItem>, Vec<String>) {
-    let re_bullet = Regex::new(r"^(?:[\-\*•]+\s*|\d+[\.\)]\s+)+").unwrap();
-    let re_ptn = Regex::new(r"(?:^|\s)\+(\d{1,2})(?:\s|$|,)").unwrap();
-    let re_x_qty = Regex::new(r"(?i)(?:^|\s)[xх×*]\s*(\d{1,6})(?:\s|$)").unwrap();
-    let re_sht = Regex::new(r"(?i)(?:^|\s)(\d{1,6})\s*(?:шт\.?|штук|ед\.?)(?:\s|$)").unwrap();
-    let re_tail = Regex::new(r"\s+(\d{1,6})$").unwrap();
-    let re_head = Regex::new(r"^(\d{1,6})\s+(.+)$").unwrap();
-    let re_spaces = Regex::new(r"\s+").unwrap();
+    let rx = bulk_parse_regexes();
 
     let mut parsed = Vec::new();
     let mut unmatched = Vec::new();
@@ -822,7 +849,7 @@ pub fn parse_bulk_item_lines(raw_text: &str, catalog: &ItemCatalog) -> (Vec<Buyo
         if line.is_empty() {
             continue;
         }
-        let mut working = re_bullet.replace(line, "").trim().to_string();
+        let mut working = rx.re_bullet.replace(line, "").trim().to_string();
         if working.is_empty() {
             continue;
         }
@@ -831,7 +858,7 @@ pub fn parse_bulk_item_lines(raw_text: &str, catalog: &ItemCatalog) -> (Vec<Buyo
         let mut ptn = 0i32;
         let mut qlt = 0i32;
 
-        if let Some(m) = re_ptn.captures(&working) {
+        if let Some(m) = rx.re_ptn.captures(&working) {
             if let Some(val) = m.get(1).and_then(|g| g.as_str().parse::<i32>().ok()) {
                 if (0..=15).contains(&val) {
                     ptn = val;
@@ -843,7 +870,7 @@ pub fn parse_bulk_item_lines(raw_text: &str, catalog: &ItemCatalog) -> (Vec<Buyo
             }
         }
 
-        if let Some(m) = re_x_qty.captures(&working) {
+        if let Some(m) = rx.re_x_qty.captures(&working) {
             if let Some(val) = m.get(1).and_then(|g| g.as_str().parse::<i64>().ok()) {
                 amount = val.max(1);
                 let full = m.get(0).unwrap();
@@ -851,26 +878,23 @@ pub fn parse_bulk_item_lines(raw_text: &str, catalog: &ItemCatalog) -> (Vec<Buyo
                     .trim()
                     .to_string();
             }
-        } else if let Some(m) = re_sht.captures(&working) {
+        } else if let Some(m) = rx.re_suffix_x_qty.captures(&working) {
             if let Some(val) = m.get(1).and_then(|g| g.as_str().parse::<i64>().ok()) {
                 amount = val.max(1);
                 let full = m.get(0).unwrap();
                 working = format!("{} {}", &working[..full.start()], &working[full.end()..])
                     .trim()
                     .to_string();
-            } else if let Some(m) = re_tail.captures(&working) {
-                let full = m.get(0).unwrap();
-                let cand = working[..full.start()].trim().to_string();
-                let full_hits = catalog.search(&working, 3);
-                let exact_full = full_hits
-                    .iter()
-                    .any(|h| h.name_ru.to_lowercase() == working.to_lowercase());
-                if !exact_full && !cand.is_empty() && !catalog.search(&cand, 3).is_empty() {
-                    amount = m.get(1).unwrap().as_str().parse::<i64>().unwrap_or(1).max(1);
-                    working = cand;
-                }
             }
-        } else if let Some(m) = re_tail.captures(&working) {
+        } else if let Some(m) = rx.re_sht.captures(&working) {
+            if let Some(val) = m.get(1).and_then(|g| g.as_str().parse::<i64>().ok()) {
+                amount = val.max(1);
+                let full = m.get(0).unwrap();
+                working = format!("{} {}", &working[..full.start()], &working[full.end()..])
+                    .trim()
+                    .to_string();
+            }
+        } else if let Some(m) = rx.re_tail.captures(&working) {
             let full = m.get(0).unwrap();
             let cand = working[..full.start()].trim().to_string();
             let full_hits = catalog.search(&working, 3);
@@ -881,7 +905,7 @@ pub fn parse_bulk_item_lines(raw_text: &str, catalog: &ItemCatalog) -> (Vec<Buyo
                 amount = m.get(1).unwrap().as_str().parse::<i64>().unwrap_or(1).max(1);
                 working = cand;
             }
-        } else if let Some(m) = re_head.captures(&working) {
+        } else if let Some(m) = rx.re_head.captures(&working) {
             let cand = m.get(2).unwrap().as_str().trim().to_string();
             let full_hits = catalog.search(&working, 3);
             let exact_full = full_hits
@@ -893,26 +917,33 @@ pub fn parse_bulk_item_lines(raw_text: &str, catalog: &ItemCatalog) -> (Vec<Buyo
             }
         }
 
-        // Extract Russian quality keyword
+        // Only extract quality keyword if full text isn't already an exact item name
+        // (prevents mangling e.g. "Обычный артефактный фрагмент").
         let w_low = working.to_lowercase();
-        for &(tok, q_val) in QLT_PARSE_TOKENS {
-            let pattern = format!(r"(?:^|[\s\[\(]){}\.?(?:[\s\]\)]|$)", regex::escape(tok));
-            if let Ok(re_q) = Regex::new(&pattern) {
+        let exact_before_qlt = catalog
+            .search(&working, 3)
+            .iter()
+            .any(|h| h.name_ru.to_lowercase() == w_low);
+        if !exact_before_qlt {
+            for (re_q, q_val) in &rx.qlt_patterns {
                 if let Some(m) = re_q.find(&w_low) {
-                    qlt = q_val;
                     let chars_start = w_low[..m.start()].chars().count();
                     let chars_end = w_low[..m.end()].chars().count();
                     let w_chars: Vec<char> = working.chars().collect();
                     let left: String = w_chars[..chars_start.min(w_chars.len())].iter().collect();
                     let right: String = w_chars[chars_end.min(w_chars.len())..].iter().collect();
-                    working = format!("{left} {right}").trim().to_string();
-                    break;
+                    let stripped = format!("{left} {right}").trim().to_string();
+                    if !stripped.is_empty() && !catalog.search(&stripped, 3).is_empty() {
+                        qlt = *q_val;
+                        working = stripped;
+                        break;
+                    }
                 }
             }
         }
 
         working = working.replace(['[', ']', '(', ')'], " ");
-        working = re_spaces.replace_all(&working, " ").trim_matches([' ', '-', '—', ':', ',']).to_string();
+        working = rx.re_spaces.replace_all(&working, " ").trim_matches([' ', '-', '—', ':', ',']).to_string();
         if working.is_empty() {
             unmatched.push(line.to_string());
             continue;

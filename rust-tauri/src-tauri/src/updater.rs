@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,7 +7,7 @@ use serde_json::Value;
 
 use crate::models::{resolve_local_asset_path, AppError};
 
-pub const APP_VERSION: &str = "2.5.1";
+pub const APP_VERSION: &str = "2.5.2";
 pub const GITHUB_REPO: &str = "pokemoniii/stalzone-auction-monitor";
 pub const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/pokemoniii/stalzone-auction-monitor/releases";
@@ -271,6 +270,41 @@ pub fn load_local_changelog() -> String {
     format!("# Changelog\n\nТекущая версия: v{APP_VERSION}")
 }
 
+const ALLOWED_UPDATE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+pub fn validate_update_url(raw_url: &str) -> Result<reqwest::Url, AppError> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| AppError::Other(format!("Некорректный URL обновления: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(AppError::Other(
+            "Обновление разрешено скачивать только по HTTPS.".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ALLOWED_UPDATE_HOSTS.contains(&host.as_str()) {
+        return Err(AppError::Other(format!(
+            "Неразрешённый домен обновления: {host}"
+        )));
+    }
+    if host == "github.com" {
+        let expected_prefix = format!("/{}/", GITHUB_REPO.to_ascii_lowercase());
+        if !parsed.path().to_ascii_lowercase().starts_with(&expected_prefix) {
+            return Err(AppError::Other(
+                "URL обновления не принадлежит официальному репозиторию.".to_string(),
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
 pub async fn download_release_asset<F>(
     url: &str,
     dest_path: &Path,
@@ -280,6 +314,7 @@ pub async fn download_release_asset<F>(
 where
     F: FnMut(u64, u64),
 {
+    validate_update_url(url)?;
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -297,6 +332,7 @@ where
         .user_agent(format!("STALZONE-Auction-Monitor/{APP_VERSION}"))
         .build()?;
     let mut resp = client.get(url).send().await?;
+    validate_update_url(resp.url().as_str())?;
     if !resp.status().is_success() {
         return Err(AppError::Api(format!(
             "Ошибка скачивания файла: HTTP {}",
@@ -310,9 +346,11 @@ where
         .unwrap_or(0);
     let mut downloaded: u64 = 0;
     let mut first_bytes = Vec::with_capacity(2);
-    let mut file = File::create(&part_path)?;
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
 
     let res: Result<(), AppError> = async {
+        use tokio::io::AsyncWriteExt;
         while let Some(chunk) = resp.chunk().await? {
             if chunk.is_empty() {
                 continue;
@@ -321,11 +359,14 @@ where
                 let take = (2 - first_bytes.len()).min(chunk.len());
                 first_bytes.extend_from_slice(&chunk[..take]);
             }
-            file.write_all(&chunk)?;
+            file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
-            on_progress(downloaded, total);
+            if last_emit.elapsed() >= Duration::from_millis(80) || (total > 0 && downloaded >= total) {
+                on_progress(downloaded, total);
+                last_emit = std::time::Instant::now();
+            }
         }
-        file.flush()?;
+        file.flush().await?;
         Ok(())
     }
     .await;
@@ -336,6 +377,7 @@ where
         return Err(err);
     }
     drop(file);
+    on_progress(downloaded, total);
 
     if downloaded == 0 {
         let _ = fs::remove_file(&part_path);
@@ -367,25 +409,54 @@ where
 }
 
 pub fn cleanup_stale_update_files(current_exe: Option<&Path>) -> Vec<PathBuf> {
-    let cur = match current_exe {
-        Some(p) => p.to_path_buf(),
-        None => match std::env::current_exe() {
-            Ok(p) => p,
-            Err(_) => return Vec::new(),
-        },
-    };
-    let stem = cur.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
-    let name = cur.file_name().and_then(|s| s.to_str()).unwrap_or("app.exe");
-    let candidates = [
-        cur.with_file_name(format!("{stem}.update.exe")),
-        cur.with_file_name(format!("{stem}.update.exe.part")),
-        cur.with_file_name(format!(".{name}.old")),
-        cur.with_file_name(format!(".{name}.new")),
-    ];
+    let mut targets = Vec::new();
+    if let Some(p) = current_exe {
+        targets.push(p.to_path_buf());
+    } else {
+        if let Ok(p) = std::env::current_exe() {
+            targets.push(p);
+        }
+        if let Some(lp) = std::env::var_os("STALZONE_LAUNCHER_EXE").map(PathBuf::from) {
+            if lp.is_file() && !targets.contains(&lp) {
+                targets.push(lp);
+            }
+        }
+    }
     let mut removed = Vec::new();
-    for cand in candidates {
-        if cand.exists() && fs::remove_file(&cand).is_ok() {
-            removed.push(cand);
+    for cur in targets {
+        let stem = cur.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+        let name = cur.file_name().and_then(|s| s.to_str()).unwrap_or("app.exe");
+        let candidates = [
+            cur.with_file_name(format!("{stem}.update.exe")),
+            cur.with_file_name(format!("{stem}.update.exe.part")),
+            cur.with_file_name(format!(".{name}.old")),
+            cur.with_file_name(format!(".{name}.new")),
+        ];
+        for cand in candidates {
+            if cand.exists() && fs::remove_file(&cand).is_ok() {
+                removed.push(cand);
+            }
+        }
+    }
+    // Clean old temp staging dirs (>10 min old, different PID)
+    let my_dir_name = format!("stalzone_update_{}", std::process::id());
+    if let Ok(rd) = fs::read_dir(std::env::temp_dir()) {
+        let now = std::time::SystemTime::now();
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("stalzone_update_") && s != my_dir_name {
+                let stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .map(|d| d >= Duration::from_secs(600))
+                    .unwrap_or(false);
+                if stale && fs::remove_dir_all(entry.path()).is_ok() {
+                    removed.push(entry.path());
+                }
+            }
         }
     }
     removed
@@ -396,16 +467,47 @@ pub fn apply_windows_exe_update(new_exe: &Path) -> Result<(), AppError> {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .unwrap_or(std::env::current_exe()?);
-    let backup = cur.with_file_name(format!(
-        ".{}.old",
-        cur.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("app.exe")
-    ));
+    let fname = cur
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app.exe");
+    let backup = cur.with_file_name(format!(".{fname}.old"));
+    let staged = cur.with_file_name(format!(".{fname}.new"));
+
+    // Stage complete copy in destination directory first so cross-drive copy failures never touch `cur`.
+    let _ = fs::remove_file(&staged);
+    fs::copy(new_exe, &staged)?;
+
     let _ = fs::remove_file(&backup);
-    fs::rename(&cur, &backup)?;
-    if let Err(err) = fs::copy(new_exe, &cur) {
-        let _ = fs::rename(&backup, &cur);
+    if let Err(err) = fs::rename(&cur, &backup) {
+        let _ = fs::remove_file(&staged);
+        return Err(err.into());
+    }
+
+    let mut swap_err = None;
+    for delay_ms in [0u64, 150, 300, 600] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::rename(&staged, &cur) {
+            Ok(()) => {
+                swap_err = None;
+                break;
+            }
+            Err(e) => swap_err = Some(e),
+        }
+    }
+    if let Some(err) = swap_err {
+        let _ = fs::remove_file(&cur);
+        for delay_ms in [0u64, 150, 300] {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if fs::rename(&backup, &cur).is_ok() {
+                break;
+            }
+        }
+        let _ = fs::remove_file(&staged);
         return Err(err.into());
     }
     let _ = std::process::Command::new(&cur).spawn();

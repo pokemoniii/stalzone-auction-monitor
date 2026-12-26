@@ -56,14 +56,15 @@ pub struct AppState {
     pub buyout_store: Arc<RwLock<Vec<BuyoutList>>>,
     pub build_catalog: Arc<BuildCatalog>,
     pub builds_store: Arc<RwLock<Vec<BuildConfig>>>,
-    pub loot_catalog: Arc<RwLock<LootCatalog>>,
+    pub loot_catalog: Arc<RwLock<Arc<LootCatalog>>>,
     pub vendor_cache: Arc<VendorPriceCache>,
     pub loot_index: Arc<RwLock<Option<Arc<LootIconIndex>>>>,
     pub hideout_catalog: Arc<RwLock<HideoutCatalog>>,
     pub hideout_prefs: Arc<RwLock<HideoutPrefs>>,
     pub hideout_snapshots: Arc<RwLock<std::collections::HashMap<String, ItemMarketSnapshot>>>,
     pub hideout_last_scan: Arc<RwLock<f64>>,
-    pub hideout_cancel: Arc<RwLock<Option<tokio_util::sync::CancellationToken>>>,
+    pub hideout_cancel: Arc<RwLock<Option<(u64, tokio_util::sync::CancellationToken)>>>,
+    pub hideout_scan_gen: std::sync::atomic::AtomicU64,
 }
 
 fn init_app_state() -> AppState {
@@ -77,13 +78,14 @@ fn init_app_state() -> AppState {
         data_dir.join("history_cache.json"),
         data_dir.join("dead_cache.json"),
         data_dir.join("non_auction.json"),
-        600.0,
-        7.0 * 86400.0,
+        14400.0,
+        7200.0,
     ));
 
     let excluded = cache.get_non_auction_ids(&cfg.region);
+    // Load local catalog immediately so startup never blocks on GitHub network timeouts.
     let catalog = Arc::new(
-        ItemCatalog::load(&data_dir.join("listing_ru.json"), false, 86400, Some(excluded))
+        ItemCatalog::load_local_only(&data_dir.join("listing_ru.json"), Some(excluded.clone()))
             .unwrap_or_else(|_| ItemCatalog::new(crate::catalog::builtin_extra_items(), None)),
     );
 
@@ -114,21 +116,18 @@ fn init_app_state() -> AppState {
 
     let builds = load_builds(&data_dir.join("builds.json"));
 
-    let loot_cat = LootCatalog::from_item_catalog(&catalog);
+    let loot_cat = Arc::new(LootCatalog::load(
+        &data_dir.join("listing_ru.json"),
+        Some(&excluded),
+        Some(&catalog),
+        Some(&data_dir.join("stalzone_wiki_loot.json")),
+    ));
     icon_loader.register_icon_paths(loot_cat.icon_paths_map());
 
     let vendor_cache = Arc::new(VendorPriceCache::new(
         &data_dir.join("vendor_prices_cache.json"),
-        Some(&data_dir.join("vendor_prices.json")),
+        None,
     ));
-
-    let npz_path = data_dir
-        .join("loot_icon_index.npz")
-        .exists()
-        .then(|| data_dir.join("loot_icon_index.npz"))
-        .or_else(|| resolve_local_asset_path("assets/loot_bundle/loot_icon_index.npz"));
-
-    let loot_index = npz_path.and_then(|p| LootIconIndex::load_npz(&p, None, None).ok().map(Arc::new));
 
     let hideout_cat = load_hideout_catalog_local(&data_dir, &catalog);
     let hideout_prefs = load_hideout_prefs(&data_dir.join("hideout_prefs.json"));
@@ -148,12 +147,13 @@ fn init_app_state() -> AppState {
         builds_store: Arc::new(RwLock::new(builds)),
         loot_catalog: Arc::new(RwLock::new(loot_cat)),
         vendor_cache,
-        loot_index: Arc::new(RwLock::new(loot_index)),
+        loot_index: Arc::new(RwLock::new(None)),
         hideout_catalog: Arc::new(RwLock::new(hideout_cat)),
         hideout_prefs: Arc::new(RwLock::new(hideout_prefs)),
         hideout_snapshots: Arc::new(RwLock::new(std::collections::HashMap::new())),
         hideout_last_scan: Arc::new(RwLock::new(0.0)),
         hideout_cancel: Arc::new(RwLock::new(None)),
+        hideout_scan_gen: std::sync::atomic::AtomicU64::new(0),
     }
 }
 
@@ -235,6 +235,77 @@ pub fn run() {
             let state = app.state::<AppState>();
             let monitor = state.monitor.clone();
             let config_arc = state.config.clone();
+
+            // Background lazy load of LootIconIndex (6.1 MB NPZ + Sobel) so window shows immediately.
+            {
+                let data_dir = state.data_dir.clone();
+                let loot_idx_lock = state.loot_index.clone();
+                tauri::async_runtime::spawn(async move {
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        let npz_path = data_dir
+                            .join("loot_icon_index.npz")
+                            .exists()
+                            .then(|| data_dir.join("loot_icon_index.npz"))
+                            .or_else(|| {
+                                resolve_local_asset_path("assets/loot_bundle/loot_icon_index.npz")
+                            });
+                        npz_path.and_then(|p| {
+                            LootIconIndex::load_npz(&p, None, None).ok().map(Arc::new)
+                        })
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(idx) = loaded {
+                        let mut guard = loot_idx_lock.write();
+                        if guard.is_none() {
+                            *guard = Some(idx);
+                        }
+                    }
+                });
+            }
+
+            // Background refresh of listing_ru.json if >24h old (never blocks startup).
+            {
+                let listing_path = state.data_dir.join("listing_ru.json");
+                let wiki_path = state.data_dir.join("stalzone_wiki_loot.json");
+                let catalog_arc = state.catalog.clone();
+                let loot_cat_arc = state.loot_catalog.clone();
+                let icon_loader_arc = state.icon_loader.clone();
+                let cache_arc = state.cache.clone();
+                let api_arc = state.api.clone();
+                let cfg_arc = state.config.clone();
+                let handle_bg = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if !ItemCatalog::is_cache_fresh(&listing_path, 86400) {
+                        let region = cfg_arc.read().region.clone();
+                        let excluded = cache_arc.get_non_auction_ids(&region);
+                        if let Ok(fresh_cat) = ItemCatalog::load_async(
+                            &listing_path,
+                            true,
+                            86400,
+                            Some(excluded.clone()),
+                            api_arc.http_client(),
+                        )
+                        .await
+                        {
+                            catalog_arc.replace_from(fresh_cat);
+                            let lp = listing_path.clone();
+                            let wp = wiki_path.clone();
+                            let cat_ref = catalog_arc.clone();
+                            if let Ok(fresh_loot) = tokio::task::spawn_blocking(move || {
+                                Arc::new(LootCatalog::load(&lp, Some(&excluded), Some(&cat_ref), Some(&wp)))
+                            })
+                            .await
+                            {
+                                icon_loader_arc.register_icon_paths(fresh_loot.icon_paths_map());
+                                *loot_cat_arc.write() = fresh_loot;
+                            }
+                            let _ = handle_bg.emit("monitor:catalog_updated", serde_json::json!({}));
+                        }
+                    }
+                });
+            }
 
             monitor.set_event_callback(Arc::new(move |ev: MonitorEvent| {
                 let comm = config_arc.read().commission_pct;

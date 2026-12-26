@@ -138,6 +138,7 @@ const CLEARTYPE_QUALITY: u32 = 5;
 const TME_LEAVE: u32 = 0x00000002;
 const MB_OK: u32 = 0x00000000;
 const MB_ICONERROR: u32 = 0x00000010;
+const WM_LAUNCH_DONE: u32 = 0x0401;
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
@@ -169,6 +170,7 @@ extern "system" {
     fn TranslateMessage(lp_msg: *const Msg) -> i32;
     fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
     fn DefWindowProcW(h_wnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult;
+    fn PostMessageW(h_wnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> i32;
     fn PostQuitMessage(n_exit_code: i32);
     fn DestroyWindow(h_wnd: Hwnd) -> i32;
     fn BeginPaint(h_wnd: Hwnd, lp_paint: *mut PaintStruct) -> Hdc;
@@ -184,7 +186,6 @@ extern "system" {
     fn SetCursor(h_cursor: Hcursor) -> Hcursor;
     fn TrackMouseEvent(lp_event_track: *mut TrackMouseEvent) -> i32;
     fn MessageBoxW(h_wnd: Hwnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
-    fn SetProcessDPIAware() -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -472,27 +473,41 @@ unsafe fn trigger_launch(hwnd: Hwnd, choice: Choice) {
     InvalidateRect(hwnd, null(), 0);
     UpdateWindow(hwnd);
 
-    match extract_and_launch(choice) {
-        Ok(()) => {
-            ShowWindow(hwnd, SW_HIDE);
-            DestroyWindow(hwnd);
-        }
-        Err(e) => {
-            STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                s.busy_text = None;
-                s.chosen = None;
-            });
-            InvalidateRect(hwnd, null(), 0);
-            let msg = wide(&format!("Не удалось запустить приложение:\n\n{}", e));
-            let cap = wide("STALZONE Auction Monitor — Ошибка");
-            MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
-        }
-    }
+    // Run extraction & process launch on a worker thread so Win32 stays responsive.
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = extract_and_launch(choice);
+        let boxed = Box::new(res);
+        let ptr = Box::into_raw(boxed) as Lparam;
+        PostMessageW(hwnd_raw as Hwnd, WM_LAUNCH_DONE, 0, ptr);
+    });
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
     match msg {
+        WM_LAUNCH_DONE => {
+            if l_param != 0 {
+                let res = Box::from_raw(l_param as *mut Result<(), String>);
+                match *res {
+                    Ok(()) => {
+                        ShowWindow(hwnd, SW_HIDE);
+                        DestroyWindow(hwnd);
+                    }
+                    Err(e) => {
+                        STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            s.busy_text = None;
+                            s.chosen = None;
+                        });
+                        InvalidateRect(hwnd, null(), 0);
+                        let msg = wide(&format!("Не удалось запустить приложение:\n\n{}", e));
+                        let cap = wide("STALZONE Auction Monitor — Ошибка");
+                        MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+                    }
+                }
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             paint(hwnd);
@@ -612,7 +627,110 @@ fn exe_fingerprint(exe_path: &Path) -> Result<String, String> {
     Ok(format!("{}:{}", meta.len(), mtime))
 }
 
-fn extract_entry(archive: &mut zip::ZipArchive<File>, name: &str, dest: &Path) -> Result<(), String> {
+struct OffsetReader {
+    inner: File,
+    base: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl OffsetReader {
+    fn new(mut inner: File, base: u64, len: u64) -> io::Result<Self> {
+        use io::Seek;
+        inner.seek(io::SeekFrom::Start(base))?;
+        Ok(Self { inner, base, len, pos: 0 })
+    }
+}
+
+impl io::Read for OffsetReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let max_read = (buf.len() as u64).min(remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl io::Seek for OffsetReader {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let target: i64 = match pos {
+            io::SeekFrom::Start(n) => n as i64,
+            io::SeekFrom::End(off) => self.len as i64 + off,
+            io::SeekFrom::Current(off) => self.pos as i64 + off,
+        };
+        if target < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before start"));
+        }
+        let clamped = target as u64;
+        self.inner.seek(io::SeekFrom::Start(self.base + clamped))?;
+        self.pos = clamped;
+        Ok(self.pos)
+    }
+}
+
+fn find_appended_zip_offset(file: &mut File) -> Result<(u64, u64), String> {
+    use io::{Read, Seek};
+    let file_len = file
+        .seek(io::SeekFrom::End(0))
+        .map_err(|e| format!("seek end: {}", e))?;
+    if file_len < 22 {
+        return Err("Файл слишком мал для ZIP-архива".to_string());
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(io::SeekFrom::Start(tail_start))
+        .map_err(|e| format!("seek tail: {}", e))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("read tail: {}", e))?;
+
+    // Scan backwards for End Of Central Directory (EOCD) signature PK\x05\x06
+    for idx in (0..=tail_len - 22).rev() {
+        if tail[idx..idx + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([tail[idx + 20], tail[idx + 21]]) as usize;
+            if idx + 22 + comment_len == tail_len {
+                let cd_size = u32::from_le_bytes([
+                    tail[idx + 12],
+                    tail[idx + 13],
+                    tail[idx + 14],
+                    tail[idx + 15],
+                ]) as u64;
+                let cd_offset = u32::from_le_bytes([
+                    tail[idx + 16],
+                    tail[idx + 17],
+                    tail[idx + 18],
+                    tail[idx + 19],
+                ]) as u64;
+                let eocd_pos = tail_start + idx as u64;
+                if let Some(base) = eocd_pos.checked_sub(cd_size).and_then(|v| v.checked_sub(cd_offset)) {
+                    // Verify local file header signature PK\x03\x04 (or empty archive) at `base`
+                    let mut sig = [0u8; 4];
+                    if file.seek(io::SeekFrom::Start(base)).is_ok() && file.read_exact(&mut sig).is_ok() {
+                        if sig == [0x50, 0x4b, 0x03, 0x04] || sig == [0x50, 0x4b, 0x05, 0x06] {
+                            return Ok((base, file_len - base));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err("EOCD-заголовок ZIP-пакета не найден".to_string())
+}
+
+fn open_appended_zip(path: &Path) -> Result<zip::ZipArchive<OffsetReader>, String> {
+    let mut file = File::open(path).map_err(|e| format!("open self: {}", e))?;
+    let (base, len) = find_appended_zip_offset(&mut file)?;
+    let reader = OffsetReader::new(file, base, len)
+        .map_err(|e| format!("offset reader: {}", e))?;
+    zip::ZipArchive::new(reader)
+        .map_err(|e| format!("Не найден встроенный пакет приложений внутри .exe ({})", e))
+}
+
+fn extract_entry<R: io::Read + io::Seek>(archive: &mut zip::ZipArchive<R>, name: &str, dest: &Path) -> Result<(), String> {
     let mut entry = archive
         .by_name(name)
         .map_err(|e| format!("Внутри пакета не найден файл '{}': {}", name, e))?;
@@ -631,14 +749,21 @@ fn extract_entry(archive: &mut zip::ZipArchive<File>, name: &str, dest: &Path) -
     Ok(())
 }
 
-fn extract_prefix(archive: &mut zip::ZipArchive<File>, prefix: &str, dest_root: &Path) -> Result<(), String> {
-    let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
-        .filter(|n| n.starts_with(prefix) && !n.ends_with('/'))
+fn extract_prefix<R: io::Read + io::Seek>(archive: &mut zip::ZipArchive<R>, prefix: &str, dest_root: &Path) -> Result<(), String> {
+    let entries: Vec<(String, PathBuf)> = (0..archive.len())
+        .filter_map(|i| {
+            let f = archive.by_index(i).ok()?;
+            let name = f.name().to_string();
+            if !name.starts_with(prefix) || name.ends_with('/') {
+                return None;
+            }
+            // Prevent ZIP-slip path traversal using zip crate's enclosed_name().
+            let enclosed = f.enclosed_name()?.to_path_buf();
+            Some((name, enclosed))
+        })
         .collect();
 
-    for name in names {
-        let rel = Path::new(&name);
+    for (name, rel) in entries {
         let dest = dest_root.join(rel);
         extract_entry(archive, &name, &dest)?;
     }
@@ -659,12 +784,11 @@ fn extract_and_launch(choice: Choice) -> Result<(), String> {
     let stamp_path = runtime.join(stamp_name);
     let cached_ok = target_exe.is_file()
         && fs::read_to_string(&stamp_path).map(|s| s.trim() == fp).unwrap_or(false)
-        && (!need_assets || runtime.join("assets").is_dir());
+        && (!need_assets
+            || (runtime.join("assets").is_dir() && runtime.join("WebView2Loader.dll").is_file()));
 
     if !cached_ok {
-        let file = File::open(&self_exe).map_err(|e| format!("open self: {}", e))?;
-        let mut archive = zip::ZipArchive::new(file)
-            .map_err(|e| format!("Не найден встроенный пакет приложений внутри .exe ({})", e))?;
+        let mut archive = open_appended_zip(&self_exe)?;
 
         extract_entry(&mut archive, bin_name, &target_exe)?;
 
@@ -726,7 +850,7 @@ fn main() {
     }
 
     unsafe {
-        SetProcessDPIAware();
+        // Leave default Windows DPI virtualization active so fixed 460x290 coordinates scale cleanly on 150-200% displays.
         let h_instance = GetModuleHandleW(null());
         let class_name = wide("STALZONELauncherWnd");
         let h_icon = LoadIconW(h_instance, IDI_APP);
@@ -793,6 +917,25 @@ fn main() {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_open_appended_zip_on_packed_exe_if_present() {
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("STALZONE-Auction-Monitor.exe");
+        if exe.is_file() {
+            let mut archive = open_appended_zip(&exe).expect("must open appended ZIP in SFX EXE");
+            assert!(archive.by_name("stalzone-rust.exe").is_ok());
+            assert!(archive.by_name("WebView2Loader.dll").is_ok());
+            assert!(archive.by_name("stalzone-python.exe").is_ok());
         }
     }
 }

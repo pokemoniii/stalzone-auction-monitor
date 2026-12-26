@@ -43,38 +43,53 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ downloaded: number; total: number } | null>(null);
 
+  const mountedRef = React.useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const runCheck = async () => {
     setChecking(true);
     setError(null);
     try {
       const res = await checkUpdates();
+      if (!mountedRef.current) return;
       setResult(res);
       onUpdateFound?.(Boolean(res.has_update));
       if (res.error) setError(res.error);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setChecking(false);
+      if (mountedRef.current) setChecking(false);
     }
   };
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     getLocalChangelog()
-      .then(setLocalChangelog)
+      .then((text) => {
+        if (!cancelled) setLocalChangelog(text);
+      })
       .catch(() => {});
     runCheck();
 
     let unlisten: (() => void) | null = null;
     onUpdaterProgress((p) => {
-      setProgress(p);
+      if (!cancelled) setProgress(p);
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
 
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [open]);

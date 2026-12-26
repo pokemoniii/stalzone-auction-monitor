@@ -711,6 +711,15 @@ impl BuildCatalog {
         self.syncing.load(Ordering::Relaxed)
     }
 
+    pub fn clear_for_force_refresh(&self) {
+        let mut inner = self.inner.lock();
+        inner.skipped_ids.clear();
+        inner.artifacts.clear();
+        inner.containers.clear();
+        inner.armors.clear();
+        inner.buffs.clear();
+    }
+
     /// Concurrently fetch missing item JSONs from EXBO GitHub DB and persist to cache.
     /// Returns `(loaded_new, errors)`.
     pub async fn sync_missing<F>(

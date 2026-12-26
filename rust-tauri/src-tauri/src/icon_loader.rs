@@ -1,11 +1,22 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
+
+static ICON_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_safe_item_id(item_id: &str) -> bool {
+    !item_id.is_empty()
+        && item_id.len() <= 128
+        && item_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 use crate::catalog::ItemCatalog;
 use crate::models::resolve_local_asset_path;
@@ -85,7 +96,7 @@ impl IconLoader {
     }
 
     pub fn resolve_icon_bytes_sync(&self, item_id: &str) -> Option<Vec<u8>> {
-        if item_id.is_empty() {
+        if !is_safe_item_id(item_id) {
             return None;
         }
         let local = self.local_icon_path(item_id);
@@ -110,39 +121,62 @@ impl IconLoader {
     }
 
     pub async fn resolve_icon_bytes(&self, item_id: &str) -> Option<Vec<u8>> {
-        if let Some(bytes) = self.resolve_icon_bytes_sync(item_id) {
-            return Some(bytes);
+        if !is_safe_item_id(item_id) {
+            return None;
+        }
+        let local = self.local_icon_path(item_id);
+        if let Ok(bytes) = tokio::fs::read(&local).await {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+        let icon_path = self.lookup_remote_path(item_id)?;
+        if let Some(asset) = resolve_local_asset_path(&icon_path) {
+            if let Ok(bytes) = tokio::fs::read(&asset).await {
+                if !bytes.is_empty() {
+                    let _ = self.save_icon_bytes_async(item_id, &bytes).await;
+                    return Some(bytes);
+                }
+            }
         }
         if self.is_negatively_cached(item_id) {
             return None;
         }
-        let icon_path = self.lookup_remote_path(item_id)?;
-        let urls: Vec<String> =
-            if icon_path.starts_with("http://") || icon_path.starts_with("https://") {
-                vec![
-                    icon_path,
-                    format!("https://cdn3.stalzone.wiki/exbo_item_parser/other/{item_id}.png"),
-                ]
+        let urls: Vec<String> = if icon_path.starts_with("https://") {
+            vec![
+                icon_path,
+                format!("https://cdn3.stalzone.wiki/exbo_item_parser/other/{item_id}.png"),
+            ]
+        } else if icon_path.starts_with("http://") {
+            vec![format!(
+                "https://cdn3.stalzone.wiki/exbo_item_parser/other/{item_id}.png"
+            )]
+        } else {
+            let rel = if icon_path.starts_with('/') {
+                icon_path
             } else {
-                let rel = if icon_path.starts_with('/') {
-                    icon_path
-                } else {
-                    format!("/{icon_path}")
-                };
-                ICON_BASE_URLS
-                    .iter()
-                    .map(|base| format!("{base}{rel}"))
-                    .collect()
+                format!("/{icon_path}")
             };
+            ICON_BASE_URLS
+                .iter()
+                .map(|base| format!("{base}{rel}"))
+                .collect()
+        };
 
         let _permit = self.download_sem.acquire().await.ok()?;
+        // Double-check cache in case another concurrent request downloaded it while we waited.
+        if let Ok(bytes) = tokio::fs::read(&local).await {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
         for url in urls {
             if let Ok(resp) = self.http.get(&url).send().await {
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
                         if !bytes.is_empty() {
                             let vec = bytes.to_vec();
-                            let _ = self.save_icon_bytes(item_id, &vec);
+                            let _ = self.save_icon_bytes_async(item_id, &vec).await;
                             return Some(vec);
                         }
                     }
@@ -153,14 +187,35 @@ impl IconLoader {
         None
     }
 
+    async fn save_icon_bytes_async(&self, item_id: &str, bytes: &[u8]) -> std::io::Result<()> {
+        tokio::fs::create_dir_all(&self.icons_dir).await?;
+        let target = self.local_icon_path(item_id);
+        let seq = ICON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .icons_dir
+            .join(format!("{item_id}.{}.{seq}.tmp", std::process::id()));
+        tokio::fs::write(&tmp, bytes).await?;
+        #[cfg(windows)]
+        let _ = tokio::fs::remove_file(&target).await;
+        if tokio::fs::rename(&tmp, &target).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        Ok(())
+    }
+
     fn save_icon_bytes(&self, item_id: &str, bytes: &[u8]) -> std::io::Result<()> {
         fs::create_dir_all(&self.icons_dir)?;
         let target = self.local_icon_path(item_id);
+        let seq = ICON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .icons_dir
-            .join(format!("{item_id}.{}.tmp", std::process::id()));
+            .join(format!("{item_id}.{}.{seq}.tmp", std::process::id()));
         fs::write(&tmp, bytes)?;
-        let _ = fs::rename(&tmp, &target);
+        #[cfg(windows)]
+        let _ = fs::remove_file(&target);
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
         Ok(())
     }
 }

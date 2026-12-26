@@ -1,7 +1,7 @@
 """Pack stalzone-launcher.exe + Rust release + Python onefile + assets into one standalone EXE."""
 from __future__ import annotations
 
-import io
+import os
 import shutil
 import sys
 import zipfile
@@ -48,9 +48,7 @@ def main() -> int:
             shutil.copyfileobj(payload, out, length=1024 * 1024)
 
     tmp_zip.unlink(missing_ok=True)
-    if OUT_EXE.exists():
-        OUT_EXE.unlink()
-    tmp_out.rename(OUT_EXE)
+    os.replace(tmp_out, OUT_EXE)
 
     # Verify the resulting EXE is readable as a valid ZIP archive
     with zipfile.ZipFile(OUT_EXE, "r") as zf:

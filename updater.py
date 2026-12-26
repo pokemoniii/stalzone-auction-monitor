@@ -15,7 +15,7 @@ from typing import Callable
 
 import requests
 
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.5.2"
 GITHUB_REPO = "pokemoniii/stalzone-auction-monitor"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
@@ -214,6 +214,28 @@ def load_local_changelog() -> str:
     return f"# Changelog\n\nТекущая версия: v{APP_VERSION}"
 
 
+_ALLOWED_UPDATE_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+
+
+def _validate_update_url(url: str) -> None:
+    from urllib.parse import urlparse
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme != "https":
+        raise RuntimeError("Обновление разрешено скачивать только по HTTPS.")
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_UPDATE_HOSTS:
+        raise RuntimeError(f"Неразрешённый домен обновления: {host}")
+    if host == "github.com":
+        expected_prefix = f"/{GITHUB_REPO.lower()}/"
+        if not (parsed.path or "").lower().startswith(expected_prefix):
+            raise RuntimeError("URL обновления не принадлежит официальному репозиторию.")
+
+
 def download_release_asset(
     url: str,
     dest_path: Path,
@@ -225,6 +247,7 @@ def download_release_asset(
     session: requests.Session | None = None,
 ) -> Path:
     """Stream-download a release asset to *dest_path* via a .part file and validate integrity."""
+    _validate_update_url(url)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(dest_path.name + ".part")
 
@@ -235,26 +258,34 @@ def download_release_asset(
             raise RuntimeError("Загрузка отменена.")
 
         resp = sess.get(url, stream=True, allow_redirects=True, timeout=timeout)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Ошибка скачивания файла: HTTP {resp.status_code}")
+        try:
+            final_url = getattr(resp, "url", None)
+            if isinstance(final_url, str) and final_url:
+                _validate_update_url(final_url)
+            if resp.status_code != 200:
+                raise RuntimeError(f"Ошибка скачивания файла: HTTP {resp.status_code}")
 
-        raw_len = resp.headers.get("Content-Length")
-        total = int(raw_len) if raw_len and raw_len.isdigit() else (expected_size or 0)
-        downloaded = 0
-        first_bytes = b""
+            raw_len = resp.headers.get("Content-Length")
+            total = int(raw_len) if raw_len and raw_len.isdigit() else (expected_size or 0)
+            downloaded = 0
+            first_bytes = b""
 
-        with open(part_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError("Загрузка отменена.")
-                if not chunk:
-                    continue
-                if len(first_bytes) < 2:
-                    first_bytes += chunk[: 2 - len(first_bytes)]
-                f.write(chunk)
-                downloaded += len(chunk)
-                if on_progress is not None:
-                    on_progress(downloaded, total)
+            with open(part_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Загрузка отменена.")
+                    if not chunk:
+                        continue
+                    if len(first_bytes) < 2:
+                        first_bytes += chunk[: 2 - len(first_bytes)]
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if on_progress is not None:
+                        on_progress(downloaded, total)
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
 
         if downloaded <= 0:
             raise RuntimeError("Скачанный файл пуст.")
@@ -492,14 +523,24 @@ def _try_swap_exe_in_place(
             return None
         return old_backup
 
-    # Different drives: stage copy inside current_exe.parent, then swap atomically
+    # Different drives: stage copy inside current_exe.parent, then swap atomically with retries
     old_backup = current_exe.with_name(f".{current_exe.name}.old")
     tmp_copy = current_exe.with_name(f".{current_exe.name}.new")
     try:
         shutil.copy2(new_exe, tmp_copy)
         os.replace(current_exe, old_backup)
         _set_windows_hidden(old_backup, True)
-        os.replace(tmp_copy, current_exe)
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_copy, current_exe)
+                last_err = None
+                break
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.2 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
         _set_windows_hidden(current_exe, False)
         try:
             new_exe.unlink(missing_ok=True)
@@ -512,12 +553,14 @@ def _try_swap_exe_in_place(
                 tmp_copy.unlink()
         except OSError:
             pass
-        try:
-            if not current_exe.exists() and old_backup.exists():
-                os.replace(old_backup, current_exe)
-                _set_windows_hidden(current_exe, False)
-        except OSError:
-            pass
+        for attempt in range(5):
+            try:
+                if not current_exe.exists() and old_backup.exists():
+                    os.replace(old_backup, current_exe)
+                    _set_windows_hidden(current_exe, False)
+                break
+            except OSError:
+                time.sleep(0.2 * (attempt + 1))
         return None
 
 

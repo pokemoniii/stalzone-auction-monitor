@@ -88,6 +88,7 @@ type SubTabId = "overview" | "lots" | "history" | "analytics";
  */
 export const MarketPage: React.FC<MarketPageProps> = ({
   config,
+  categoryTree,
   initialItemId,
 }) => {
   // Screen 0 vs Screen 1
@@ -125,16 +126,46 @@ export const MarketPage: React.FC<MarketPageProps> = ({
   const [copiedName, setCopiedName] = useState(false);
 
   const chartWrapRef = useRef<HTMLDivElement | null>(null);
+  const loadReqIdRef = useRef(0);
+
+  // Flatten complete categoryTree so empty-search browse covers all 2,400+ items (not only first 200).
+  const allTreeItems = useMemo<ItemInfo[]>(() => {
+    if (!categoryTree || categoryTree.length === 0) return [];
+    const seen = new Set<string>();
+    const out: ItemInfo[] = [];
+    for (const cat of categoryTree) {
+      for (const sub of cat.subcategories || []) {
+        for (const it of sub.items || []) {
+          if (!seen.has(it.id)) {
+            seen.add(it.id);
+            out.push({
+              ...it,
+              category: it.category || cat.key,
+              category_ru: it.category_ru || cat.name_ru,
+            });
+          }
+        }
+      }
+    }
+    return out;
+  }, [categoryTree]);
 
   // Sync initialItemId from Monitor page link
   useEffect(() => {
     if (!initialItemId) return;
+    let cancelled = false;
     setSelectedItemId(initialItemId);
     setSubTab("overview");
     setSelectedTierKey("all");
     setQualityFilter("all");
+    const localHit = allTreeItems.find((i) => i.id === initialItemId);
+    if (localHit) {
+      setSelectedItem(localHit);
+      return;
+    }
     searchCatalog(initialItemId, 10)
       .then((items) => {
+        if (cancelled) return;
         const exact = items.find((i) => i.id === initialItemId);
         setSelectedItem(
           exact || {
@@ -146,6 +177,7 @@ export const MarketPage: React.FC<MarketPageProps> = ({
         );
       })
       .catch(() => {
+        if (cancelled) return;
         setSelectedItem({
           id: initialItemId,
           name_ru: initialItemId,
@@ -153,14 +185,22 @@ export const MarketPage: React.FC<MarketPageProps> = ({
           category_ru: "",
         });
       });
-  }, [initialItemId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [initialItemId, allTreeItems]);
 
-  // Debounced catalog search
+  // Debounced catalog search (only call IPC when searchQuery is non-empty or tree is empty)
   useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q && allTreeItems.length > 0) {
+      setCatalogLoading(false);
+      return;
+    }
     let cancelled = false;
     const t = window.setTimeout(() => {
       setCatalogLoading(true);
-      searchCatalog(searchQuery.trim(), 200)
+      searchCatalog(q, 200)
         .then((items) => {
           if (!cancelled) setCatalogItems(items);
         })
@@ -175,15 +215,17 @@ export const MarketPage: React.FC<MarketPageProps> = ({
       cancelled = true;
       window.clearTimeout(t);
     };
-  }, [searchQuery]);
+  }, [searchQuery, allTreeItems.length]);
 
   // Filtered & sorted catalog card list
   const displayedCards = useMemo(() => {
     const tab = MARKET_CATEGORY_TABS.find((t) => t.key === activeCatTab);
     const allowedCats = tab?.cats ? new Set(tab.cats) : null;
     const wl = config.watchlist || {};
+    const q = searchQuery.trim();
+    const source = !q && allTreeItems.length > 0 ? allTreeItems : catalogItems;
 
-    let list = catalogItems.filter((it) => {
+    let list = source.filter((it) => {
       if (allowedCats && !allowedCats.has(it.category)) return false;
       if (onlyFavorites && !(it.id in wl)) return false;
       return true;
@@ -191,16 +233,17 @@ export const MarketPage: React.FC<MarketPageProps> = ({
 
     if (catalogSort === "name_desc") {
       list = [...list].sort((a, b) => b.name_ru.localeCompare(a.name_ru, "ru"));
-    } else if (!searchQuery.trim()) {
+    } else if (!q) {
       list = [...list].sort((a, b) => a.name_ru.localeCompare(b.name_ru, "ru"));
     }
-    return list;
-  }, [catalogItems, activeCatTab, onlyFavorites, config.watchlist, catalogSort, searchQuery]);
+    return list.slice(0, 240);
+  }, [allTreeItems, catalogItems, activeCatTab, onlyFavorites, config.watchlist, catalogSort, searchQuery]);
 
-  // Load market snapshot
+  // Load market snapshot (guarded against stale out-of-order responses)
   const loadMarket = useCallback(
     async (opts?: { forceHistory?: boolean; deep?: boolean }) => {
       if (!selectedItemId) return;
+      const reqId = ++loadReqIdRef.current;
       if (opts?.deep) setDeepLoading(true);
       else setLoading(true);
       setError(null);
@@ -215,6 +258,7 @@ export const MarketPage: React.FC<MarketPageProps> = ({
           cluster: clusterEnabled,
           plotWidth,
         });
+        if (reqId !== loadReqIdRef.current) return;
         setData(res);
         setLastUpdated(
           new Date().toLocaleTimeString("ru-RU", {
@@ -224,10 +268,13 @@ export const MarketPage: React.FC<MarketPageProps> = ({
           })
         );
       } catch (err) {
+        if (reqId !== loadReqIdRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
-        setDeepLoading(false);
+        if (reqId === loadReqIdRef.current) {
+          setLoading(false);
+          setDeepLoading(false);
+        }
       }
     },
     [selectedItemId, timeframe, hideOutliers, clusterEnabled]

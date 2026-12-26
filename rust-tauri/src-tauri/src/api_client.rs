@@ -290,21 +290,32 @@ impl AdaptiveRateLimiter {
             }
 
             let prev_rem = s.last_remaining;
-            if remaining.is_some() {
-                s.last_remaining = remaining;
+            if let Some(cur) = remaining {
+                if reset_ms.is_some() && !window_reset {
+                    // Within the same reset window, responses may arrive out of order across workers:
+                    // keep the monotonic minimum instead of letting an older higher count reset cooldown.
+                    s.last_remaining = Some(match prev_rem {
+                        Some(p) => p.min(cur),
+                        None => cur,
+                    });
+                } else {
+                    s.last_remaining = Some(cur);
+                }
             }
             if limit.is_some() {
                 s.last_limit = limit;
             }
 
-            if let (Some(prev), Some(cur)) = (prev_rem, remaining) {
-                if cur > prev + 20 {
-                    window_reset = true;
-                    s.header_cap_rps = None;
-                    s.cooldown_until = None;
-                    s.window_first_rem = None;
-                    s.window_min_rem = None;
-                    s.window_resp_count = 0;
+            if reset_ms.is_none() {
+                if let (Some(prev), Some(cur)) = (prev_rem, remaining) {
+                    if cur > prev + 20 {
+                        window_reset = true;
+                        s.header_cap_rps = None;
+                        s.cooldown_until = None;
+                        s.window_first_rem = None;
+                        s.window_min_rem = None;
+                        s.window_resp_count = 0;
+                    }
                 }
             }
 
@@ -437,9 +448,41 @@ struct AuthState {
     token_expires_at: f64,
 }
 
+#[derive(Clone)]
+enum InflightOutcome {
+    Ready(Result<Value, AppError>),
+    Retry,
+}
+
 struct InflightSlot {
     notify: Notify,
-    result: Mutex<Option<Result<Value, AppError>>>,
+    result: Mutex<Option<InflightOutcome>>,
+}
+
+struct InflightLeaderGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, Arc<InflightSlot>>>,
+    key: String,
+    slot: Arc<InflightSlot>,
+    completed: bool,
+}
+
+impl<'a> InflightLeaderGuard<'a> {
+    fn finish(mut self, outcome: InflightOutcome) {
+        self.completed = true;
+        *self.slot.result.lock() = Some(outcome);
+        self.inflight.lock().remove(&self.key);
+        self.slot.notify.notify_waiters();
+    }
+}
+
+impl Drop for InflightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            *self.slot.result.lock() = Some(InflightOutcome::Retry);
+            self.inflight.lock().remove(&self.key);
+            self.slot.notify.notify_waiters();
+        }
+    }
 }
 
 struct ClockState {
@@ -456,6 +499,7 @@ pub struct TestConnectionResult {
 pub struct StalzoneApiClient {
     http: reqwest::Client,
     auth: Mutex<AuthState>,
+    oauth_refresh_lock: tokio::sync::Mutex<()>,
     pub limiter: AdaptiveRateLimiter,
     inflight: Mutex<HashMap<String, Arc<InflightSlot>>>,
     coalesced_requests: AtomicU64,
@@ -493,6 +537,7 @@ impl StalzoneApiClient {
                 cached_token: String::new(),
                 token_expires_at: 0.0,
             }),
+            oauth_refresh_lock: tokio::sync::Mutex::new(()),
             limiter: AdaptiveRateLimiter::new(preset.initial_rps, preset.max_rps, 1.0, preset.burst),
             inflight: Mutex::new(HashMap::new()),
             coalesced_requests: AtomicU64::new(0),
@@ -502,6 +547,10 @@ impl StalzoneApiClient {
             }),
             recent_404: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub fn mode(&self) -> String {
@@ -552,7 +601,23 @@ impl StalzoneApiClient {
     }
 
     async fn get_token(&self) -> Result<(String, String), AppError> {
-        let (mode, cid, sec, manual) = {
+        {
+            let a = self.auth.lock();
+            if a.mode == "demo" {
+                return Ok((DEMO_APP_TOKEN.to_string(), "demo".to_string()));
+            }
+            if !a.manual_bearer.is_empty() {
+                return Ok((a.manual_bearer.clone(), a.mode.clone()));
+            }
+            let now = unix_now_sec();
+            if !a.cached_token.is_empty() && now < a.token_expires_at {
+                return Ok((a.cached_token.clone(), a.mode.clone()));
+            }
+        }
+
+        // Serialize OAuth refreshes so 28 concurrent workers don't stampede exbo.net/oauth/token.
+        let _refresh_guard = self.oauth_refresh_lock.lock().await;
+        let (mode, cid, sec) = {
             let a = self.auth.lock();
             if a.mode == "demo" {
                 return Ok((DEMO_APP_TOKEN.to_string(), "demo".to_string()));
@@ -570,17 +635,8 @@ impl StalzoneApiClient {
                         .to_string(),
                 ));
             }
-            (
-                a.mode.clone(),
-                a.client_id.clone(),
-                a.client_secret.clone(),
-                a.manual_bearer.clone(),
-            )
+            (a.mode.clone(), a.client_id.clone(), a.client_secret.clone())
         };
-
-        if !manual.is_empty() {
-            return Ok((manual, mode));
-        }
 
         let resp = self
             .http
@@ -649,78 +705,97 @@ impl StalzoneApiClient {
         mark_404: bool,
         expect_dict: bool,
     ) -> Result<Value, AppError> {
-        let mut dedup_key: Option<String> = None;
-        let mut my_slot: Option<Arc<InflightSlot>> = None;
+        loop {
+            let mut leader_guard: Option<InflightLeaderGuard<'_>> = None;
 
-        if dedup {
-            let mut sorted = params.to_vec();
-            sorted.sort();
-            let sig = sorted
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&");
-            let key = format!("{}:{path}?{sig}", self.mode());
+            if dedup {
+                let mut sorted = params.to_vec();
+                sorted.sort();
+                let sig = sorted
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                let key = format!("{}:{path}?{sig}", self.mode());
 
-            let existing = {
-                let mut map = self.inflight.lock();
-                if let Some(slot) = map.get(&key) {
-                    Some(slot.clone())
-                } else {
-                    let slot = Arc::new(InflightSlot {
-                        notify: Notify::new(),
-                        result: Mutex::new(None),
-                    });
-                    map.insert(key.clone(), slot.clone());
-                    dedup_key = Some(key);
-                    my_slot = Some(slot);
-                    None
-                }
-            };
-
-            if let Some(slot) = existing {
-                loop {
-                    let maybe_res = slot.result.lock().clone();
-                    if let Some(res) = maybe_res {
-                        self.coalesced_requests.fetch_add(1, Ordering::Relaxed);
-                        return res;
-                    }
-                    if let Some(tok) = cancel {
-                        tokio::select! {
-                            _ = tok.cancelled() => return Ok(Value::Object(Default::default())),
-                            _ = slot.notify.notified() => {}
-                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                        }
+                let existing = {
+                    let mut map = self.inflight.lock();
+                    if let Some(slot) = map.get(&key) {
+                        Some(slot.clone())
                     } else {
-                        tokio::select! {
-                            _ = slot.notify.notified() => {}
-                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        let slot = Arc::new(InflightSlot {
+                            notify: Notify::new(),
+                            result: Mutex::new(None),
+                        });
+                        map.insert(key.clone(), slot.clone());
+                        leader_guard = Some(InflightLeaderGuard {
+                            inflight: &self.inflight,
+                            key,
+                            slot,
+                            completed: false,
+                        });
+                        None
+                    }
+                };
+
+                if let Some(slot) = existing {
+                    loop {
+                        let maybe_res = slot.result.lock().clone();
+                        if let Some(outcome) = maybe_res {
+                            match outcome {
+                                InflightOutcome::Ready(res) => {
+                                    self.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+                                    return res;
+                                }
+                                InflightOutcome::Retry => {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(tok) = cancel {
+                            tokio::select! {
+                                _ = tok.cancelled() => return Ok(Value::Object(Default::default())),
+                                _ = slot.notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = slot.notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
                         }
                     }
+                    if cancel.map(|t| t.is_cancelled()).unwrap_or(false) {
+                        return Ok(Value::Object(Default::default()));
+                    }
+                    continue;
                 }
             }
-        }
 
-        let res = self
-            .execute_request_json(
-                path,
-                params,
-                cancel,
-                timeout,
-                raise_on_404,
-                not_found_msg,
-                check_private_403,
-                mark_404,
-                expect_dict,
-            )
-            .await;
+            let res = self
+                .execute_request_json(
+                    path,
+                    params,
+                    cancel,
+                    timeout,
+                    raise_on_404,
+                    not_found_msg,
+                    check_private_403,
+                    mark_404,
+                    expect_dict,
+                )
+                .await;
 
-        if let (Some(key), Some(slot)) = (dedup_key, my_slot) {
-            *slot.result.lock() = Some(res.clone());
-            self.inflight.lock().remove(&key);
-            slot.notify.notify_waiters();
+            let was_cancelled = cancel.map(|t| t.is_cancelled()).unwrap_or(false);
+            if let Some(guard) = leader_guard {
+                if was_cancelled {
+                    guard.finish(InflightOutcome::Retry);
+                } else {
+                    guard.finish(InflightOutcome::Ready(res.clone()));
+                }
+            }
+            return res;
         }
-        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -841,13 +916,15 @@ impl StalzoneApiClient {
                     ));
                 }
 
-                let can_retry = {
+                let can_retry = if status == 401 {
                     let mut a = self.auth.lock();
                     if a.cached_token == token {
                         a.cached_token.clear();
                         a.token_expires_at = 0.0;
                     }
                     attempt == 0 && a.mode == "prod" && a.manual_bearer.is_empty()
+                } else {
+                    false
                 };
                 if can_retry {
                     continue;

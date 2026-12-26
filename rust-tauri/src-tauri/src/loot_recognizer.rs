@@ -367,6 +367,7 @@ pub fn dilate_3x3_48(mask: &[bool; PATCH_PIXELS]) -> [bool; PATCH_PIXELS] {
 }
 
 /// Shift a `48×48` BGR patch and binary mask by `(dx, dy)` pixels with constant fill.
+#[allow(dead_code)]
 fn shift_patch_48(
     bgr: &[u8; PATCH_RGB_LEN],
     mask: &[u8; PATCH_PIXELS],
@@ -1026,11 +1027,7 @@ impl LootIconIndex {
 
         if !force_rebuild {
             if !valid_stems.is_empty() {
-                let disk_idx = if index_path.is_file() {
-                    Self::load_npz(index_path, Some(catalog), Some(&valid_stems)).ok()
-                } else {
-                    None
-                };
+                // Check bundled count BEFORE loading disk_idx so we never double-load NPZ files.
                 if let Some(ref bp) = bundled_buf {
                     if bp.is_file() && Self::count_npz_items(bp, Some(catalog)) > valid_stems.len()
                     {
@@ -1041,8 +1038,10 @@ impl LootIconIndex {
                         }
                     }
                 }
-                if let Some(idx) = disk_idx {
-                    return idx;
+                if index_path.is_file() {
+                    if let Ok(idx) = Self::load_npz(index_path, Some(catalog), Some(&valid_stems)) {
+                        return idx;
+                    }
                 }
             } else {
                 if index_path.is_file() {
@@ -1468,12 +1467,12 @@ impl LootIconIndex {
             }
         };
 
-        // Stage 1: unshifted score across top_n candidates
-        let score_s1 = |&(idx, _): &(usize, f32)| -> (usize, f32) {
+        // Stage 1: unshifted score across top_n candidates, keeping precomputed Sobel/Lab for Stage 2.
+        let score_s1 = |&(idx, _): &(usize, f32)| -> (usize, f32, Vec<f32>, Box<[[f32; 3]; PATCH_PIXELS]>) {
             let t_bgr = &self.raw_comps[idx];
             let full_m = &self.masks[idx];
             let tg = sobel_3x3_mag(&bgr_to_gray_f32(t_bgr), PATCH_SIZE, PATCH_SIZE);
-            let tl = bgr_48_to_lab(t_bgr);
+            let tl = Box::new(bgr_48_to_lab(t_bgr));
             let mut s = score_pair(&q_res, &q_gm, &q_lab, t_bgr, &tg, &tl, full_m);
             if let Some((qc, ref qcg, ref qcl)) = q_crop_data {
                 let s_crop = score_pair(qc, qcg, qcl, t_bgr, &tg, &tl, full_m);
@@ -1481,9 +1480,9 @@ impl LootIconIndex {
                     s = s_crop;
                 }
             }
-            (idx, s)
+            (idx, s, tg, tl)
         };
-        let mut stage1: Vec<(usize, f32)> = if parallel_inner {
+        let mut stage1: Vec<(usize, f32, Vec<f32>, Box<[[f32; 3]; PATCH_PIXELS]>)> = if parallel_inner {
             coarse.par_iter().map(score_s1).collect()
         } else {
             coarse.iter().map(score_s1).collect()
@@ -1492,23 +1491,50 @@ impl LootIconIndex {
         stage1.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         let refine_count = 10.min(stage1.len());
 
-        // Stage 2: 3×3 shift neighborhood on top candidates
-        let score_s2 = |(rank, (idx, mut best_s)): (usize, (usize, f32))| -> (String, f64, [u8; PATCH_PIXELS]) {
+        // Precompute shifted query arrays once (8 shifts) instead of running Sobel+Lab 80× on templates!
+        let mut shifted_queries: Vec<([u8; PATCH_RGB_LEN], Vec<f32>, Box<[[f32; 3]; PATCH_PIXELS]>)> =
+            Vec::with_capacity(8);
+        for &dx in &[-2i32, 0, 2] {
+            for &dy in &[-2i32, 0, 2] {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let mut sq_bgr = [0u8; PATCH_RGB_LEN];
+                let mut sq_gm = vec![0.0f32; PATCH_PIXELS];
+                let mut sq_lab = Box::new([[0.0f32; 3]; PATCH_PIXELS]);
+                for y in 0..PATCH_SIZE {
+                    let sy = y as i32 - dy;
+                    if !(0..PATCH_SIZE as i32).contains(&sy) {
+                        continue;
+                    }
+                    let syu = sy as usize;
+                    for x in 0..PATCH_SIZE {
+                        let sx = x as i32 - dx;
+                        if !(0..PATCH_SIZE as i32).contains(&sx) {
+                            continue;
+                        }
+                        let src = syu * PATCH_SIZE + sx as usize;
+                        let dst = y * PATCH_SIZE + x;
+                        sq_bgr[dst * 3] = q_res[src * 3];
+                        sq_bgr[dst * 3 + 1] = q_res[src * 3 + 1];
+                        sq_bgr[dst * 3 + 2] = q_res[src * 3 + 2];
+                        sq_gm[dst] = q_gm[src];
+                        sq_lab[dst] = q_lab[src];
+                    }
+                }
+                shifted_queries.push((sq_bgr, sq_gm, sq_lab));
+            }
+        }
+
+        // Stage 2: 3×3 shift neighborhood on top candidates reusing precomputed template Sobel & Lab
+        let score_s2 = |(rank, (idx, mut best_s, tg, tl)): (usize, (usize, f32, Vec<f32>, Box<[[f32; 3]; PATCH_PIXELS]>))| -> (String, f64, [u8; PATCH_PIXELS]) {
             let t_bgr = &self.raw_comps[idx];
             let full_m = &self.masks[idx];
             if rank < refine_count {
-                for &dx in &[-2i32, 0, 2] {
-                    for &dy in &[-2i32, 0, 2] {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let (tb, sm) = shift_patch_48(t_bgr, full_m, dx, dy);
-                        let tg = sobel_3x3_mag(&bgr_to_gray_f32(&tb), PATCH_SIZE, PATCH_SIZE);
-                        let tl = bgr_48_to_lab(&tb);
-                        let s = score_pair(&q_res, &q_gm, &q_lab, &tb, &tg, &tl, &sm);
-                        if s > best_s {
-                            best_s = s;
-                        }
+                for (sq_bgr, sq_gm, sq_lab) in &shifted_queries {
+                    let s = score_pair(sq_bgr, sq_gm, sq_lab, t_bgr, &tg, &tl, full_m);
+                    if s > best_s {
+                        best_s = s;
                     }
                 }
             }

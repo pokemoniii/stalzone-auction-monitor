@@ -54,8 +54,10 @@ STAT_META: dict[str, StatMeta] = {
     "regeneration_bonus": StatMeta("regeneration_bonus", "Регенерация здоровья", "%", "survivability"),
     "heal_efficiency": StatMeta("heal_efficiency", "Эффективность лечения", "%", "survivability"),
     "periodic_healing": StatMeta("periodic_healing", "Периодическое лечение", "%", "survivability"),
+    "artefakt_heal": StatMeta("artefakt_heal", "Периодическое лечение", "%", "survivability"),
     "stopping_protection": StatMeta("stopping_protection", "Стойкость", "%", "protections"),
     "bleeding_protection": StatMeta("bleeding_protection", "Защита от кровотечения", "%", "protections"),
+    "fall_protection": StatMeta("fall_protection", "Защита от падения", "%", "protections", higher_is_better=False),
     "tear_dmg_factor": StatMeta("tear_dmg_factor", "Защита от разрыва", "", "protections"),
     "explosion_dmg_factor": StatMeta("explosion_dmg_factor", "Защита от взрыва", "", "protections"),
     # Mobility
@@ -71,11 +73,14 @@ STAT_META: dict[str, StatMeta] = {
     "psycho_accumulation": StatMeta("psycho_accumulation", "Пси-излучение", "", "infections", is_debuff=True, higher_is_better=False),
     "bleeding_accumulation": StatMeta("bleeding_accumulation", "Кровотечение", "", "infections", is_debuff=True, higher_is_better=False),
     "frost_accumulation": StatMeta("frost_accumulation", "Холод", "", "infections", is_debuff=True, higher_is_better=False),
+    "combustion_accumulation": StatMeta("combustion_accumulation", "Горение", "", "infections", is_debuff=True, higher_is_better=False),
+    "toxic_accumulation": StatMeta("toxic_accumulation", "Отравление", "", "infections", is_debuff=True, higher_is_better=False),
     # Protections
     "radiation_protection": StatMeta("radiation_protection", "Защита от радиации", "", "protections"),
     "biological_protection": StatMeta("biological_protection", "Защита от биозаражения", "", "protections"),
     "thermal_protection": StatMeta("thermal_protection", "Защита от температуры", "", "protections"),
     "psycho_protection": StatMeta("psycho_protection", "Защита от пси-излучения", "", "protections"),
+    "frost_protection": StatMeta("frost_protection", "Защита от холода", "", "protections"),
     "electra_dmg_factor": StatMeta("electra_dmg_factor", "Электрозащита", "", "protections"),
     "burn_dmg_factor": StatMeta("burn_dmg_factor", "Защита от огня", "", "protections"),
     "chemical_burn_dmg_factor": StatMeta("chemical_burn_dmg_factor", "Химзащита", "", "protections"),
@@ -83,8 +88,11 @@ STAT_META: dict[str, StatMeta] = {
     "reaction_to_chemical_burn": StatMeta("reaction_to_chemical_burn", "Реакция на хим. ожог", "%", "other"),
     "reaction_to_burn": StatMeta("reaction_to_burn", "Реакция на ожог", "%", "other"),
     "reaction_to_electra": StatMeta("reaction_to_electra", "Реакция на электру", "%", "other"),
+    "reaction_to_electroshock": StatMeta("reaction_to_electroshock", "Реакция на электру", "%", "other"),
     "reaction_to_tear": StatMeta("reaction_to_tear", "Реакция на разрыв", "%", "other"),
     "recoil_modifier": StatMeta("recoil_modifier", "Стабилизация / отдача", "%", "other", higher_is_better=False),
+    "recoil_bonus": StatMeta("recoil_bonus", "Отдача", "%", "other", higher_is_better=False),
+    "wiggle_bonus": StatMeta("wiggle_bonus", "Покачивание", "%", "other", higher_is_better=False),
     "toxicity": StatMeta("toxicity", "Отравление", "", "other", is_debuff=True, higher_is_better=False),
 }
 
@@ -721,6 +729,7 @@ def fetch_build_artifact_prices(
     total_buyout = 0
     priced_count = 0
     missing_slots: list[int] = []
+    consumed_by_tier: dict[tuple[str, int, int], int] = {}
 
     for idx, slot in active_slots:
         target_tier = (int(slot.quality), int(slot.upgrade))
@@ -750,8 +759,18 @@ def fetch_build_artifact_prices(
             if tier[0] == target_tier[0]:
                 same_qlt_prices.append(unit_price)
 
-        min_buyout = min(exact_prices) if exact_prices else None
-        fallback_min = min(same_qlt_prices) if (not exact_prices and same_qlt_prices) else None
+        exact_prices.sort()
+        same_qlt_prices.sort()
+        tier_use_key = (slot.item_id, target_tier[0], target_tier[1])
+        occ = consumed_by_tier.get(tier_use_key, 0)
+        consumed_by_tier[tier_use_key] = occ + 1
+
+        min_buyout = exact_prices[occ] if occ < len(exact_prices) else None
+        fallback_min = (
+            (same_qlt_prices[occ] if occ < len(same_qlt_prices) else same_qlt_prices[0])
+            if (min_buyout is None and same_qlt_prices)
+            else None
+        )
 
         if min_buyout is not None:
             total_buyout += min_buyout

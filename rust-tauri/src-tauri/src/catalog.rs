@@ -616,72 +616,107 @@ impl ItemCatalog {
         }
     }
 
-    pub fn load(
+    pub fn load_local_only(
+        cache_path: &Path,
+        excluded_ids: Option<HashSet<String>>,
+    ) -> Result<Self, AppError> {
+        let mut raw_entries: Option<Vec<Value>> = None;
+        if cache_path.exists() {
+            raw_entries = fs::read_to_string(cache_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                .filter(|v| !v.is_empty());
+        }
+        if raw_entries.is_none() {
+            if let Some(bundled) = resolve_local_asset_path("assets/loot_bundle/listing_ru.json") {
+                if let Ok(text) = fs::read_to_string(bundled) {
+                    raw_entries = serde_json::from_str::<Vec<Value>>(&text)
+                        .ok()
+                        .filter(|v| !v.is_empty());
+                }
+            }
+        }
+        let mut parsed = parse_listing_entries(&raw_entries.unwrap_or_default());
+        let mut existing: HashSet<String> = parsed.iter().map(|i| i.item_id.clone()).collect();
+        for extra in builtin_extra_items() {
+            if !existing.contains(&extra.item_id) && !is_known_non_auction(&extra.item_id) {
+                existing.insert(extra.item_id.clone());
+                parsed.push(extra);
+            }
+        }
+        Ok(Self::new(parsed, excluded_ids))
+    }
+
+    pub fn is_cache_fresh(cache_path: &Path, max_age_sec: u64) -> bool {
+        if !cache_path.exists() {
+            return false;
+        }
+        fs::metadata(cache_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .map(|age| age < Duration::from_secs(max_age_sec))
+            .unwrap_or(false)
+    }
+
+    pub async fn load_async(
         cache_path: &Path,
         force_refresh: bool,
         max_age_sec: u64,
         excluded_ids: Option<HashSet<String>>,
+        client: &reqwest::Client,
     ) -> Result<Self, AppError> {
         let mut raw_entries: Option<Vec<Value>> = None;
 
-        if !force_refresh && cache_path.exists() {
-            if let Ok(meta) = fs::metadata(cache_path) {
-                let fresh = meta
-                    .modified()
+        if !force_refresh && Self::is_cache_fresh(cache_path, max_age_sec) {
+            let p = cache_path.to_path_buf();
+            raw_entries = tokio::task::spawn_blocking(move || {
+                fs::read_to_string(&p)
                     .ok()
-                    .and_then(|m| SystemTime::now().duration_since(m).ok())
-                    .map(|age| age < Duration::from_secs(max_age_sec))
-                    .unwrap_or(false);
-                if fresh {
-                    raw_entries = fs::read_to_string(cache_path)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok());
-                }
-            }
+                    .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                    .filter(|v| !v.is_empty())
+            })
+            .await
+            .ok()
+            .flatten();
         }
 
         if raw_entries.is_none() {
             let mut last_err = String::new();
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()
-                .ok();
-            if let Some(cli) = client {
-                for url in LISTING_URLS {
-                    match cli.get(*url).send() {
-                        Ok(resp) if resp.status().is_success() => {
-                            if let Ok(entries) = resp.json::<Vec<Value>>() {
-                                let _ = atomic_write_json(cache_path, &entries, false);
+            for url in LISTING_URLS {
+                match client.get(*url).timeout(Duration::from_secs(15)).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(entries) = resp.json::<Vec<Value>>().await {
+                            let test_parsed = parse_listing_entries(&entries);
+                            if !test_parsed.is_empty() {
+                                let cp = cache_path.to_path_buf();
+                                let entries_for_save = entries.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = atomic_write_json(&cp, &entries_for_save, false);
+                                })
+                                .await;
                                 raw_entries = Some(entries);
                                 break;
                             }
                         }
-                        Ok(resp) => {
-                            last_err = format!("HTTP {}", resp.status());
-                        }
-                        Err(err) => {
-                            last_err = err.to_string();
-                        }
+                    }
+                    Ok(resp) => {
+                        last_err = format!("HTTP {}", resp.status());
+                    }
+                    Err(err) => {
+                        last_err = err.to_string();
                     }
                 }
             }
 
-            if raw_entries.is_none() && cache_path.exists() {
-                raw_entries = fs::read_to_string(cache_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok());
-            }
-
             if raw_entries.is_none() {
-                if let Some(bundled) = resolve_local_asset_path("assets/loot_bundle/listing_ru.json")
-                {
-                    let text = fs::read_to_string(bundled)?;
-                    raw_entries = Some(serde_json::from_str::<Vec<Value>>(&text)?);
-                } else {
-                    return Err(AppError::Api(format!(
-                        "Не удалось скачать каталог предметов: {last_err}"
-                    )));
+                let fallback = Self::load_local_only(cache_path, excluded_ids.clone())?;
+                if !fallback.is_empty() {
+                    return Ok(fallback);
                 }
+                return Err(AppError::Api(format!(
+                    "Не удалось скачать каталог предметов: {last_err}"
+                )));
             }
         }
 
@@ -695,6 +730,15 @@ impl ItemCatalog {
         }
 
         Ok(Self::new(parsed, excluded_ids))
+    }
+
+    pub fn load(
+        cache_path: &Path,
+        _force_refresh: bool,
+        _max_age_sec: u64,
+        excluded_ids: Option<HashSet<String>>,
+    ) -> Result<Self, AppError> {
+        Self::load_local_only(cache_path, excluded_ids)
     }
 
     pub fn len(&self) -> usize {

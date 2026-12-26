@@ -68,6 +68,8 @@ pub struct CachedLots {
 pub struct MonitorSnapshotDto {
     pub deals: Vec<DealResult>,
     pub metrics: ScanMetrics,
+    pub scanned: usize,
+    pub total: usize,
     pub is_running: bool,
 }
 
@@ -242,6 +244,8 @@ struct MonitorState {
     first_seen_ts: HashMap<String, f64>,
     hot_ids: HashSet<String>,
     metrics: ScanMetrics,
+    scanned: usize,
+    total: usize,
     lots_cache: HashMap<String, CachedLots>,
     item_lot_sig: HashMap<String, String>,
     item_unchanged_streak: HashMap<String, u32>,
@@ -258,6 +262,8 @@ impl Default for MonitorState {
             first_seen_ts: HashMap::new(),
             hot_ids: HashSet::new(),
             metrics: ScanMetrics::default(),
+            scanned: 0,
+            total: 0,
             lots_cache: HashMap::new(),
             item_lot_sig: HashMap::new(),
             item_unchanged_streak: HashMap::new(),
@@ -274,6 +280,7 @@ pub struct AuctionMonitor {
     live_config: RwLock<MonitorConfig>,
     state: Mutex<MonitorState>,
     running: AtomicBool,
+    run_gen: std::sync::atomic::AtomicU64,
     cancel_token: Mutex<Option<CancellationToken>>,
     on_event: Mutex<Option<MonitorEventCallback>>,
 }
@@ -292,6 +299,7 @@ impl AuctionMonitor {
             live_config: RwLock::new(initial_config),
             state: Mutex::new(MonitorState::default()),
             running: AtomicBool::new(false),
+            run_gen: std::sync::atomic::AtomicU64::new(0),
             cancel_token: Mutex::new(None),
             on_event: Mutex::new(None),
         }
@@ -327,6 +335,8 @@ impl AuctionMonitor {
         MonitorSnapshotDto {
             deals: st.deals.clone(),
             metrics: st.metrics.clone(),
+            scanned: st.scanned,
+            total: st.total,
             is_running: self.is_running(),
         }
     }
@@ -360,19 +370,34 @@ impl AuctionMonitor {
     }
 
     pub fn start(self: &Arc<Self>) {
-        if self.running.swap(true, Ordering::AcqRel) {
+        // Allow immediate restart even if a previous stop() is still winding down.
+        let already_active = {
+            let guard = self.cancel_token.lock();
+            self.running.load(Ordering::Acquire)
+                && guard.as_ref().map(|t| !t.is_cancelled()).unwrap_or(false)
+        };
+        if already_active {
             return;
         }
+        let my_gen = self.run_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.running.store(true, Ordering::Release);
         let token = CancellationToken::new();
-        *self.cancel_token.lock() = Some(token.clone());
+        if let Some(prev) = self.cancel_token.lock().replace(token.clone()) {
+            prev.cancel();
+        }
         let me = self.clone();
 
         let fut = async move {
             me.run_loop(token).await;
-            me.running.store(false, Ordering::Release);
-            *me.cancel_token.lock() = None;
-            me.cache.save_if_dirty();
-            me.emit(MonitorEvent::Stopped {});
+            let is_current = me.run_gen.load(Ordering::Acquire) == my_gen;
+            if is_current {
+                me.running.store(false, Ordering::Release);
+                *me.cancel_token.lock() = None;
+            }
+            me.cache.save_if_dirty_async().await;
+            if is_current {
+                me.emit(MonitorEvent::Stopped {});
+            }
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(fut);
@@ -488,7 +513,29 @@ impl AuctionMonitor {
                 if res.skipped_filter {
                     skipped_filter += 1;
                 }
-                if !res.deals.is_empty() {
+                if let Some(ref scanned_iid) = res.scanned_item_id {
+                    let now = unix_now_sec();
+                    let new_keys: HashSet<String> =
+                        res.deals.iter().map(|d| d.lot_key.clone()).collect();
+                    let mut st = self.state.lock();
+                    let before_len = st.deals_map.len();
+                    st.deals_map.retain(|k, d| &d.item_id != scanned_iid || new_keys.contains(k));
+                    if st.deals_map.len() != before_len {
+                        deals_dirty = true;
+                    }
+                    if !res.deals.is_empty() {
+                        for mut d in res.deals {
+                            st.hot_ids.insert(d.item_id.clone());
+                            let ts = *st.first_seen_ts.entry(d.lot_key.clone()).or_insert(now);
+                            d.first_seen_ts = ts;
+                            if st.seen_lot_keys.insert(d.lot_key.clone()) {
+                                new_deals_count += 1;
+                            }
+                            st.deals_map.insert(d.lot_key.clone(), d);
+                        }
+                        deals_dirty = true;
+                    }
+                } else if !res.deals.is_empty() {
                     let now = unix_now_sec();
                     let mut st = self.state.lock();
                     for mut d in res.deals {
@@ -532,7 +579,9 @@ impl AuctionMonitor {
                     {
                         let mut st = self.state.lock();
                         st.metrics = metrics.clone();
-                        if deals_dirty && !st.deals_map.is_empty() {
+                        st.scanned = scanned;
+                        st.total = total;
+                        if deals_dirty {
                             let mut sorted: Vec<DealResult> =
                                 st.deals_map.values().cloned().collect();
                             sort_deals_newest_first(&mut sorted);
@@ -587,7 +636,7 @@ impl AuctionMonitor {
                 });
             }
 
-            self.cache.save_if_dirty();
+            self.cache.save_if_dirty_async().await;
             let delay = Duration::from_secs(cfg.cycle_delay_sec.clamp(1, 3600) as u64);
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -666,11 +715,15 @@ impl AuctionMonitor {
                 self.cache
                     .mark_dead(&item.item_id, "no_lots", &cfg.mode, &cfg.region);
             }
+            res.scanned_item_id = Some(item.item_id.clone());
             res.skipped_dead = true;
             return res;
         }
 
-        self.cache.mark_tradable(&cfg.region, &item.item_id);
+        res.scanned_item_id = Some(item.item_id.clone());
+        if cfg.mode == "prod" {
+            self.cache.mark_tradable(&cfg.region, &item.item_id);
+        }
         self.set_cached_lots(&cfg.mode, &cfg.region, &item.item_id, total_lots, lots.clone());
 
         // Track lot signature stagnation
@@ -684,7 +737,8 @@ impl AuctionMonitor {
             let mut st = self.state.lock();
             if st.item_lot_sig.get(&item.item_id) == Some(&sig) {
                 let s = st.item_unchanged_streak.entry(item.item_id.clone()).or_insert(0);
-                *s = (*s + 1).min(20);
+                // Keep alternating parity above threshold so cold-skip continues indefinitely.
+                *s = if *s >= 20 { 5 } else { *s + 1 };
             } else {
                 st.item_lot_sig.insert(item.item_id.clone(), sig);
                 st.item_unchanged_streak.insert(item.item_id.clone(), 0);
@@ -1000,6 +1054,7 @@ impl AuctionMonitor {
 
 #[derive(Default)]
 struct OneItemScanResult {
+    scanned_item_id: Option<String>,
     deals: Vec<DealResult>,
     used_cache: bool,
     skipped_dead: bool,

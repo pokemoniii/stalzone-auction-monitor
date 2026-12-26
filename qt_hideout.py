@@ -738,8 +738,12 @@ class QtHideoutCraftPage(QWidget):
 
     def set_active(self, active: bool) -> None:
         self._is_active = active
-        if active and self._watch_btn.isChecked() and not self._watch_timer.isActive():
-            self._watch_timer.start(self.prefs.watch_interval_sec * 1000)
+        if active:
+            if self._watch_btn.isChecked() and not self._watch_timer.isActive():
+                self._watch_timer.start(self.prefs.watch_interval_sec * 1000)
+        else:
+            if self._watch_timer.isActive():
+                self._watch_timer.stop()
 
     def on_context_changed(self) -> None:
         """Called when region, mode, or commission_pct changes in main settings."""
@@ -753,10 +757,10 @@ class QtHideoutCraftPage(QWidget):
 
     def shutdown(self) -> None:
         self._watch_timer.stop()
+        self._search_debounce.stop()
+        self._icon_refresh_timer.stop()
         if self._stop_event is not None:
             self._stop_event.set()
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=1.5)
 
     # ── Filtering & Rendering ────────────────────────────────────────────────────
 
@@ -806,6 +810,8 @@ class QtHideoutCraftPage(QWidget):
 
     def _on_icon_ready(self, item_id: str) -> None:
         self._icon_cache.pop(item_id, None)
+        if not self._is_active:
+            return
         self._pending_icon_ids.add(item_id)
         if not self._icon_refresh_timer.isActive():
             self._icon_refresh_timer.start()

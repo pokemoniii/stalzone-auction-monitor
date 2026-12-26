@@ -255,8 +255,10 @@ export const LootPage: React.FC<LootPageProps> = ({
     refreshLootState();
     if (!isTauriEnv()) return;
 
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     onLootIconProgress((payload) => {
+      if (cancelled) return;
       setIconProgress(payload);
       if (payload.total > 0 && payload.done >= payload.total) {
         setDownloadingIcons(false);
@@ -264,11 +266,13 @@ export const LootPage: React.FC<LootPageProps> = ({
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
 
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [refreshLootState]);
@@ -525,7 +529,18 @@ export const LootPage: React.FC<LootPageProps> = ({
 
   const handleQuantityChange = (uid: string, qty: number) => {
     const safeQty = Math.max(1, Math.min(9999, Math.round(qty || 1)));
-    const next = entries.map((e) => (e.uid === uid ? { ...e, quantity: safeQty } : e));
+    const next = entries.map((e) => {
+      if (e.uid !== uid) return e;
+      const unit =
+        e.chosen_unit != null
+          ? e.chosen_unit
+          : Math.max(e.auction_net_unit ?? e.auction_unit ?? 0, e.vendor_unit ?? 0);
+      return {
+        ...e,
+        quantity: safeQty,
+        chosen_total: unit > 0 ? unit * safeQty : null,
+      };
+    });
     setEntries(next);
     setSummary(computeLocalSummary(next));
   };

@@ -1333,6 +1333,12 @@ class QtLootCalculatorPage(QWidget):
         img_copy = self._current_image.copy()
         roi = self._current_roi
         cfg = self.config.snapshot()
+        # Build Qt Segoe UI/Arial digit OCR templates on the GUI thread before spawning worker.
+        if cfg.loot_engine != "vision" and HAS_CV2:
+            try:
+                warm_digit_templates()
+            except Exception:
+                pass
         self._set_busy("recog", True)
 
         def _worker() -> None:

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { memo, useEffect, useState } from "react";
 import { itemIconUrl } from "../api";
 
 export interface ItemIconProps {
@@ -10,11 +10,25 @@ export interface ItemIconProps {
   title?: string;
 }
 
+const FAILED_ICON_TTL_MS = 5 * 60 * 1000;
+const failedIconIds = new Map<string, number>();
+
+function isIconRecentlyFailed(id: string | null | undefined): boolean {
+  if (!id) return false;
+  const ts = failedIconIds.get(id);
+  if (ts == null) return false;
+  if (Date.now() - ts > FAILED_ICON_TTL_MS) {
+    failedIconIds.delete(id);
+    return false;
+  }
+  return true;
+}
+
 /**
  * Renders an item icon served by the Rust `stalzone-icon://localhost/{itemId}.png`
  * custom URI protocol, falling back cleanly to a minimal crystal/hex SVG.
  */
-export const ItemIcon: React.FC<ItemIconProps> = ({
+export const ItemIcon: React.FC<ItemIconProps> = memo(({
   itemId,
   alt = "",
   size = 32,
@@ -22,10 +36,10 @@ export const ItemIcon: React.FC<ItemIconProps> = ({
   rarityColor,
   title,
 }) => {
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState(() => isIconRecentlyFailed(itemId));
 
   useEffect(() => {
-    setFailed(false);
+    setFailed(isIconRecentlyFailed(itemId));
   }, [itemId]);
 
   const accent = rarityColor || "#74809b";
@@ -90,7 +104,13 @@ export const ItemIcon: React.FC<ItemIconProps> = ({
       height={size}
       loading="lazy"
       decoding="async"
-      onError={() => setFailed(true)}
+      onError={() => {
+        if (itemId) {
+          if (failedIconIds.size > 2000) failedIconIds.clear();
+          failedIconIds.set(itemId, Date.now());
+        }
+        setFailed(true);
+      }}
       className={className}
       style={{
         width: size,
@@ -104,6 +124,6 @@ export const ItemIcon: React.FC<ItemIconProps> = ({
       }}
     />
   );
-};
+});
 
 export default ItemIcon;

@@ -59,7 +59,7 @@ const QUALITY_META: {
 }[] = [
   { value: 0, label: "Обычный", short: "Обычн.", color: "#9ca3af", minPct: 85, maxPct: 100, btnBg: "#374151", btnBorder: "#6b7280" },
   { value: 1, label: "Необычный", short: "Необ.", color: "#4ade80", minPct: 100, maxPct: 115, btnBg: "#166534", btnBorder: "#22c55e" },
-  { value: 2, label: "Особый", short: "Особый", color: "#fb923c", minPct: 115, maxPct: 130, btnBg: "#c26227", btnBorder: "#e07a38" },
+  { value: 2, label: "Особый", short: "Особый", color: "#5b9bff", minPct: 115, maxPct: 130, btnBg: "#1e3a8a", btnBorder: "#5b9bff" },
   { value: 3, label: "Редкий", short: "Редк.", color: "#c084fc", minPct: 130, maxPct: 145, btnBg: "#6b21a8", btnBorder: "#a855f7" },
   { value: 4, label: "Исключительный", short: "Искл.", color: "#f87171", minPct: 145, maxPct: 160, btnBg: "#991b1b", btnBorder: "#ef4444" },
   { value: 5, label: "Легендарный", short: "Лег.", color: "#facc15", minPct: 160, maxPct: 175, btnBg: "#854d0e", btnBorder: "#eab308" },
@@ -374,13 +374,18 @@ export const BuildsPage: React.FC<BuildsPageProps> = () => {
   }, [showNotice]);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
-    onBuildsCatalogProgress((payload) => setSyncProgress(payload))
+    onBuildsCatalogProgress((payload) => {
+      if (!cancelled) setSyncProgress(payload);
+    })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, []);
@@ -407,15 +412,23 @@ export const BuildsPage: React.FC<BuildsPageProps> = () => {
     [showNotice]
   );
 
+  const calcReqIdRef = useRef(0);
+  const priceReqIdRef = useRef(0);
+  const activeBuildIdRef = useRef(activeBuildId);
+  activeBuildIdRef.current = activeBuildId;
+
   const runCalc = useCallback((b: BuildConfig | null, immediate = false) => {
     if (!b) {
       setCalcResponse(null);
       return;
     }
     if (calcTimerRef.current) window.clearTimeout(calcTimerRef.current);
+    const reqId = ++calcReqIdRef.current;
     const exec = () => {
       calculateBuild(b, null)
-        .then((res) => setCalcResponse(res))
+        .then((res) => {
+          if (reqId === calcReqIdRef.current) setCalcResponse(res);
+        })
         .catch(() => {});
     };
     if (immediate) exec();
@@ -481,18 +494,25 @@ export const BuildsPage: React.FC<BuildsPageProps> = () => {
     }
   };
 
-  // Fetch prices
+  // Fetch prices (guarded against switching builds mid-fetch)
   const handleFetchPrices = async () => {
     if (!activeBuild) return;
+    const targetBuildId = activeBuild.id;
+    const reqId = ++priceReqIdRef.current;
     setFetchingPrices(true);
     try {
       const res = await fetchBuildPrices(activeBuild);
+      if (reqId !== priceReqIdRef.current || activeBuildIdRef.current !== targetBuildId) {
+        return;
+      }
       setPricesResponse(res);
       showNotice("Стоимость сборки обновлена");
     } catch (err) {
-      showNotice(`Ошибка оценки стоимости: ${String(err)}`, true);
+      if (reqId === priceReqIdRef.current) {
+        showNotice(`Ошибка оценки стоимости: ${String(err)}`, true);
+      }
     } finally {
-      setFetchingPrices(false);
+      if (reqId === priceReqIdRef.current) setFetchingPrices(false);
     }
   };
 

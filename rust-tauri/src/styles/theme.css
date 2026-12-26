@@ -987,3 +987,13 @@
   background-color: var(--blue-bg);
   color: var(--blue-soft);
 }
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}

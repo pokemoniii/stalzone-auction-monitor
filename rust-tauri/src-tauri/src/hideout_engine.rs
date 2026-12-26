@@ -606,6 +606,13 @@ pub fn build_item_snapshot(
     let mut active_units: u64 = 0;
 
     for lt in lots_list {
+        if let Some(end_s) = lt.get("endTime").and_then(Value::as_str) {
+            if let Some(dt) = parse_iso_dt(end_s) {
+                if dt <= now {
+                    continue;
+                }
+            }
+        }
         let bp = safe_f64(lt.get("buyoutPrice").or_else(|| lt.get("buyout")), 0.0);
         if bp <= 0.0 {
             continue;
@@ -646,7 +653,7 @@ pub fn build_item_snapshot(
         }
     }
 
-    let mut med_src = if recent_units.len() >= 3 {
+    let med_src: Vec<f64> = if recent_units.len() >= 3 {
         recent_units
     } else {
         all_units.into_iter().take(40).collect()
@@ -654,12 +661,17 @@ pub fn build_item_snapshot(
     let median_unit = if med_src.is_empty() {
         None
     } else {
-        med_src.sort_by(|a, b| a.total_cmp(b));
-        let mid = med_src.len() / 2;
-        if med_src.len() % 2 == 1 {
-            Some(med_src[mid])
+        let mut clean = if med_src.len() >= 5 {
+            crate::analyzer::clean_anomalies(&med_src)
         } else {
-            Some((med_src[mid - 1] + med_src[mid]) * 0.5)
+            med_src
+        };
+        clean.sort_by(|a, b| a.total_cmp(b));
+        let mid = clean.len() / 2;
+        if clean.len() % 2 == 1 {
+            Some(clean[mid])
+        } else {
+            Some((clean[mid - 1] + clean[mid]) * 0.5)
         }
     };
 
@@ -778,72 +790,77 @@ pub fn evaluate_all_recipes(
     let comm_mult = (1.0 - params.commission_pct / 100.0).max(0.0);
     let e_rate = params.energy_price_per_1k.max(0.0) / 1000.0;
 
-    let mut memo: HashMap<String, Option<f64>> = HashMap::new();
-    let mut visiting: HashSet<String> = HashSet::new();
-
-    fn best_craft_unit(
-        item_id: &str,
-        hc: &HideoutCatalog,
-        snaps: &HashMap<String, ItemMarketSnapshot>,
-        params: &EvalParams<'_>,
-        e_rate: f64,
-        memo: &mut HashMap<String, Option<f64>>,
-        visiting: &mut HashSet<String>,
-    ) -> Option<f64> {
-        if let Some(&cached) = memo.get(item_id) {
-            return cached;
-        }
-        let sub_idxs = hc.recipes_by_result.get(item_id)?;
-        if visiting.contains(item_id) {
-            return None;
-        }
-        visiting.insert(item_id.to_string());
-        let mut best: Option<f64> = None;
-
-        for &idx in sub_idxs {
-            let sr = &hc.recipes[idx];
-            let mut sub_total = sr.energy * e_rate;
-            let mut ok = true;
-            for ing in &sr.ingredients {
-                let unit_c = if let Some(&mp) = params.manual_prices.get(&ing.item_id) {
-                    Some(mp)
-                } else {
-                    let auc_u = if ing.tradable {
-                        pick_auction_buy_unit(snaps.get(&ing.item_id), ing.amount, params.buy_basis).0
+    // Iterative fixed-point relaxation over all recipes (exact and order-independent even with cycles).
+    // Maps item_id -> (best_craft_unit_cost, craft_unit_energy).
+    let mut best_craft: HashMap<String, (f64, f64)> = HashMap::new();
+    if params.use_recursive_craft {
+        for _pass in 0..12 {
+            let mut changed = false;
+            for sr in &hideout_catalog.recipes {
+                if sr.result_amount == 0 {
+                    continue;
+                }
+                let mut sub_cost = sr.energy * e_rate;
+                let mut sub_energy = sr.energy;
+                let mut ok = true;
+                for ing in &sr.ingredients {
+                    let chosen: Option<(f64, f64)> = if let Some(&mp) = params.manual_prices.get(&ing.item_id) {
+                        Some((mp, 0.0))
                     } else {
-                        None
+                        let auc_u = if ing.tradable {
+                            pick_auction_buy_unit(
+                                snapshots.get(&ing.item_id),
+                                ing.amount.saturating_mul(batch_n),
+                                params.buy_basis,
+                            )
+                            .0
+                        } else {
+                            None
+                        };
+                        let craft_pair = best_craft.get(&ing.item_id).copied();
+                        match (auc_u, craft_pair) {
+                            (Some(a), Some((c, ce))) => {
+                                if c < a * 0.995 {
+                                    Some((c, ce))
+                                } else {
+                                    Some((a, 0.0))
+                                }
+                            }
+                            (Some(a), None) => Some((a, 0.0)),
+                            (None, Some(cp)) => Some(cp),
+                            (None, None) => None,
+                        }
                     };
-                    let craft_u = if params.use_recursive_craft {
-                        best_craft_unit(&ing.item_id, hc, snaps, params, e_rate, memo, visiting)
-                    } else {
-                        None
-                    };
-                    match (auc_u, craft_u) {
-                        (Some(a), Some(c)) => Some(a.min(c)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(c)) => Some(c),
-                        (None, None) => None,
+                    match chosen {
+                        Some((u, ue)) => {
+                            let amt_f = ing.amount as f64;
+                            sub_cost += u * amt_f;
+                            sub_energy += ue * amt_f;
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
                     }
-                };
-                match unit_c {
-                    Some(u) => sub_total += u * ing.amount as f64,
-                    None => {
-                        ok = false;
-                        break;
+                }
+                if ok {
+                    let out_f = sr.result_amount as f64;
+                    let uc = sub_cost / out_f;
+                    let ue = sub_energy / out_f;
+                    let improved = match best_craft.get(&sr.result_id) {
+                        Some(&(prev_c, _)) => uc + 1e-6 < prev_c,
+                        None => true,
+                    };
+                    if improved {
+                        best_craft.insert(sr.result_id.clone(), (uc, ue));
+                        changed = true;
                     }
                 }
             }
-            if ok && sr.result_amount > 0 {
-                let uc = sub_total / sr.result_amount as f64;
-                if best.map(|b| uc < b).unwrap_or(true) {
-                    best = Some(uc);
-                }
+            if !changed {
+                break;
             }
         }
-
-        visiting.remove(item_id);
-        memo.insert(item_id.to_string(), best);
-        best
     }
 
     let mut out = HashMap::with_capacity(hideout_catalog.recipes.len());
@@ -851,6 +868,7 @@ pub fn evaluate_all_recipes(
     for rec in &hideout_catalog.recipes {
         let mut ing_evals = Vec::with_capacity(rec.ingredients.len());
         let mut ing_cost_sum = 0.0;
+        let mut subcraft_energy_sum = 0.0;
         let mut missing_ing = 0usize;
         let mut has_non_auc = false;
         let mut used_subcraft = false;
@@ -887,23 +905,16 @@ pub fn evaluate_all_recipes(
 
             if !comp.tradable {
                 has_non_auc = true;
-                let craft_u = if params.use_recursive_craft {
-                    best_craft_unit(
-                        &comp.item_id,
-                        hideout_catalog,
-                        snapshots,
-                        params,
-                        e_rate,
-                        &mut memo,
-                        &mut visiting,
-                    )
+                let craft_pair = if params.use_recursive_craft {
+                    best_craft.get(&comp.item_id).copied()
                 } else {
                     None
                 };
-                if let Some(cu) = craft_u {
+                if let Some((cu, cue)) = craft_pair {
                     used_subcraft = true;
                     let tot = cu * req_qty as f64;
                     ing_cost_sum += tot;
+                    subcraft_energy_sum += cue * req_qty as f64;
                     ing_evals.push(IngredientEval {
                         item_id: comp.item_id.clone(),
                         name_ru: comp.name_ru.clone(),
@@ -946,19 +957,12 @@ pub fn evaluate_all_recipes(
 
             let (auc_u, auc_src, auc_lbl, insuff) =
                 pick_auction_buy_unit(snap, req_qty, params.buy_basis);
-            let craft_u = if params.use_recursive_craft {
-                best_craft_unit(
-                    &comp.item_id,
-                    hideout_catalog,
-                    snapshots,
-                    params,
-                    e_rate,
-                    &mut memo,
-                    &mut visiting,
-                )
+            let craft_pair = if params.use_recursive_craft {
+                best_craft.get(&comp.item_id).copied()
             } else {
                 None
             };
+            let craft_u = craft_pair.map(|(c, _)| c);
 
             let prefer_craft = match (craft_u, auc_u) {
                 (Some(cu), Some(au)) => cu < au * 0.995,
@@ -967,10 +971,11 @@ pub fn evaluate_all_recipes(
             };
 
             if prefer_craft {
-                let cu = craft_u.unwrap();
+                let (cu, cue) = craft_pair.unwrap();
                 used_subcraft = true;
                 let tot = cu * req_qty as f64;
                 ing_cost_sum += tot;
+                subcraft_energy_sum += cue * req_qty as f64;
                 ing_evals.push(IngredientEval {
                     item_id: comp.item_id.clone(),
                     name_ru: comp.name_ru.clone(),
@@ -1065,7 +1070,7 @@ pub fn evaluate_all_recipes(
             if cost > 0.0 {
                 roi_pct = Some((p / cost) * 100.0);
             }
-            let tot_e = rec.energy * batch_n as f64;
+            let tot_e = rec.energy * batch_n as f64 + subcraft_energy_sum;
             if tot_e > 0.0 {
                 profit_per_1k_energy = Some(p / (tot_e / 1000.0));
             }

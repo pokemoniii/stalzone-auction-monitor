@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bookmark,
@@ -205,12 +205,15 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
     loadRecent();
   }, [loadRecent]);
 
+  const searchReqIdRef = useRef(0);
+
   const handleSearch = useCallback(
     async (overrideRegion?: string, overrideNick?: string) => {
       const targetRegion = (overrideRegion ?? region).toLowerCase() as Region;
       const targetNick = (overrideNick ?? nickname).trim();
       if (!targetNick) return;
 
+      const reqId = ++searchReqIdRef.current;
       setRegion(targetRegion);
       setNickname(targetNick);
       setErrorState(null);
@@ -218,13 +221,15 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({
 
       try {
         const result = await fetchPlayerProfile(targetRegion, targetNick);
+        if (reqId !== searchReqIdRef.current) return;
         setProfile(result);
         setMemberSearch("");
         await loadRecent();
       } catch (err) {
+        if (reqId !== searchReqIdRef.current) return;
         setErrorState(classifyError(err));
       } finally {
-        setLoading(false);
+        if (reqId === searchReqIdRef.current) setLoading(false);
       }
     },
     [region, nickname, loadRecent]

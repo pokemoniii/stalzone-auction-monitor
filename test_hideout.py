@@ -130,7 +130,8 @@ def test_evaluate_direct_vs_recursive_and_energy():
     assert ev_r.used_subcraft
     assert abs(ev_r.total_cost - 2000.0) < 1e-6
     assert abs(ev_r.profit - 1800.0) < 1e-6
-    assert abs(ev_r.profit_per_1k_energy - 1800.0) < 1e-6
+    # Total energy includes subcraft (1000 top + 500 for crafting 2x mid_x = 1500 -> 1800 / 1.5 = 1200)
+    assert abs(ev_r.profit_per_1k_energy - 1200.0) < 1e-6
 
     # Energy cost 200 RUB per 1000 energy:
     # mid_x subcraft = (10*100 + 500*0.2)/2 = 550/unit -> 2*550 + 1000 + 200 = 2300

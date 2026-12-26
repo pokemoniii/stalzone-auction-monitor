@@ -195,11 +195,14 @@ class AdaptiveRateLimiter:
 
             prev_rem = self.last_remaining
             if remaining is not None:
-                self.last_remaining = remaining
+                if reset_ms is not None and not window_reset and prev_rem is not None:
+                    self.last_remaining = min(prev_rem, remaining)
+                else:
+                    self.last_remaining = remaining
             if limit is not None:
                 self.last_limit = limit
 
-            if prev_rem is not None and remaining is not None and remaining > prev_rem + 20:
+            if reset_ms is None and prev_rem is not None and remaining is not None and remaining > prev_rem + 20:
                 window_reset = True
                 self._header_cap_rps = None
                 self._cooldown_until = 0.0
@@ -295,7 +298,7 @@ class _InflightRequest:
 class StalzoneApiClient:
     """Thread-safe STALZONE API client with LIFO Keep-Alive session pool & in-flight dedup."""
 
-    _SESSION_POOL_MAX = 48
+    _SESSION_POOL_MAX = 64
 
     def __init__(
         self,
@@ -338,7 +341,7 @@ class StalzoneApiClient:
 
     def _create_session(self) -> requests.Session:
         sess = requests.Session()
-        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=48)
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
         sess.headers.update(
@@ -717,11 +720,14 @@ class StalzoneApiClient:
                 ):
                     self.limiter.on_success()
                     raise ApiPrivateProfileError("Профиль игрока скрыт настройками приватности.")
-                with self._auth_lock:
-                    if self._cached_token == token:
-                        self._cached_token = ""
-                        self._token_expires_at = 0.0
-                    can_retry = attempt == 0 and self.mode == "prod" and not self.manual_bearer
+                if resp.status_code == 401:
+                    with self._auth_lock:
+                        if self._cached_token == token:
+                            self._cached_token = ""
+                            self._token_expires_at = 0.0
+                        can_retry = attempt == 0 and self.mode == "prod" and not self.manual_bearer
+                else:
+                    can_retry = False
                 if can_retry:
                     continue
                 if self.mode == "demo" and check_private_403:

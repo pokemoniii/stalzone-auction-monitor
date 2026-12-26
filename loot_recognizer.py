@@ -309,11 +309,7 @@ class LootIconIndex:
 
         if not force_rebuild:
             if valid_stems:
-                disk_idx = (
-                    cls._load_npz(idx_path, catalog, expected_stems=valid_stems)
-                    if idx_path.is_file()
-                    else None
-                )
+                # Check bundled count BEFORE loading disk_idx so we never load two NPZ files.
                 if bundled_p is not None and bundled_p.is_file():
                     bundled_count = 0
                     try:
@@ -331,8 +327,10 @@ class LootIconIndex:
                         bundled_idx = cls._load_npz(bundled_p, catalog, expected_stems=None)
                         if bundled_idx is not None and bundled_idx.size > len(valid_stems):
                             return bundled_idx
-                if disk_idx is not None:
-                    return disk_idx
+                if idx_path.is_file():
+                    disk_idx = cls._load_npz(idx_path, catalog, expected_stems=valid_stems)
+                    if disk_idx is not None:
+                        return disk_idx
             else:
                 if idx_path.is_file():
                     disk_idx = cls._load_npz(idx_path, catalog, expected_stems=None)
@@ -680,24 +678,36 @@ class LootIconIndex:
         stage1.sort(key=lambda x: x[1], reverse=True)
         refine_count = min(10, len(stage1))
 
-        # Stage 2: run 3x3 shift neighborhood only for the top candidates (warping cached features directly)
+        # Precompute 8 integer-shifted query patches using NumPy slicing (8 slices instead of 320 warpAffine calls).
+        shifted_queries: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        bg_bgr_f = np.array(_SLOT_BG_BGR, dtype=np.float32)
+        bg_lab_f = np.array((0.0, 128.0, 128.0), dtype=np.float32)
+        for dx in (-2, 0, 2):
+            for dy in (-2, 0, 2):
+                if dx == 0 and dy == 0:
+                    continue
+                sq_f = np.broadcast_to(bg_bgr_f, (sz, sz, 3)).copy()
+                sq_g = np.zeros((sz, sz), dtype=np.float32)
+                sq_l = np.broadcast_to(bg_lab_f, (sz, sz, 3)).copy()
+                src_y0, src_y1 = max(0, -dy), min(sz, sz - dy)
+                dst_y0, dst_y1 = max(0, dy), min(sz, sz + dy)
+                src_x0, src_x1 = max(0, -dx), min(sz, sz - dx)
+                dst_x0, dst_x1 = max(0, dx), min(sz, sz + dx)
+                sq_f[dst_y0:dst_y1, dst_x0:dst_x1] = q_f[src_y0:src_y1, src_x0:src_x1]
+                sq_g[dst_y0:dst_y1, dst_x0:dst_x1] = q_gm_full[src_y0:src_y1, src_x0:src_x1]
+                sq_l[dst_y0:dst_y1, dst_x0:dst_x1] = q_lab[src_y0:src_y1, src_x0:src_x1]
+                shifted_queries.append((sq_f, sq_g, sq_l))
+
+        # Stage 2: run 3x3 shift neighborhood only for the top candidates
         scored: list[tuple[str, float, np.ndarray]] = []
         for rank, (idx, best_s) in enumerate(stage1):
             full_m = self.masks[idx]
             if rank < refine_count:
                 tf0, tg0, tl0 = self._get_template_features(idx)
-                for dx in (-2, 0, 2):
-                    for dy in (-2, 0, 2):
-                        if dx == 0 and dy == 0:
-                            continue
-                        mat = np.float32([[1, 0, dx], [0, 1, dy]])
-                        tf = cv2.warpAffine(tf0, mat, (sz, sz), borderValue=_SLOT_BG_BGR)
-                        tg = cv2.warpAffine(tg0, mat, (sz, sz), borderValue=0.0)
-                        tl = cv2.warpAffine(tl0, mat, (sz, sz), borderValue=(0.0, 128.0, 128.0))
-                        sm = cv2.warpAffine(full_m, mat, (sz, sz), borderValue=0)
-                        s = _score_pair(q_f, q_gm_full, q_lab, tf, tg, tl, sm)
-                        if s > best_s:
-                            best_s = s
+                for sq_f, sq_g, sq_l in shifted_queries:
+                    s = _score_pair(sq_f, sq_g, sq_l, tf0, tg0, tl0, full_m)
+                    if s > best_s:
+                        best_s = s
             scored.append((self.item_ids[idx], float(min(1.0, best_s)), full_m))
 
         scored.sort(key=lambda x: x[1], reverse=True)

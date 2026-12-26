@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   ChevronDown,
@@ -235,9 +235,11 @@ export const CategoryDrawer: React.FC<CategoryDrawerProps> = ({
     return { totalItems, selectedItems, activeCats };
   }, [categoryTree, allIdsByCat, selectedIdsByCat, config.selected_categories]);
 
+  const deferredCatSearch = useDeferredValue(catSearch);
+
   // Filter tree by search query across category, subcategory, and item names/IDs
   const filteredTree = useMemo(() => {
-    const q = catSearch.trim().toLowerCase();
+    const q = deferredCatSearch.trim().toLowerCase();
     if (!q) return categoryTree;
 
     const out: CategoryNodeDto[] = [];
@@ -274,7 +276,7 @@ export const CategoryDrawer: React.FC<CategoryDrawerProps> = ({
       }
     }
     return out;
-  }, [categoryTree, catSearch]);
+  }, [categoryTree, deferredCatSearch]);
 
   // Watchlist live catalog search
   useEffect(() => {
@@ -325,6 +327,12 @@ export const CategoryDrawer: React.FC<CategoryDrawerProps> = ({
       watchlist: { ...(config.watchlist || {}), [id]: target },
     });
     setWlNewTarget("");
+    setWatchTargetDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
     const name = itemById.get(id)?.name_ru || id;
     onShowToast?.(`Добавлено в избранное: ${name}`);
   };
@@ -332,6 +340,12 @@ export const CategoryDrawer: React.FC<CategoryDrawerProps> = ({
   const removeFromWatchlist = (itemId: string) => {
     const next = { ...(config.watchlist || {}) };
     delete next[itemId];
+    setWatchTargetDrafts((prev) => {
+      if (!(itemId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[itemId];
+      return copy;
+    });
     onConfigChange({ ...config, watchlist: next });
   };
 
@@ -354,7 +368,15 @@ export const CategoryDrawer: React.FC<CategoryDrawerProps> = ({
     }
   };
 
-  const isSearching = catSearch.trim().length > 0;
+  // Only auto-expand matching branches when the filtered result set is small enough not to flood the DOM.
+  const filteredItemCount = useMemo(() => {
+    let n = 0;
+    for (const c of filteredTree) {
+      for (const s of c.subcategories || []) n += s.items?.length || 0;
+    }
+    return n;
+  }, [filteredTree]);
+  const isSearching = deferredCatSearch.trim().length >= 2 && filteredItemCount <= 160;
 
   return (
     <aside className="drawer" style={{ width: 360, flexShrink: 0 }}>

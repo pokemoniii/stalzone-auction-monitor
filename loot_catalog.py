@@ -796,16 +796,17 @@ class VendorPriceCache:
         missing: list[LootItemInfo] = []
         missing_ids: set[str] = set()
 
+        now_ts = time.time()
         for it in items:
             if it.item_id in results or it.item_id in missing_ids:
                 continue
             cached = self.get(it.item_id)
-            if cached is not None and not (cached[0] is not None and cached[1] is None and it.data_path):
-                with self._lock:
-                    has_rec = it.item_id in self._data
-                if has_rec or it.item_id in KNOWN_FENCE_PRICES or not it.data_path:
-                    results[it.item_id] = cached
-                    continue
+            with self._lock:
+                rec = self._data.get(it.item_id)
+                rec_fresh = isinstance(rec, dict) and (now_ts - float(rec.get("ts") or 0.0)) < _VENDOR_TTL_SEC
+            if rec_fresh or (cached is not None and (it.item_id in KNOWN_FENCE_PRICES or not it.data_path)):
+                results[it.item_id] = cached if cached is not None else (None, None)
+                continue
             if it.data_path:
                 missing.append(it)
                 missing_ids.add(it.item_id)

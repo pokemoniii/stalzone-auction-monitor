@@ -52,17 +52,17 @@ def _safe_float(val: object, default: float = 0.0) -> float:
 
 
 def atomic_write_json(path: Path, payload: dict, *, indent: int | None = None) -> None:
-    """Atomically write JSON payload to path using a same-directory temp file."""
+    """Atomically stream JSON payload to path using a same-directory temp file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        if indent is None:
-            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        else:
-            raw = json.dumps(payload, ensure_ascii=False, indent=indent)
-        tmp.write_text(raw, encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8", buffering=1024 * 1024) as f:
+            if indent is None:
+                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+            else:
+                json.dump(payload, f, ensure_ascii=False, indent=indent)
         last_err: Exception | None = None
-        for delay in (0.0, 0.02, 0.05):
+        for delay in (0.0, 0.02, 0.05, 0.1):
             if delay > 0.0:
                 time.sleep(delay)
             try:
@@ -482,7 +482,9 @@ def is_history_stale_or_empty(
     now_utc: datetime | None = None,
 ) -> tuple[bool, str]:
     """Return (True, reason) if item has never sold or newest sale is older than max_age_days."""
-    valid_dts: list[datetime] = []
+    now_dt = now_utc or datetime.now(timezone.utc)
+    cutoff = now_dt - timedelta(days=max_age_days)
+    newest: datetime | None = None
     for entry in history_prices:
         if not isinstance(entry, dict):
             continue
@@ -490,17 +492,16 @@ def is_history_stale_or_empty(
         if price <= 0.0:
             continue
         dt = _parse_iso_dt(entry.get("time"))
-        if dt is not None:
-            valid_dts.append(dt)
+        if dt is None:
+            continue
+        if dt >= cutoff:
+            return False, "recent"
+        if newest is None or dt > newest:
+            newest = dt
 
-    if not valid_dts:
+    if newest is None:
         return True, "never_sold"
-
-    newest = max(valid_dts)
-    now_dt = now_utc or datetime.now(timezone.utc)
-    if (now_dt - newest) > timedelta(days=max_age_days):
-        return True, f"stale_{newest.date().isoformat()}"
-    return False, "recent"
+    return True, f"stale_{newest.date().isoformat()}"
 
 
 def compute_liquidity_and_max_lot(
@@ -2436,9 +2437,11 @@ class DiskCache:
         ts_now = now if now is not None else time.time()
         na_key = self._na_key(item_id, region)
         with self._lock:
+            was_excluded = self._excluded.pop(na_key, None) is not None
+            already = na_key in self._tradable
             self._tradable[na_key] = ts_now
-            self._excluded.pop(na_key, None)
-            self._na_dirty = True
+            if was_excluded or not already:
+                self._na_dirty = True
 
     def clear_excluded(self, region: str | None = None) -> int:
         with self._lock:
@@ -2490,6 +2493,17 @@ class DiskCache:
                     }
                     self._history_dirty = False
                 if force or self._dead_dirty:
+                    dead_cutoff = time.time() - self.dead_ttl_sec
+                    expired_dead = []
+                    for dk, dv in self._dead.items():
+                        try:
+                            dts = float(dv.get("ts") if isinstance(dv, dict) else dv)
+                        except (TypeError, ValueError):
+                            dts = 0.0
+                        if 1_000_000_000.0 < dts < dead_cutoff:
+                            expired_dead.append(dk)
+                    for dk in expired_dead:
+                        self._dead.pop(dk, None)
                     dead_payload = {"_schema": self.SCHEMA_VERSION, "entries": dict(self._dead)}
                     self._dead_dirty = False
                 if force or self._na_dirty:

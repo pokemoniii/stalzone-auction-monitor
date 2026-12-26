@@ -296,7 +296,10 @@ def test_artifact_pricing_min_buyout() -> None:
         assert api.calls == ["5rwq", "wg53"]
         assert summary.total_artifacts == 3
         assert summary.priced_count == 2
-        assert summary.total_buyout == 19_000_000
+        # Two identical 5rwq slots must consume distinct sorted lots: 9_500_000 + 12_000_000 = 21_500_000.
+        assert summary.total_buyout == 21_500_000
+        assert summary.quotes[0].min_buyout == 9_500_000
+        assert summary.quotes[1].min_buyout == 12_000_000
         assert summary.missing_slots == [2]
         assert summary.quotes[0].lots_count == 2
         assert summary.quotes[2].min_buyout is None

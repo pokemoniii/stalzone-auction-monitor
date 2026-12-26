@@ -284,8 +284,10 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
     }
   }, [deals, config.sound_enabled]);
 
-  // Fetch order book when selecting a deal
+  // Fetch order book when selecting a deal (guarded against out-of-order responses)
+  const obReqIdRef = useRef(0);
   const handleInspectOrderBook = async (deal: DealResult) => {
+    const reqId = ++obReqIdRef.current;
     setActiveDeal(deal);
     setOrderBookTab("book");
     setOrderBookLoading(true);
@@ -293,11 +295,13 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
     setOrderBookData(null);
     try {
       const res = await getDealOrderBook(deal.item_id, deal.tier);
+      if (reqId !== obReqIdRef.current) return;
       setOrderBookData(res);
     } catch (err) {
+      if (reqId !== obReqIdRef.current) return;
       setOrderBookError(err instanceof Error ? err.message : String(err));
     } finally {
-      setOrderBookLoading(false);
+      if (reqId === obReqIdRef.current) setOrderBookLoading(false);
     }
   };
 
@@ -416,6 +420,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
     const minUpg = config.min_upgrade_level ?? 0;
     const maxUpg = config.max_upgrade_level ?? 15;
     const minRel = config.min_reliability ?? 0;
+    const minProfitTotal = config.min_profit_total ?? 0;
     const wl = config.watchlist || {};
 
     const out = deals.filter((d) => {
@@ -429,6 +434,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
         return false;
       }
       if (d.reliability_score < minRel) return false;
+      if (minProfitTotal > 0 && d.profit_total < minProfitTotal) return false;
       if (q) {
         const hay = `${d.display_name} ${d.item_name} ${d.category_ru} ${d.item_id}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -480,9 +486,11 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
     selectedCategory,
     watchlistOnly,
     allowedQualitiesSet,
+    allowedUpgradesSet,
     config.min_upgrade_level,
     config.max_upgrade_level,
     config.min_reliability,
+    config.min_profit_total,
     config.watchlist,
     sortBy,
     sortDesc,

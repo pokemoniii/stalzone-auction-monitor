@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -18,7 +19,7 @@ use crate::buyout_engine::{
     recalc_buyout_list as run_recalc_buyout_list, save_buyout_lists as persist_buyout_lists,
     BuyoutCalcResponse, BuyoutItem, BuyoutList, BuyoutSummary,
 };
-use crate::catalog::{category_ru, is_gear_category, CategoryNodeDto};
+use crate::catalog::{is_gear_category, CategoryNodeDto};
 use crate::config::MonitorConfig;
 use crate::hideout_engine::{
     download_hideout_recipes, evaluate_all_recipes, fetch_hideout_market_data,
@@ -229,14 +230,14 @@ fn analytics_to_fe(a: &ItemAnalytics, is_artefact: bool) -> Value {
                 "sales_count": t.sales_count,
                 "median": t.median_unit.unwrap_or(0.0),
                 "median_unit": t.median_unit,
-                "p25": t.min_unit.unwrap_or(0.0),
-                "p75": t.max_unit.unwrap_or(0.0),
+                "p25": t.p25_unit.or(t.min_unit).unwrap_or(0.0),
+                "p75": t.p75_unit.or(t.max_unit).unwrap_or(0.0),
                 "min": t.min_unit.unwrap_or(0.0),
                 "max": t.max_unit.unwrap_or(0.0),
                 "min_ask_unit": t.min_ask_unit,
                 "active_lots": t.active_lots,
-                "sales_24h": 0,
-                "sales_72h": 0,
+                "sales_24h": t.sales_24h,
+                "sales_72h": t.sales_72h,
             })
         })
         .collect();
@@ -323,7 +324,46 @@ pub fn save_config(
     state: State<'_, AppState>,
     mut config: MonitorConfig,
 ) -> Result<MonitorConfig, AppError> {
-    config.save(&state.config_path, None, true)?;
+    if !matches!(config.mode.as_str(), "demo" | "prod") {
+        config.mode = "demo".to_string();
+    }
+    if !matches!(config.region.as_str(), "ru" | "eu" | "na" | "sea") {
+        config.region = "ru".to_string();
+    }
+    config.commission_pct = if config.commission_pct.is_finite() {
+        config.commission_pct.clamp(0.0, 50.0)
+    } else {
+        5.0
+    };
+    config.min_profit_pct = if config.min_profit_pct.is_finite() {
+        config.min_profit_pct.clamp(0.0, 500.0)
+    } else {
+        8.0
+    };
+    config.min_profit_total = if config.min_profit_total.is_finite() {
+        config.min_profit_total.max(0.0)
+    } else {
+        0.0
+    };
+    config.min_reliability = config.min_reliability.clamp(0, 100);
+    config.min_upgrade_level = config.min_upgrade_level.clamp(0, 15);
+    config.max_upgrade_level = config.max_upgrade_level.clamp(config.min_upgrade_level, 15);
+    config.cycle_delay_sec = config.cycle_delay_sec.clamp(1, 3600);
+
+    let (region_changed, secrets_changed) = {
+        let prev = state.config.read();
+        let rc = prev.region != config.region;
+        let sc = prev.client_id != config.client_id
+            || prev.client_secret != config.client_secret
+            || prev.bearer_token != config.bearer_token
+            || prev.loot_vision_api_key != config.loot_vision_api_key;
+        (rc, sc)
+    };
+    config.save(&state.config_path, None, secrets_changed)?;
+    if region_changed {
+        let excl = state.cache.get_non_auction_ids(&config.region);
+        state.catalog.apply_exclusions(excl);
+    }
     state.monitor.update_config(config.clone());
     *state.config.write() = config.clone();
     Ok(config)
@@ -350,14 +390,17 @@ pub async fn test_api_connection(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn refresh_catalog(state: State<'_, AppState>, force: bool) -> Result<Value, AppError> {
-    let data_dir = state.data_dir.clone();
+    let listing_path = state.data_dir.join("listing_ru.json");
     let region = state.config.read().region.clone();
     let excluded = state.cache.get_non_auction_ids(&region);
-    let loaded = tokio::task::spawn_blocking(move || {
-        crate::catalog::ItemCatalog::load(&data_dir.join("listing_ru.json"), force, 86400, Some(excluded))
-    })
-    .await
-    .map_err(|e| AppError::Other(e.to_string()))??;
+    let loaded = crate::catalog::ItemCatalog::load_async(
+        &listing_path,
+        force,
+        86400,
+        Some(excluded),
+        state.api.http_client(),
+    )
+    .await?;
     state.catalog.replace_from(loaded);
     let total = state.catalog.len();
     let cats: BTreeMap<String, usize> = state
@@ -406,8 +449,11 @@ pub fn stop_monitor(state: State<'_, AppState>) -> Result<(), AppError> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn clear_dead_cache(state: State<'_, AppState>) -> Result<usize, AppError> {
+pub async fn clear_dead_cache(state: State<'_, AppState>) -> Result<usize, AppError> {
     let cleared = state.cache.clear_all_dead();
+    if cleared > 0 {
+        state.cache.save_if_dirty_async().await;
+    }
     Ok(cleared)
 }
 
@@ -428,7 +474,7 @@ pub fn get_monitor_snapshot(state: State<'_, AppState>) -> Result<Value, AppErro
         .collect();
     Ok(json!({
         "deals": deals,
-        "metrics": scan_metrics_to_fe(&snap.metrics, 0, 0),
+        "metrics": scan_metrics_to_fe(&snap.metrics, snap.scanned, snap.total),
         "is_running": snap.is_running,
     }))
 }
@@ -1039,7 +1085,7 @@ pub async fn fetch_buyout_prices(
         None,
     )
     .await;
-    state.cache.save_if_dirty();
+    state.cache.save_if_dirty_async().await;
     Ok(buyout_calc_to_fe(&resp))
 }
 
@@ -1070,8 +1116,10 @@ pub async fn sync_build_catalog(
     state: State<'_, AppState>,
     force: bool,
 ) -> Result<Value, AppError> {
-    let _ = force;
     let bc = state.build_catalog.clone();
+    if force {
+        bc.clear_for_force_refresh();
+    }
     let cancel = CancellationToken::new();
     let app_clone = app.clone();
     let _ = bc
@@ -1345,17 +1393,21 @@ pub async fn recognize_loot_image(
     roi: Option<(u32, u32, u32, u32)>,
     use_vision: bool,
 ) -> Result<Value, AppError> {
-    let b64 = image_base64
-        .split_once(',')
-        .map(|(_, rest)| rest)
-        .unwrap_or(&image_base64);
-    let bytes = BASE64
-        .decode(b64.trim())
-        .map_err(|e| AppError::Parse(format!("Некорректный base64 изображения: {e}")))?;
-
     let cfg = state.config.read().clone();
+    let cat = state.loot_catalog.read().clone();
+
     if use_vision || cfg.loot_engine == "vision" {
-        let cat = crate::loot_catalog::LootCatalog::new(state.loot_catalog.read().items.clone());
+        let bytes = tokio::task::spawn_blocking(move || {
+            let b64 = image_base64
+                .split_once(',')
+                .map(|(_, rest)| rest)
+                .unwrap_or(&image_base64);
+            BASE64
+                .decode(b64.trim())
+                .map_err(|e| AppError::Parse(format!("Некорректный base64 изображения: {e}")))
+        })
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))??;
         let slots = recognize_screenshot_vision(
             &bytes,
             &cat,
@@ -1373,18 +1425,43 @@ pub async fn recognize_loot_image(
         return Ok(json!({ "entries": entries, "meta": { "engine": "vision" } }));
     }
 
-    let img = BgrImage::from_encoded_bytes(&bytes)?;
-    let idx_opt = state.loot_index.read().clone();
+    let mut idx_opt = state.loot_index.read().clone();
+    if idx_opt.is_none() {
+        // Fallback load on demand if background startup loader hasn't finished yet.
+        let data_dir = state.data_dir.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let npz_path = data_dir
+                .join("loot_icon_index.npz")
+                .exists()
+                .then(|| data_dir.join("loot_icon_index.npz"))
+                .or_else(|| crate::models::resolve_local_asset_path("assets/loot_bundle/loot_icon_index.npz"));
+            npz_path.and_then(|p| LootIconIndex::load_npz(&p, None, None).ok().map(Arc::new))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(ref l) = loaded {
+            *state.loot_index.write() = Some(l.clone());
+        }
+        idx_opt = loaded;
+    }
     let idx = idx_opt.unwrap_or_else(|| Arc::new(LootIconIndex::empty()));
-    let cat = crate::loot_catalog::LootCatalog::new(state.loot_catalog.read().items.clone());
     let min_conf = cfg.loot_min_confidence;
+    let cat_for_block = cat.clone();
 
-    let (slots, meta, cat) = tokio::task::spawn_blocking(move || {
-        let (slots, meta) = recognize_screenshot_local(&img, &idx, &cat, roi, min_conf, None);
-        (slots, meta, cat)
+    let (slots, meta) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+        let b64 = image_base64
+            .split_once(',')
+            .map(|(_, rest)| rest)
+            .unwrap_or(&image_base64);
+        let bytes = BASE64
+            .decode(b64.trim())
+            .map_err(|e| AppError::Parse(format!("Некорректный base64 изображения: {e}")))?;
+        let img = BgrImage::from_encoded_bytes(&bytes)?;
+        Ok(recognize_screenshot_local(&img, &idx, &cat_for_block, roi, min_conf, None))
     })
     .await
-    .map_err(|e| AppError::Other(e.to_string()))?;
+    .map_err(|e| AppError::Other(e.to_string()))??;
 
     let entries: Vec<Value> = slots
         .iter()
@@ -1405,7 +1482,7 @@ pub async fn valuate_loot_entries(
         let cfg = state.config.read();
         (cfg.mode.clone(), cfg.region.clone(), cfg.commission_pct)
     };
-    let cat = crate::loot_catalog::LootCatalog::new(state.loot_catalog.read().items.clone());
+    let cat = state.loot_catalog.read().clone();
     let evaluated = fetch_entries_prices(
         rust_entries,
         &cat,
@@ -1417,7 +1494,7 @@ pub async fn valuate_loot_entries(
         force_refresh,
     )
     .await;
-    state.cache.save_if_dirty();
+    state.cache.save_if_dirty_async().await;
     let summary: LootSummary = summarize_loot(&evaluated, comm);
     let report = format_loot_report(&evaluated, &summary, comm);
     Ok(json!({
@@ -1458,7 +1535,7 @@ pub async fn download_loot_icons(
     state: State<'_, AppState>,
     rebuild_index: bool,
 ) -> Result<(), AppError> {
-    let cat = crate::loot_catalog::LootCatalog::new(state.loot_catalog.read().items.clone());
+    let cat = state.loot_catalog.read().clone();
     let icons_dir = state.data_dir.join("icons");
     let npz_path = state.data_dir.join("loot_icon_index.npz");
     let app_clone = app.clone();
@@ -1632,16 +1709,20 @@ pub async fn fetch_hideout_prices(
         (cfg.mode.clone(), cfg.region.clone())
     };
 
+    let my_gen = state.hideout_scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let token = CancellationToken::new();
     {
         let mut guard = state.hideout_cancel.write();
-        if let Some(prev) = guard.take() {
+        if let Some((_, prev)) = guard.take() {
             prev.cancel();
         }
-        *guard = Some(token.clone());
+        *guard = Some((my_gen, token.clone()));
     }
 
     let app_clone = app.clone();
+    let last_emit = Arc::new(parking_lot::Mutex::new(
+        std::time::Instant::now() - std::time::Duration::from_secs(1),
+    ));
     let fetched = fetch_hideout_market_data(
         item_ids,
         state.api.clone(),
@@ -1651,17 +1732,23 @@ pub async fn fetch_hideout_prices(
         force_refresh.unwrap_or(true),
         Some(token),
         move |done, total| {
-            let _ = app_clone.emit(
-                "hideout:progress",
-                json!({ "done": done, "total": total }),
-            );
+            let mut le = last_emit.lock();
+            if done >= total || le.elapsed() >= std::time::Duration::from_millis(100) {
+                *le = std::time::Instant::now();
+                let _ = app_clone.emit(
+                    "hideout:progress",
+                    json!({ "done": done, "total": total }),
+                );
+            }
         },
     )
     .await;
 
     {
         let mut guard = state.hideout_cancel.write();
-        *guard = None;
+        if guard.as_ref().map(|(g, _)| *g == my_gen).unwrap_or(false) {
+            *guard = None;
+        }
     }
 
     {
@@ -1671,13 +1758,14 @@ pub async fn fetch_hideout_prices(
         }
     }
     *state.hideout_last_scan.write() = chrono::Utc::now().timestamp() as f64;
+    state.cache.save_if_dirty_async().await;
 
     Ok(build_hideout_state_json(&state, batch.unwrap_or(1)))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn stop_hideout_scan(state: State<'_, AppState>) -> Result<(), AppError> {
-    if let Some(tok) = state.hideout_cancel.write().take() {
+    if let Some((_, tok)) = state.hideout_cancel.write().take() {
         tok.cancel();
     }
     Ok(())
@@ -1695,9 +1783,4 @@ pub async fn reload_hideout_recipes(
         .map_err(AppError::Other)?;
     *state.hideout_catalog.write() = new_cat;
     Ok(build_hideout_state_json(&state, batch.unwrap_or(1)))
-}
-
-#[allow(dead_code)]
-fn _keep_unused_imports_used() -> (Option<HashMap<String, String>>, &'static str) {
-    (None, category_ru("misc"))
 }

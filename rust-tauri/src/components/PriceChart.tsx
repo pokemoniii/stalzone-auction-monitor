@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { fmtCompactRub, fmtRub } from "../api";
 import type { ChartCluster, SaleRecord } from "../types";
 
@@ -66,6 +66,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   emptyText = "Нет данных о продажах за выбранный период",
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
 
@@ -118,6 +119,12 @@ export const PriceChart: React.FC<PriceChartProps> = ({
     return max > min ? [min, max] : [min - 60, max + 60];
   }, [allPoints]);
 
+  // Reset stale zoom when dataset window changes (item switch / timeframe / tier filter).
+  useEffect(() => {
+    setZoomRange(null);
+    setHoverIdx(null);
+  }, [fullMinT, fullMaxT]);
+
   const [viewMinT, viewMaxT] = zoomRange ?? [fullMinT, fullMaxT];
   const visiblePoints = useMemo(
     () => allPoints.filter((p) => p.ts >= viewMinT && p.ts <= viewMaxT),
@@ -125,16 +132,22 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   );
 
   const [minP, maxP] = useMemo<[number, number]>(() => {
-    const vals: number[] = [];
+    let lo = Infinity;
+    let hi = -Infinity;
+    const consider = (v: number | null | undefined) => {
+      if (v != null && Number.isFinite(v)) {
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    };
     for (const p of visiblePoints) {
-      vals.push(p.minPrice ?? p.price, p.maxPrice ?? p.price);
+      consider(p.minPrice ?? p.price);
+      consider(p.maxPrice ?? p.price);
     }
-    if (p25 != null) vals.push(p25);
-    if (p75 != null) vals.push(p75);
-    if (median != null) vals.push(median);
-    if (vals.length === 0) return [0, 100];
-    let lo = Math.min(...vals);
-    let hi = Math.max(...vals);
+    consider(p25);
+    consider(p75);
+    consider(median);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 100];
     if (hi <= lo) {
       lo = Math.max(0, lo * 0.9);
       hi = hi * 1.1 + 1;
@@ -160,32 +173,49 @@ export const PriceChart: React.FC<PriceChartProps> = ({
       .join(" ");
   }, [visiblePoints, viewMinT, viewMaxT, minP, maxP]);
 
-  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
-    if (allPoints.length < 2) return;
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 0.78 : 1.28;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const curSpan = viewMaxT - viewMinT;
-    const fullSpan = fullMaxT - fullMinT;
-    const nextSpan = Math.min(fullSpan, Math.max(fullSpan * 0.02, curSpan * factor));
-    if (nextSpan >= fullSpan * 0.999) {
-      setZoomRange(null);
-      return;
-    }
-    const anchor = viewMinT + curSpan * relX;
-    let nextMin = anchor - nextSpan * relX;
-    let nextMax = nextMin + nextSpan;
-    if (nextMin < fullMinT) {
-      nextMin = fullMinT;
-      nextMax = nextMin + nextSpan;
-    }
-    if (nextMax > fullMaxT) {
-      nextMax = fullMaxT;
-      nextMin = nextMax - nextSpan;
-    }
-    setZoomRange([nextMin, nextMax]);
+  const wheelStateRef = useRef({ allLen: 0, viewMinT: 0, viewMaxT: 1, fullMinT: 0, fullMaxT: 1 });
+  wheelStateRef.current = {
+    allLen: allPoints.length,
+    viewMinT,
+    viewMaxT,
+    fullMinT,
+    fullMaxT,
   };
+
+  // Attach non-passive wheel listener so preventDefault reliably blocks page scroll.
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const st = wheelStateRef.current;
+      if (st.allLen < 2) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 0.78 : 1.28;
+      const rect = el.getBoundingClientRect();
+      const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const curSpan = st.viewMaxT - st.viewMinT;
+      const fullSpan = st.fullMaxT - st.fullMinT;
+      const nextSpan = Math.min(fullSpan, Math.max(fullSpan * 0.02, curSpan * factor));
+      if (nextSpan >= fullSpan * 0.999) {
+        setZoomRange(null);
+        return;
+      }
+      const anchor = st.viewMinT + curSpan * relX;
+      let nextMin = anchor - nextSpan * relX;
+      let nextMax = nextMin + nextSpan;
+      if (nextMin < st.fullMinT) {
+        nextMin = st.fullMinT;
+        nextMax = nextMin + nextSpan;
+      }
+      if (nextMax > st.fullMaxT) {
+        nextMax = st.fullMaxT;
+        nextMin = nextMax - nextSpan;
+      }
+      setZoomRange([nextMin, nextMax]);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [allPoints.length]);
 
   if (allPoints.length === 0) {
     return (
@@ -232,6 +262,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
       )}
 
       <svg
+        ref={svgRef}
         viewBox={`0 0 ${width} ${height}`}
         style={{
           width: "100%",
@@ -241,7 +272,6 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           borderRadius: "var(--radius-md)",
           border: "1px solid var(--border)",
         }}
-        onWheel={handleWheel}
         onMouseLeave={() => setHoverIdx(null)}
       >
         {/* Horizontal grid & Y axis labels */}

@@ -333,9 +333,12 @@ class MonitorConfig:
             "bearer_token": os.environ.get("STALZONE_BEARER_TOKEN", "").strip(),
             "loot_vision_api_key": os.environ.get("STALZONE_VISION_API_KEY", "").strip(),
         }
+        env_sourced: dict[str, str] = {}
         for k, v in env_map.items():
             if v:
                 setattr(cfg, k, v)
+                env_sourced[k] = v
+        object.__setattr__(cfg, "_env_sourced_secrets", env_sourced)
 
         return cfg
 
@@ -350,9 +353,27 @@ class MonitorConfig:
         cred_path = Path(credentials_path) if credentials_path is not None else _default_credentials_path()
         self.show_common_artefacts = 0 in self.allowed_qualities
         data = asdict(self)
-        secrets = {k: str(data.pop(k, "") or "") for k in _SECRET_FIELDS}
+        env_sourced = getattr(self, "_env_sourced_secrets", {}) or {}
+        secrets = {}
+        for k in _SECRET_FIELDS:
+            val = str(data.pop(k, "") or "")
+            # Never silently persist ephemeral env-var secrets to plaintext credentials.json
+            if k in env_sourced and val == env_sourced[k]:
+                secrets[k] = ""
+            else:
+                secrets[k] = val
         atomic_write_json(p, data, indent=2)
         if save_credentials:
+            # Preserve existing disk credentials for fields overridden by env vars
+            if env_sourced and cred_path.is_file():
+                try:
+                    existing_creds = json.loads(cred_path.read_text(encoding="utf-8"))
+                    if isinstance(existing_creds, dict):
+                        for k in env_sourced:
+                            if not secrets[k] and isinstance(existing_creds.get(k), str):
+                                secrets[k] = existing_creds[k]
+                except Exception:
+                    pass
             atomic_write_json(cred_path, secrets, indent=2)
 
 
@@ -535,7 +556,8 @@ class AuctionMonitor:
     def start(self, config: MonitorConfig) -> None:
         if self.is_running:
             return
-        self._stop_event.clear()
+        # Allocate a fresh Event per run so zombie threads from a previous pool stay stopped.
+        self._stop_event = threading.Event()
         self._seen_lot_keys.clear()
         with self._state_lock:
             self._hot_ids.clear()
@@ -1292,8 +1314,6 @@ class AuctionMonitor:
             if config.mode == "prod" and not self.cache.is_verified_tradable(item.item_id, region=config.region):
                 self.cache.mark_tradable(item.item_id, region=config.region)
                 self._note_classified()
-            elif config.mode != "prod":
-                self.cache.mark_tradable(item.item_id, region=config.region)
 
         if not buyout_lots:
             if not is_watchlist and total_lots == 0:
@@ -1916,5 +1936,8 @@ class AuctionMonitor:
             if pool is not None:
                 pool.shutdown(wait=not self._stop_event.is_set(), cancel_futures=True)
             self._shutdown_aux_pools()
-            self.cache.save()
+            try:
+                self.cache.save()
+            except Exception as save_exc:
+                self.event_queue.put(("status", f"Предупреждение: не удалось сохранить кэш ({save_exc})"))
             self.event_queue.put(("stopped",))

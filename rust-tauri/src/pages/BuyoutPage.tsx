@@ -601,6 +601,7 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
       showNotice("Добавьте хотя бы один предмет для оценки", true);
       return;
     }
+    const targetListId = activeList.id;
     setFetchingPrices(true);
     try {
       const res = await fetchBuyoutPrices(activeList, config.commission_pct, forceRefresh);
@@ -612,9 +613,11 @@ export const BuyoutPage: React.FC<BuyoutPageProps> = ({ config }) => {
         pm_offer: typeof res?.pm_offer === "string" ? res.pm_offer : "",
       });
       if (res?.list) {
-        const nextLists = lists.map((l) => (l.id === activeList.id ? normalizedList : l));
-        setLists(nextLists);
-        persistLists(nextLists, true);
+        setLists((prev) => {
+          const nextLists = prev.map((l) => (l.id === targetListId ? normalizedList : l));
+          persistLists(nextLists, true);
+          return nextLists;
+        });
       }
       showNotice("Цены аукциона обновлены");
     } catch (err) {

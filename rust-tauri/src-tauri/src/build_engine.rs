@@ -80,9 +80,11 @@ pub const STAT_META: &[StatMeta] = &[
     StatMeta { key: "regeneration_bonus", name_ru: "Регенерация здоровья", unit: "%", group: "survivability", is_debuff: false, higher_is_better: true },
     StatMeta { key: "heal_efficiency", name_ru: "Эффективность лечения", unit: "%", group: "survivability", is_debuff: false, higher_is_better: true },
     StatMeta { key: "periodic_healing", name_ru: "Периодическое лечение", unit: "%", group: "survivability", is_debuff: false, higher_is_better: true },
+    StatMeta { key: "artefakt_heal", name_ru: "Периодическое лечение", unit: "%", group: "survivability", is_debuff: false, higher_is_better: true },
     // Protections
     StatMeta { key: "stopping_protection", name_ru: "Стойкость", unit: "%", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "bleeding_protection", name_ru: "Защита от кровотечения", unit: "%", group: "protections", is_debuff: false, higher_is_better: true },
+    StatMeta { key: "fall_protection", name_ru: "Защита от падения", unit: "%", group: "protections", is_debuff: false, higher_is_better: false },
     StatMeta { key: "tear_dmg_factor", name_ru: "Защита от разрыва", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "explosion_dmg_factor", name_ru: "Защита от взрыва", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     // Mobility
@@ -98,11 +100,14 @@ pub const STAT_META: &[StatMeta] = &[
     StatMeta { key: "psycho_accumulation", name_ru: "Пси-излучение", unit: "", group: "infections", is_debuff: true, higher_is_better: false },
     StatMeta { key: "bleeding_accumulation", name_ru: "Кровотечение", unit: "", group: "infections", is_debuff: true, higher_is_better: false },
     StatMeta { key: "frost_accumulation", name_ru: "Холод", unit: "", group: "infections", is_debuff: true, higher_is_better: false },
+    StatMeta { key: "combustion_accumulation", name_ru: "Горение", unit: "", group: "infections", is_debuff: true, higher_is_better: false },
+    StatMeta { key: "toxic_accumulation", name_ru: "Отравление", unit: "", group: "infections", is_debuff: true, higher_is_better: false },
     // Environmental Protections
     StatMeta { key: "radiation_protection", name_ru: "Защита от радиации", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "biological_protection", name_ru: "Защита от биозаражения", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "thermal_protection", name_ru: "Защита от температуры", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "psycho_protection", name_ru: "Защита от пси-излучения", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
+    StatMeta { key: "frost_protection", name_ru: "Защита от холода", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "electra_dmg_factor", name_ru: "Электрозащита", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "burn_dmg_factor", name_ru: "Защита от огня", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
     StatMeta { key: "chemical_burn_dmg_factor", name_ru: "Химзащита", unit: "", group: "protections", is_debuff: false, higher_is_better: true },
@@ -110,8 +115,11 @@ pub const STAT_META: &[StatMeta] = &[
     StatMeta { key: "reaction_to_chemical_burn", name_ru: "Реакция на хим. ожог", unit: "%", group: "other", is_debuff: false, higher_is_better: true },
     StatMeta { key: "reaction_to_burn", name_ru: "Реакция на ожог", unit: "%", group: "other", is_debuff: false, higher_is_better: true },
     StatMeta { key: "reaction_to_electra", name_ru: "Реакция на электру", unit: "%", group: "other", is_debuff: false, higher_is_better: true },
+    StatMeta { key: "reaction_to_electroshock", name_ru: "Реакция на электру", unit: "%", group: "other", is_debuff: false, higher_is_better: true },
     StatMeta { key: "reaction_to_tear", name_ru: "Реакция на разрыв", unit: "%", group: "other", is_debuff: false, higher_is_better: true },
     StatMeta { key: "recoil_modifier", name_ru: "Стабилизация / отдача", unit: "%", group: "other", is_debuff: false, higher_is_better: false },
+    StatMeta { key: "recoil_bonus", name_ru: "Отдача", unit: "%", group: "other", is_debuff: false, higher_is_better: false },
+    StatMeta { key: "wiggle_bonus", name_ru: "Покачивание", unit: "%", group: "other", is_debuff: false, higher_is_better: false },
     StatMeta { key: "toxicity", name_ru: "Отравление", unit: "", group: "other", is_debuff: true, higher_is_better: false },
 ];
 
@@ -1028,6 +1036,8 @@ pub async fn fetch_build_artifact_prices(
     let mut total_buyout = 0_i64;
     let mut priced_count = 0_usize;
     let mut missing_slots = Vec::new();
+    // Track how many identical (item_id, quality, upgrade) slots have already consumed cheapest lots.
+    let mut consumed_by_tier: HashMap<(String, i32, i32), usize> = HashMap::new();
 
     for (idx, slot) in &active_slots {
         let target_tier = (slot.quality, slot.upgrade);
@@ -1070,9 +1080,20 @@ pub async fn fetch_build_artifact_prices(
             }
         }
 
-        let min_buyout = exact_prices.iter().copied().min();
+        exact_prices.sort_unstable();
+        same_qlt_prices.sort_unstable();
+        let occ = {
+            let e = consumed_by_tier
+                .entry((slot.item_id.clone(), target_tier.0, target_tier.1))
+                .or_insert(0);
+            let cur = *e;
+            *e += 1;
+            cur
+        };
+
+        let min_buyout = exact_prices.get(occ).copied();
         let fallback_any_upgrade_min = if min_buyout.is_none() {
-            same_qlt_prices.iter().copied().min()
+            same_qlt_prices.get(occ).copied().or_else(|| same_qlt_prices.first().copied())
         } else {
             None
         };

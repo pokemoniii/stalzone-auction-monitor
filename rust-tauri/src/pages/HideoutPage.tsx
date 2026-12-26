@@ -150,9 +150,12 @@ export const HideoutPage: React.FC<HideoutPageProps> = ({
     let unlisten: (() => void) | null = null;
     onHideoutProgress((p) => {
       if (mounted) setScanProg(p);
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
 
     return () => {
       mounted = false;
@@ -169,17 +172,35 @@ export const HideoutPage: React.FC<HideoutPageProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.commission_pct, config.region, config.mode]);
 
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const prefsSaveTimerRef = useRef<number | null>(null);
+  const prefsSaveSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (prefsSaveTimerRef.current) window.clearTimeout(prefsSaveTimerRef.current);
+    };
+  }, []);
+
   const updatePrefs = useCallback(
     (patch: Partial<HideoutPrefs>, nextBatch?: number) => {
-      setPrefs((prev) => {
-        const merged: HideoutPrefs = { ...prev, ...patch };
-        if (isTauriEnv()) {
-          saveHideoutPrefs(merged, nextBatch ?? batch)
-            .then((dto) => setState(dto))
+      const merged: HideoutPrefs = { ...prefsRef.current, ...patch };
+      prefsRef.current = merged;
+      setPrefs(merged);
+      if (isTauriEnv()) {
+        const targetBatch = nextBatch ?? batch;
+        if (prefsSaveTimerRef.current) window.clearTimeout(prefsSaveTimerRef.current);
+        const seq = ++prefsSaveSeqRef.current;
+        prefsSaveTimerRef.current = window.setTimeout(() => {
+          prefsSaveTimerRef.current = null;
+          saveHideoutPrefs(merged, targetBatch)
+            .then((dto) => {
+              if (seq === prefsSaveSeqRef.current) setState(dto);
+            })
             .catch(() => {});
-        }
-        return merged;
-      });
+        }, 200);
+      }
     },
     [batch]
   );
@@ -188,8 +209,11 @@ export const HideoutPage: React.FC<HideoutPageProps> = ({
     const b = Math.max(1, Math.min(100, Math.round(val || 1)));
     setBatch(b);
     if (isTauriEnv()) {
+      const seq = ++prefsSaveSeqRef.current;
       recalcHideout(b)
-        .then((dto) => setState(dto))
+        .then((dto) => {
+          if (seq === prefsSaveSeqRef.current) setState(dto);
+        })
         .catch(() => {});
     }
   }, []);
@@ -334,17 +358,20 @@ export const HideoutPage: React.FC<HideoutPageProps> = ({
     await stopHideoutScan().catch(() => {});
   }, []);
 
-  // Auto-watch interval
+  const runScanRef = useRef(runScan);
+  runScanRef.current = runScan;
+
+  // Auto-watch interval (does not reset when user types in search or changes filters)
   useEffect(() => {
     if (!watching) return;
     const ms = Math.max(60, prefs.watch_interval_sec) * 1000;
     const id = window.setInterval(() => {
       if (!scanningRef.current) {
-        void runScan(undefined, true);
+        void runScanRef.current(undefined, true);
       }
     }, ms);
     return () => window.clearInterval(id);
-  }, [watching, prefs.watch_interval_sec, runScan]);
+  }, [watching, prefs.watch_interval_sec]);
 
   const handleReloadRecipes = useCallback(async () => {
     if (!isTauriEnv() || reloadingDb) return;

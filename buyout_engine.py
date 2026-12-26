@@ -510,7 +510,7 @@ def analyze_auction_for_buyout(
     active_lots_count = len(matched_lots)
     active_units_total = sum(a for _, a, _ in matched_lots)
     max_lot_amt = max((a for _, a, _ in matched_lots), default=0)
-    is_stackable = (category in STACKABLE_CATEGORIES) or (max_lot_amt > 1) or (qty > 1)
+    is_stackable = (category in STACKABLE_CATEGORIES) or (max_lot_amt > 1)
 
     if not matched_lots:
         if median_sell_unit is not None and median_sell_unit > 0:
@@ -861,8 +861,10 @@ def parse_bulk_item_lines(
                 ptn = val
                 working = (working[: m_ptn.start()] + " " + working[m_ptn.end() :]).strip()
 
-        # 2. Extract explicit quantity: x200, ×200, х200 (Cyrillic), 200 шт, 200шт
+        # 2. Extract explicit quantity: x200, 200x, ×200, х200 (Cyrillic), 200 шт, 200шт
         m_qty = re.search(r"(?:^|\s)[xх×*]\s*(\d{1,6})(?=\s|$)", working, flags=re.IGNORECASE)
+        if not m_qty:
+            m_qty = re.search(r"(?:^|\s)(\d{1,6})\s*[xх×](?=\s|$)", working, flags=re.IGNORECASE)
         if m_qty:
             amount = max(1, int(m_qty.group(1)))
             working = (working[: m_qty.start()] + " " + working[m_qty.end() :]).strip()
@@ -895,14 +897,18 @@ def parse_bulk_item_lines(
                             amount = max(1, int(m_head.group(1)))
                             working = candidate_name
 
-        # 3. Extract quality keyword (искл, редк, особ, необычн, лег, обычн)
+        # 3. Extract quality keyword (skip if full text already matches an exact item name)
         w_low = working.lower()
-        for tok, q_val in _QLT_PARSE_TOKENS:
-            m_q = re.search(rf"(?:^|\s|\[|\(){re.escape(tok)}\.?(?:\]|\)|\s|$)", w_low)
-            if m_q:
-                qlt = q_val
-                working = (working[: m_q.start()] + " " + working[m_q.end() :]).strip()
-                break
+        exact_before_qlt = any(h.name_ru.lower() == w_low for h in catalog.search(working, limit=3))
+        if not exact_before_qlt:
+            for tok, q_val in _QLT_PARSE_TOKENS:
+                m_q = re.search(rf"(?:^|\s|\[|\(){re.escape(tok)}\.?(?:\]|\)|\s|$)", w_low)
+                if m_q:
+                    stripped = (working[: m_q.start()] + " " + working[m_q.end() :]).strip()
+                    if stripped and catalog.search(stripped, limit=3):
+                        qlt = q_val
+                        working = stripped
+                        break
 
         working = re.sub(r"[\[\]\(\)]", " ", working)
         working = re.sub(r"\s+", " ", working).strip(" -—:,")

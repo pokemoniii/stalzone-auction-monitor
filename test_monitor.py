@@ -1673,13 +1673,14 @@ def test_updater_and_dialog_smoke() -> None:
     except RuntimeError as exc:
         assert "403" in str(exc)
 
-    # download_release_asset: valid MZ, size mismatch, invalid header, cancel
+    # download_release_asset: valid MZ, untrusted host block, size mismatch, invalid header, cancel
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         valid_bytes = b"MZ" + b"\x00" * 100
+        valid_base = "https://github.com/pokemoniii/stalzone-auction-monitor/releases/download/v1.1.0"
         progress_calls: list[tuple[int, int]] = []
         out = download_release_asset(
-            "https://ex/app.exe",
+            f"{valid_base}/app.exe",
             tmp_dir / "app.exe",
             expected_size=len(valid_bytes),
             on_progress=lambda d, t: progress_calls.append((d, t)),
@@ -1690,11 +1691,22 @@ def test_updater_and_dialog_smoke() -> None:
         assert out.exists() and out.read_bytes() == valid_bytes
         assert progress_calls[-1] == (len(valid_bytes), len(valid_bytes))
 
+        # Untrusted host must be rejected before download
+        try:
+            download_release_asset(
+                "https://evil.example/app.exe",
+                tmp_dir / "evil.exe",
+                session=_FakeSess(_Resp(200, chunks=[valid_bytes])),
+            )
+            assert False, "Expected RuntimeError on untrusted host"
+        except RuntimeError:
+            pass
+
         # Invalid MZ header -> raises and removes .part
         bad_dest = tmp_dir / "bad.exe"
         try:
             download_release_asset(
-                "https://ex/bad.exe",
+                f"{valid_base}/bad.exe",
                 bad_dest,
                 session=_FakeSess(_Resp(200, chunks=[b"<!DOCTYPE html>"])),
             )
@@ -1707,7 +1719,7 @@ def test_updater_and_dialog_smoke() -> None:
         # Size mismatch -> raises
         try:
             download_release_asset(
-                "https://ex/sz.exe",
+                f"{valid_base}/sz.exe",
                 tmp_dir / "sz.exe",
                 expected_size=999,
                 session=_FakeSess(_Resp(200, chunks=[valid_bytes])),
@@ -1721,7 +1733,7 @@ def test_updater_and_dialog_smoke() -> None:
         cancel_ev.set()
         try:
             download_release_asset(
-                "https://ex/c.exe",
+                f"{valid_base}/c.exe",
                 tmp_dir / "c.exe",
                 cancel_event=cancel_ev,
                 session=_FakeSess(_Resp(200, chunks=[valid_bytes])),
@@ -2434,10 +2446,14 @@ def test_qt_app_and_icon_loader_smoke() -> None:
         win._drawer_btn.click()
         app.processEvents()
         assert not win._side_panel.isHidden()
-        assert win._cat_tree.topLevelItemCount() == len(cat.category_counts()) and len(win._cat_nodes) >= 2
+        expected_nonempty_cats = sum(1 for _, _, cnt in cat.category_counts() if cnt > 0)
+        assert win._cat_tree.topLevelItemCount() == expected_nonempty_cats and len(win._cat_nodes) >= 2
         assert win._cat_tree.objectName() == "catTree"
         vp_ss = win._cat_tree.viewport().styleSheet()
         assert "#0e0f12" in vp_ss or "#0a0d15" in vp_ss
+
+        win.switch_page("hideout")
+        assert win._active_page == "hideout"
 
         win.switch_page("market")
         assert win._active_page == "market"

@@ -1,6 +1,6 @@
 [package]
 name = "stalzone-auction-monitor"
-version = "1.0.0"
+version = "2.5.2"
 description = "STALZONE Auction Monitor (Rust + Tauri v2)"
 edition = "2021"
 
@@ -17,20 +17,18 @@ tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate", "stream", "blocking"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate", "stream"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "ico"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
-anyhow = "1"
 regex = "1"
 parking_lot = "0.12"
 base64 = "0.22"
 urlencoding = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rayon = "1"
-lru = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
 [features]

@@ -1440,13 +1440,23 @@ class QtPlayerViewerPage(QWidget):
     def _retire_worker(self, w: QThread | None) -> None:
         if w is None:
             return
-        if hasattr(w, "cancel"):
-            w.cancel()  # type: ignore[attr-defined]
-        if w.isRunning():
-            self._dying_workers.append(w)
-            w.finished.connect(lambda wk=w: self._dying_workers.remove(wk) if wk in self._dying_workers else None)
-        else:
-            w.deleteLater()
+        try:
+            if hasattr(w, "cancel"):
+                w.cancel()  # type: ignore[attr-defined]
+            if w.isRunning():
+                # Detach parent so destroying QtPlayerViewerPage never triggers Qt fatal QThread abort.
+                w.setParent(None)
+                self._dying_workers.append(w)
+                w.finished.connect(
+                    lambda wk=w: (
+                        self._dying_workers.remove(wk) if wk in self._dying_workers else None,
+                        wk.deleteLater(),
+                    )
+                )
+            else:
+                w.deleteLater()
+        except RuntimeError:
+            pass
 
     def _stop_workers(self) -> None:
         import time
@@ -1454,27 +1464,37 @@ class QtPlayerViewerPage(QWidget):
         active: list[QThread] = []
         for w in (self._profile_worker, self._clan_worker, self._members_worker):
             if w is not None:
-                if hasattr(w, "cancel"):
-                    w.cancel()  # type: ignore[attr-defined]
-                if w.isRunning():
-                    active.append(w)
-                else:
-                    w.deleteLater()
+                try:
+                    if hasattr(w, "cancel"):
+                        w.cancel()  # type: ignore[attr-defined]
+                    if w.isRunning():
+                        w.setParent(None)
+                        active.append(w)
+                    else:
+                        w.deleteLater()
+                except RuntimeError:
+                    pass
         self._profile_worker = None
         self._clan_worker = None
         self._members_worker = None
-        # Also include any previously cancelled threads still finishing
         for w in list(self._dying_workers):
-            if w.isRunning() and w not in active:
-                active.append(w)
-        # Single shared short deadline instead of serial 1500ms * 3 UI freeze
+            try:
+                if w.isRunning() and w not in active:
+                    w.setParent(None)
+                    active.append(w)
+            except RuntimeError:
+                self._dying_workers.remove(w)
         deadline = time.monotonic() + 0.45
         for w in active:
-            rem_ms = int(max(0.0, (deadline - time.monotonic()) * 1000.0))
-            if rem_ms > 0:
-                w.wait(rem_ms)
-            if not w.isRunning() and w in self._dying_workers:
-                self._dying_workers.remove(w)
+            try:
+                rem_ms = int(max(0.0, (deadline - time.monotonic()) * 1000.0))
+                if rem_ms > 0:
+                    w.wait(rem_ms)
+                if not w.isRunning() and w in self._dying_workers:
+                    self._dying_workers.remove(w)
+            except RuntimeError:
+                if w in self._dying_workers:
+                    self._dying_workers.remove(w)
 
     def _save_recent_async(self) -> None:
         snapshot = list(self._recent_entries)

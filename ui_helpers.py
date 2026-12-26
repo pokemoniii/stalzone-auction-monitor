@@ -1785,6 +1785,9 @@ if _QT_AVAILABLE:
             if not self.isVisible() or self._state not in ("running", "paused"):
                 self._timer.stop()
                 return
+            win = self.window()
+            if win is not None and win.isMinimized():
+                return
             self._phase = (self._phase + 0.14) % (2.0 * math.pi)
             self.update()
 

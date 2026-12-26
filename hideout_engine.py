@@ -607,8 +607,13 @@ def build_item_snapshot(
     # 1. Active buyout lots -> sorted (unit_price, amount)
     buyout_pairs: list[tuple[float, int]] = []
     active_units = 0
+    from analyzer import _clean_anomalies, format_remaining_time
+
     for lt in lots_list or ():
         if not isinstance(lt, dict):
+            continue
+        end_t = lt.get("endTime", "")
+        if end_t and format_remaining_time(end_t, now_utc=now) == "истёк":
             continue
         bp = lt.get("buyoutPrice") or lt.get("buyout") or 0
         try:
@@ -652,6 +657,8 @@ def build_item_snapshot(
             recent_unit_prices.append(unit_p)
 
     median_src = recent_unit_prices if len(recent_unit_prices) >= 3 else all_unit_prices[:40]
+    if len(median_src) >= 5:
+        median_src = _clean_anomalies(median_src)
     median_unit = float(statistics.median(median_src)) if median_src else None
 
     return ItemMarketSnapshot(
@@ -892,63 +899,60 @@ def evaluate_all_recipes(
     e_rate = max(0.0, float(energy_price_per_1k)) / 1000.0
     man = manual_prices or {}
 
-    # Memoized best unit craft cost for intermediate items (when use_recursive_craft=True)
-    best_craft_unit_memo: dict[str, float | None] = {}
-    visiting: set[str] = set()
-
-    def _best_unit_acquire_cost(item_id: str, tradable: bool, qty: int) -> tuple[float | None, float | None, float | None]:
-        """Return (best_unit, auction_unit, craft_unit) for an intermediate item."""
-        if item_id in man:
-            p = float(man[item_id])
-            return p, None, None
-
-        snap = snapshots.get(item_id)
-        auc_u: float | None = None
-        if tradable:
-            auc_u, _src, _lbl, _ins = _pick_auction_buy_unit(snap, qty, buy_basis)
-
-        craft_u: float | None = None
-        if use_recursive_craft:
-            craft_u = _best_craft_unit(item_id)
-
-        if auc_u is not None and craft_u is not None:
-            return min(auc_u, craft_u), auc_u, craft_u
-        if auc_u is not None:
-            return auc_u, auc_u, None
-        return craft_u, None, craft_u
-
-    def _best_craft_unit(item_id: str) -> float | None:
-        if item_id in best_craft_unit_memo:
-            return best_craft_unit_memo[item_id]
-        sub_recs = hideout_catalog.recipes_by_result.get(item_id)
-        if not sub_recs or item_id in visiting:
-            return None
-        visiting.add(item_id)
-        best: float | None = None
-        try:
-            for sr in sub_recs:
-                sub_total = sr.energy * e_rate
+    # Iterative fixed-point relaxation over all recipes (exact and order-independent even with cycles).
+    # Maps item_id -> (best_craft_unit_cost, craft_unit_energy).
+    best_craft: dict[str, tuple[float, float]] = {}
+    if use_recursive_craft:
+        for _pass in range(12):
+            changed = False
+            for sr in hideout_catalog.recipes:
+                if sr.result_amount <= 0:
+                    continue
+                sub_cost = sr.energy * e_rate
+                sub_energy = float(sr.energy)
                 ok = True
                 for ing in sr.ingredients:
-                    u, _au, _cu = _best_unit_acquire_cost(ing.item_id, ing.tradable, ing.amount)
-                    if u is None:
-                        ok = False
-                        break
-                    sub_total += u * ing.amount
-                if ok and sr.result_amount > 0:
-                    unit_c = sub_total / sr.result_amount
-                    if best is None or unit_c < best:
-                        best = unit_c
-        finally:
-            visiting.discard(item_id)
-        best_craft_unit_memo[item_id] = best
-        return best
+                    if ing.item_id in man:
+                        u, ue = float(man[ing.item_id]), 0.0
+                    else:
+                        auc_u: float | None = None
+                        if ing.tradable:
+                            auc_u, _src, _lbl, _ins = _pick_auction_buy_unit(
+                                snapshots.get(ing.item_id),
+                                ing.amount * batch_n,
+                                buy_basis,
+                            )
+                        craft_pair = best_craft.get(ing.item_id)
+                        if auc_u is not None and craft_pair is not None:
+                            if craft_pair[0] < auc_u * 0.995:
+                                u, ue = craft_pair
+                            else:
+                                u, ue = auc_u, 0.0
+                        elif auc_u is not None:
+                            u, ue = auc_u, 0.0
+                        elif craft_pair is not None:
+                            u, ue = craft_pair
+                        else:
+                            ok = False
+                            break
+                    sub_cost += u * ing.amount
+                    sub_energy += ue * ing.amount
+                if ok:
+                    unit_c = sub_cost / sr.result_amount
+                    unit_e = sub_energy / sr.result_amount
+                    prev = best_craft.get(sr.result_id)
+                    if prev is None or unit_c + 1e-6 < prev[0]:
+                        best_craft[sr.result_id] = (unit_c, unit_e)
+                        changed = True
+            if not changed:
+                break
 
     results: dict[str, RecipeEvaluation] = {}
 
     for rec in hideout_catalog.recipes:
         ing_evals: list[IngredientEval] = []
         ing_cost_sum = 0.0
+        subcraft_energy_sum = 0.0
         missing_ing = 0
         has_non_auc = False
         used_subcraft = False
@@ -983,8 +987,9 @@ def evaluate_all_recipes(
 
             if not comp.tradable:
                 has_non_auc = True
-                craft_u = _best_craft_unit(comp.item_id) if use_recursive_craft else None
-                if craft_u is not None:
+                craft_pair = best_craft.get(comp.item_id) if use_recursive_craft else None
+                if craft_pair is not None:
+                    craft_u, craft_ue = craft_pair
                     used_subcraft = True
                     ing_evals.append(
                         IngredientEval(
@@ -1004,6 +1009,7 @@ def evaluate_all_recipes(
                         )
                     )
                     ing_cost_sum += craft_u * req_qty
+                    subcraft_energy_sum += craft_ue * req_qty
                 else:
                     missing_ing += 1
                     ing_evals.append(
@@ -1025,9 +1031,11 @@ def evaluate_all_recipes(
                 continue
 
             auc_u, auc_src, auc_lbl, insuff = _pick_auction_buy_unit(snap, req_qty, buy_basis)
-            craft_u = _best_craft_unit(comp.item_id) if use_recursive_craft else None
+            craft_pair = best_craft.get(comp.item_id) if use_recursive_craft else None
+            craft_u = craft_pair[0] if craft_pair is not None else None
 
-            if craft_u is not None and (auc_u is None or craft_u < auc_u * 0.995):
+            if craft_pair is not None and (auc_u is None or craft_pair[0] < auc_u * 0.995):
+                craft_u, craft_ue = craft_pair
                 used_subcraft = True
                 ing_evals.append(
                     IngredientEval(
@@ -1049,6 +1057,7 @@ def evaluate_all_recipes(
                     )
                 )
                 ing_cost_sum += craft_u * req_qty
+                subcraft_energy_sum += craft_ue * req_qty
             elif auc_u is not None:
                 ing_evals.append(
                     IngredientEval(
@@ -1118,7 +1127,7 @@ def evaluate_all_recipes(
             profit = sell_total_net - total_cost
             if total_cost > 0:
                 roi_pct = (profit / total_cost) * 100.0
-            total_energy = rec.energy * batch_n
+            total_energy = rec.energy * batch_n + subcraft_energy_sum
             if total_energy > 0:
                 profit_per_1k_e = profit / (total_energy / 1000.0)
 

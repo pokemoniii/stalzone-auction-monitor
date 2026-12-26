@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -81,15 +82,21 @@ pub fn atomic_write_json<T: Serialize + ?Sized>(
         .collect::<String>();
     let tmp = path.with_file_name(format!("{file_name}.{pid}.{tid}.tmp"));
 
-    let raw = if pretty {
-        serde_json::to_string_pretty(payload)?
-    } else {
-        serde_json::to_string(payload)?
-    };
+    let write_res = (|| -> Result<(), AppError> {
+        let file = fs::File::create(&tmp)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        if pretty {
+            serde_json::to_writer_pretty(&mut writer, payload)?;
+        } else {
+            serde_json::to_writer(&mut writer, payload)?;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
 
-    if let Err(err) = fs::write(&tmp, raw.as_bytes()) {
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(err.into());
+        return Err(err);
     }
 
     let mut last_err: Option<std::io::Error> = None;
@@ -441,10 +448,18 @@ pub struct TierSummaryRow {
     pub label: String,
     pub sales_count: usize,
     pub median_unit: Option<f64>,
+    #[serde(default)]
+    pub p25_unit: Option<f64>,
+    #[serde(default)]
+    pub p75_unit: Option<f64>,
     pub min_unit: Option<f64>,
     pub max_unit: Option<f64>,
     pub min_ask_unit: Option<f64>,
     pub active_lots: usize,
+    #[serde(default)]
+    pub sales_24h: usize,
+    #[serde(default)]
+    pub sales_72h: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

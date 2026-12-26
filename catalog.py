@@ -480,29 +480,37 @@ class ItemCatalog:
         force_refresh: bool = False,
         max_age_sec: int = 86400,
         excluded_ids: set[str] | None = None,
+        *,
+        local_only: bool = False,
     ) -> "ItemCatalog":
         path = Path(cache_path)
         raw_entries: list[dict] | None = None
 
         if not force_refresh and path.exists():
             age = time.time() - path.stat().st_mtime
-            if age < max_age_sec:
+            if local_only or age < max_age_sec:
                 try:
-                    raw_entries = json.loads(path.read_text(encoding="utf-8"))
+                    loaded = json.loads(path.read_bytes())
+                    if isinstance(loaded, list) and loaded:
+                        raw_entries = loaded
                 except Exception:
                     raw_entries = None
 
-        if raw_entries is None:
+        if raw_entries is None and not local_only:
             last_err: Exception | None = None
             for url in LISTING_URLS:
                 try:
                     resp = requests.get(url, timeout=15)
                     resp.raise_for_status()
-                    raw_entries = resp.json()
+                    cand = resp.json()
+                    if not isinstance(cand, list) or not parse_listing_entries(cand):
+                        raise ValueError("Invalid listing payload schema")
+                    raw_entries = cand
                     path.parent.mkdir(parents=True, exist_ok=True)
                     tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                     try:
-                        tmp_path.write_text(json.dumps(raw_entries, ensure_ascii=False), encoding="utf-8")
+                        with open(tmp_path, "w", encoding="utf-8", buffering=512 * 1024) as f:
+                            json.dump(raw_entries, f, ensure_ascii=False)
                         os.replace(tmp_path, path)
                     except Exception:
                         try:
@@ -514,18 +522,23 @@ class ItemCatalog:
                     break
                 except Exception as exc:
                     last_err = exc
+        else:
+            last_err = None
+
+        if raw_entries is None:
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_bytes())
+                    if isinstance(loaded, list) and loaded:
+                        raw_entries = loaded
+                except Exception:
+                    raw_entries = None
             if raw_entries is None:
-                if path.exists():
-                    try:
-                        raw_entries = json.loads(path.read_text(encoding="utf-8"))
-                    except Exception:
-                        raw_entries = None
-                if raw_entries is None:
-                    bundled = resolve_local_asset_path("assets/loot_bundle/listing_ru.json")
-                    if bundled is not None:
-                        raw_entries = json.loads(bundled.read_text(encoding="utf-8"))
-                    else:
-                        raise RuntimeError(f"Не удалось скачать каталог предметов: {last_err}")
+                bundled = resolve_local_asset_path("assets/loot_bundle/listing_ru.json")
+                if bundled is not None:
+                    raw_entries = json.loads(bundled.read_bytes())
+                else:
+                    raise RuntimeError(f"Не удалось скачать каталог предметов: {last_err}")
 
         parsed = parse_listing_entries(raw_entries)
         existing_ids = {it.item_id for it in parsed}

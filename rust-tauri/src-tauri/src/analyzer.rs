@@ -1495,6 +1495,8 @@ pub fn analyze_item_market(
 
     let mut sales = Vec::new();
     let mut by_tier_sales: HashMap<(i32, i32), Vec<f64>> = HashMap::new();
+    let mut by_tier_24h: HashMap<(i32, i32), usize> = HashMap::new();
+    let mut by_tier_72h: HashMap<(i32, i32), usize> = HashMap::new();
     let mut sales_24h = 0usize;
     let mut sales_72h = 0usize;
     let mut volume_rub_24h = 0.0f64;
@@ -1527,9 +1529,11 @@ pub fn analyze_item_market(
         if let Some(d) = dt {
             if d >= cutoff_72h {
                 sales_72h += 1;
+                *by_tier_72h.entry((qlt, ptn)).or_insert(0) += 1;
             }
             if d >= cutoff_24h {
                 sales_24h += 1;
+                *by_tier_24h.entry((qlt, ptn)).or_insert(0) += 1;
                 volume_rub_24h += price as f64;
             }
         }
@@ -1633,16 +1637,25 @@ pub fn analyze_item_market(
                 .get(&(qlt, ptn))
                 .map(|&(c, m)| (c, Some(m)))
                 .unwrap_or((0, None));
+            let clean_tier = if hide_outliers && sorted.len() >= 5 {
+                clean_anomalies(&sorted)
+            } else {
+                sorted.clone()
+            };
             TierSummaryRow {
                 qlt,
                 ptn,
                 label: format_tier_label(qlt, ptn),
                 sales_count: sorted.len(),
-                median_unit: (!sorted.is_empty()).then(|| sorted_median(&sorted)),
-                min_unit: sorted.first().copied(),
-                max_unit: sorted.last().copied(),
+                median_unit: (!clean_tier.is_empty()).then(|| percentile(&clean_tier, 0.50)),
+                p25_unit: (!clean_tier.is_empty()).then(|| percentile(&clean_tier, 0.25)),
+                p75_unit: (!clean_tier.is_empty()).then(|| percentile(&clean_tier, 0.75)),
+                min_unit: clean_tier.first().copied(),
+                max_unit: clean_tier.last().copied(),
                 min_ask_unit: min_ask,
                 active_lots: active_count,
+                sales_24h: by_tier_24h.get(&(qlt, ptn)).copied().unwrap_or(0),
+                sales_72h: by_tier_72h.get(&(qlt, ptn)).copied().unwrap_or(0),
             }
         })
         .collect();
@@ -1855,12 +1868,39 @@ pub fn merge_history_prices(existing: &[Value], incoming: &[Value], max_entries:
 #[derive(Debug, Clone, Default)]
 struct HistoryCacheEntry {
     ts: f64,
-    prices: Vec<Value>,
+    prices: std::sync::Arc<Vec<Value>>,
+}
+
+#[derive(Serialize)]
+struct HistoryCacheEntrySer<'a> {
+    ts: f64,
+    prices: &'a [Value],
+}
+
+#[derive(Serialize)]
+struct HistoryCacheFileSer<'a> {
+    _schema: u32,
+    _compacted: bool,
+    entries: HashMap<String, HistoryCacheEntrySer<'a>>,
+}
+
+#[derive(Serialize)]
+struct DeadCacheFileSer {
+    _schema: u32,
+    entries: HashMap<String, f64>,
+}
+
+#[derive(Serialize)]
+struct NonAuctionFileSer {
+    _schema: u32,
+    excluded: HashMap<String, String>,
+    tradable: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct DeadCacheEntry {
     ts: f64,
+    #[allow(dead_code)]
     reason: String,
 }
 
@@ -1937,7 +1977,13 @@ impl DiskCache {
                             .and_then(Value::as_array)
                             .cloned()
                             .unwrap_or_default();
-                        map.insert(k.clone(), HistoryCacheEntry { ts, prices });
+                        map.insert(
+                            k.clone(),
+                            HistoryCacheEntry {
+                                ts,
+                                prices: std::sync::Arc::new(prices),
+                            },
+                        );
                     }
                 }
             }
@@ -1954,7 +2000,15 @@ impl DiskCache {
                     if k.starts_with('_') {
                         continue;
                     }
-                    if let Some(obj) = v.as_object() {
+                    if let Some(ts) = v.as_f64() {
+                        map.insert(
+                            k.clone(),
+                            DeadCacheEntry {
+                                ts,
+                                reason: String::new(),
+                            },
+                        );
+                    } else if let Some(obj) = v.as_object() {
                         let ts = safe_f64(obj.get("ts"), 0.0);
                         let reason = obj
                             .get("reason")
@@ -1991,7 +2045,7 @@ impl DiskCache {
         let map = self.history.read();
         let entry = map.get(&key)?;
         if (unix_now_sec() - entry.ts) <= self.history_ttl_sec {
-            Some(entry.prices.clone())
+            Some((*entry.prices).clone())
         } else {
             None
         }
@@ -1999,7 +2053,7 @@ impl DiskCache {
 
     pub fn get_history_any_age(&self, item_id: &str, mode: &str, region: &str) -> Option<Vec<Value>> {
         let key = Self::ns_key(mode, region, item_id);
-        self.history.read().get(&key).map(|e| e.prices.clone())
+        self.history.read().get(&key).map(|e| (*e.prices).clone())
     }
 
     pub fn get_history_max_age(
@@ -2013,7 +2067,7 @@ impl DiskCache {
         let map = self.history.read();
         let entry = map.get(&key)?;
         if (unix_now_sec() - entry.ts) <= max_age_sec {
-            Some(entry.prices.clone())
+            Some((*entry.prices).clone())
         } else {
             None
         }
@@ -2022,11 +2076,21 @@ impl DiskCache {
     pub fn set_history(&self, item_id: &str, prices: Vec<Value>, mode: &str, region: &str) {
         let key = Self::ns_key(mode, region, item_id);
         let slim = compact_history(&prices);
-        self.history.write().insert(
+        let mut map = self.history.write();
+        let merged = if let Some(prev) = map.get(&key) {
+            if !prev.prices.is_empty() && !slim.is_empty() {
+                merge_history_prices(&prev.prices, &slim, 4000)
+            } else {
+                slim
+            }
+        } else {
+            slim
+        };
+        map.insert(
             key,
             HistoryCacheEntry {
                 ts: unix_now_sec(),
-                prices: slim,
+                prices: std::sync::Arc::new(merged),
             },
         );
         self.history_dirty.store(true, Ordering::Release);
@@ -2109,38 +2173,77 @@ impl DiskCache {
 
     pub fn save_if_dirty(&self) {
         if self.history_dirty.swap(false, Ordering::AcqRel) {
-            let mut entries = serde_json::Map::new();
-            for (k, v) in self.history.read().iter() {
+            // Snapshot Arc handles quickly under read lock, then serialize off-lock without cloning Value trees.
+            let snapshot: Vec<(String, f64, std::sync::Arc<Vec<Value>>)> = self
+                .history
+                .read()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.ts, std::sync::Arc::clone(&v.prices)))
+                .collect();
+            let mut entries: HashMap<String, HistoryCacheEntrySer<'_>> =
+                HashMap::with_capacity(snapshot.len());
+            for (k, ts, prices) in &snapshot {
                 entries.insert(
                     k.clone(),
-                    json!({ "ts": v.ts, "prices": v.prices }),
+                    HistoryCacheEntrySer {
+                        ts: *ts,
+                        prices: prices.as_slice(),
+                    },
                 );
             }
-            let payload = json!({ "_schema": 2, "_compacted": true, "entries": entries });
-            let _ = atomic_write_json(&self.history_path, &payload, false);
+            let payload = HistoryCacheFileSer {
+                _schema: 2,
+                _compacted: true,
+                entries,
+            };
+            if atomic_write_json(&self.history_path, &payload, false).is_err() {
+                self.history_dirty.store(true, Ordering::Release);
+            }
         }
 
         if self.dead_dirty.swap(false, Ordering::AcqRel) {
-            let mut entries = serde_json::Map::new();
-            for (k, v) in self.dead.read().iter() {
-                entries.insert(
-                    k.clone(),
-                    json!({ "ts": v.ts, "reason": v.reason }),
-                );
+            let cutoff = unix_now_sec() - self.dead_ttl_sec;
+            let entries: HashMap<String, f64> = {
+                let mut map = self.dead.write();
+                map.retain(|_, v| v.ts >= cutoff);
+                map.iter().map(|(k, v)| (k.clone(), v.ts)).collect()
+            };
+            let payload = DeadCacheFileSer {
+                _schema: 2,
+                entries,
+            };
+            if atomic_write_json(&self.dead_path, &payload, false).is_err() {
+                self.dead_dirty.store(true, Ordering::Release);
             }
-            let payload = json!({ "_schema": 2, "entries": entries });
-            let _ = atomic_write_json(&self.dead_path, &payload, false);
         }
 
         if self.non_auction_dirty.swap(false, Ordering::AcqRel) {
-            let na = self.non_auction.read();
-            let payload = json!({
-                "_schema": 2,
-                "excluded": na.excluded,
-                "tradable": na.tradable,
-            });
-            let _ = atomic_write_json(&self.non_auction_path, &payload, false);
+            let payload = {
+                let na = self.non_auction.read();
+                NonAuctionFileSer {
+                    _schema: 2,
+                    excluded: na.excluded.clone(),
+                    tradable: na.tradable.clone(),
+                }
+            };
+            if atomic_write_json(&self.non_auction_path, &payload, false).is_err() {
+                self.non_auction_dirty.store(true, Ordering::Release);
+            }
         }
+    }
+
+    pub async fn save_if_dirty_async(self: &std::sync::Arc<Self>) {
+        if !self.history_dirty.load(Ordering::Acquire)
+            && !self.dead_dirty.load(Ordering::Acquire)
+            && !self.non_auction_dirty.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let me = std::sync::Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            me.save_if_dirty();
+        })
+        .await;
     }
 }
 
