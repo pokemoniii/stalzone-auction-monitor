@@ -18,7 +18,14 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { clearMonitorDeals, fmtCompactRub, fmtRub, getDealOrderBook } from "../api";
+import {
+  clearMonitorDeals,
+  fmtCompactRub,
+  fmtRub,
+  getDealOrderBook,
+  pickCustomSoundFile,
+  readAudioDataUrl,
+} from "../api";
 import { CategoryDrawer } from "../components/CategoryDrawer";
 import { ItemIcon } from "../components/ItemIcon";
 import { RichTooltip } from "../components/RichTooltip";
@@ -110,44 +117,194 @@ function dealSoundTier(deal: DealResult): DealSoundTier {
   return 1;
 }
 
-/**
- * Pleasant synthesized Web Audio chimes scaled by deal quality/profit tier:
- * - Tier 1 (normal): warm 2-note chime (C5 -> E5)
- * - Tier 2 (good): bright 3-note major arpeggio (C5 -> E5 -> G5)
- * - Tier 3 (jackpot/watchlist): shimmering 5-note arpeggio (C5 -> E5 -> G5 -> B5 -> D6)
- */
-function playDealChime(tier: DealSoundTier = 1) {
+export const SOUND_PRESETS: { id: string; label: string }[] = [
+  { id: "kawaii", label: "Кавай (Аниме-синт)" },
+  { id: "crystal", label: "Кристалл (Хорд)" },
+  { id: "arcade", label: "Аркада (8-bit)" },
+  { id: "sonar", label: "Сонар (Тактический)" },
+  { id: "bell", label: "Колокол (Глубокий)" },
+  { id: "custom", label: "Свой файл (.wav / .mp3)" },
+];
+
+type SynthNote = {
+  f0: number;
+  f1?: number;
+  delay: number;
+  dur: number;
+  gain: number;
+  type: OscillatorType;
+};
+
+const _customAudioCache = new Map<string, string>();
+let _activeCustomAudio: HTMLAudioElement | null = null;
+
+async function playCustomAudioFile(path: string): Promise<boolean> {
+  if (!path || !path.trim()) return false;
+  try {
+    let dataUrl = _customAudioCache.get(path);
+    if (!dataUrl) {
+      dataUrl = await readAudioDataUrl(path);
+      _customAudioCache.set(path, dataUrl);
+    }
+    if (_activeCustomAudio) {
+      _activeCustomAudio.pause();
+      _activeCustomAudio.currentTime = 0;
+    }
+    const audio = new Audio(dataUrl);
+    audio.volume = 0.85;
+    _activeCustomAudio = audio;
+    await audio.play();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getPresetNotes(preset: string, tier: DealSoundTier): SynthNote[] {
+  if (preset === "kawaii") {
+    if (tier === 1) {
+      return [
+        { f0: 784, f1: 987.77, delay: 0.0, dur: 0.14, gain: 0.085, type: "sine" },
+        { f0: 1568, f1: 1975.5, delay: 0.0, dur: 0.12, gain: 0.03, type: "triangle" },
+        { f0: 1046.5, f1: 1174.66, delay: 0.1, dur: 0.24, gain: 0.09, type: "sine" },
+        { f0: 2093, f1: 2349.32, delay: 0.1, dur: 0.18, gain: 0.032, type: "sine" },
+      ];
+    }
+    if (tier === 2) {
+      return [
+        { f0: 784, f1: 880, delay: 0.0, dur: 0.12, gain: 0.08, type: "sine" },
+        { f0: 987.77, f1: 1174.66, delay: 0.08, dur: 0.16, gain: 0.085, type: "triangle" },
+        { f0: 1318.5, f1: 1567.98, delay: 0.16, dur: 0.28, gain: 0.095, type: "sine" },
+        { f0: 2637, f1: 3135.96, delay: 0.16, dur: 0.22, gain: 0.035, type: "sine" },
+      ];
+    }
+    return [
+      { f0: 784, f1: 880, delay: 0.0, dur: 0.11, gain: 0.075, type: "sine" },
+      { f0: 987.77, f1: 1046.5, delay: 0.065, dur: 0.13, gain: 0.08, type: "triangle" },
+      { f0: 1174.66, f1: 1318.5, delay: 0.13, dur: 0.15, gain: 0.085, type: "triangle" },
+      { f0: 1567.98, f1: 1760, delay: 0.195, dur: 0.22, gain: 0.09, type: "sine" },
+      { f0: 2093, f1: 2093, delay: 0.26, dur: 0.36, gain: 0.088, type: "sine" },
+      { f0: 3135.96, f1: 3135.96, delay: 0.26, dur: 0.28, gain: 0.035, type: "sine" },
+    ];
+  }
+
+  if (preset === "arcade") {
+    if (tier === 1) {
+      return [
+        { f0: 987.77, delay: 0.0, dur: 0.08, gain: 0.055, type: "square" },
+        { f0: 1318.51, delay: 0.08, dur: 0.22, gain: 0.06, type: "square" },
+      ];
+    }
+    if (tier === 2) {
+      return [
+        { f0: 659.25, delay: 0.0, dur: 0.07, gain: 0.05, type: "square" },
+        { f0: 783.99, delay: 0.07, dur: 0.07, gain: 0.055, type: "square" },
+        { f0: 1318.51, delay: 0.14, dur: 0.09, gain: 0.058, type: "square" },
+        { f0: 1046.5, delay: 0.22, dur: 0.08, gain: 0.055, type: "square" },
+        { f0: 1567.98, delay: 0.29, dur: 0.24, gain: 0.06, type: "square" },
+      ];
+    }
+    return [
+      { f0: 523.25, delay: 0.0, dur: 0.06, gain: 0.05, type: "square" },
+      { f0: 659.25, delay: 0.055, dur: 0.06, gain: 0.05, type: "square" },
+      { f0: 783.99, delay: 0.11, dur: 0.06, gain: 0.055, type: "square" },
+      { f0: 1046.5, delay: 0.165, dur: 0.07, gain: 0.058, type: "square" },
+      { f0: 1318.51, delay: 0.22, dur: 0.08, gain: 0.058, type: "square" },
+      { f0: 1567.98, delay: 0.28, dur: 0.1, gain: 0.06, type: "square" },
+      { f0: 2093.0, delay: 0.35, dur: 0.28, gain: 0.062, type: "square" },
+    ];
+  }
+
+  if (preset === "sonar") {
+    if (tier === 1) {
+      return [
+        { f0: 880, f1: 875, delay: 0.0, dur: 0.36, gain: 0.085, type: "sine" },
+        { f0: 1760, f1: 1750, delay: 0.0, dur: 0.14, gain: 0.025, type: "sine" },
+      ];
+    }
+    if (tier === 2) {
+      return [
+        { f0: 880, f1: 875, delay: 0.0, dur: 0.2, gain: 0.08, type: "sine" },
+        { f0: 1174.66, f1: 1170, delay: 0.14, dur: 0.34, gain: 0.09, type: "sine" },
+        { f0: 2349.32, f1: 2340, delay: 0.14, dur: 0.16, gain: 0.025, type: "sine" },
+      ];
+    }
+    return [
+      { f0: 660, delay: 0.0, dur: 0.12, gain: 0.075, type: "sine" },
+      { f0: 880, delay: 0.11, dur: 0.12, gain: 0.08, type: "sine" },
+      { f0: 1320, f1: 1315, delay: 0.22, dur: 0.42, gain: 0.095, type: "sine" },
+      { f0: 2640, f1: 2630, delay: 0.22, dur: 0.22, gain: 0.03, type: "sine" },
+    ];
+  }
+
+  if (preset === "bell") {
+    const bellHit = (base: number, delay: number, dur: number, gain: number): SynthNote[] => [
+      { f0: base, delay, dur, gain, type: "sine" },
+      { f0: base * 2.0, delay, dur: dur * 0.72, gain: gain * 0.45, type: "sine" },
+      { f0: base * 2.756, delay, dur: dur * 0.45, gain: gain * 0.25, type: "sine" },
+      { f0: base * 4.07, delay, dur: dur * 0.28, gain: gain * 0.14, type: "sine" },
+    ];
+    if (tier === 1) return bellHit(587.33, 0.0, 0.45, 0.085);
+    if (tier === 2) return [...bellHit(587.33, 0.0, 0.36, 0.075), ...bellHit(880, 0.16, 0.48, 0.085)];
+    return [
+      ...bellHit(587.33, 0.0, 0.32, 0.07),
+      ...bellHit(739.99, 0.13, 0.34, 0.075),
+      ...bellHit(1174.66, 0.26, 0.56, 0.09),
+    ];
+  }
+
+  // "crystal" (default fallback)
+  if (tier === 3) {
+    return [
+      { f0: 523.25, delay: 0.0, dur: 0.34, gain: 0.075, type: "triangle" },
+      { f0: 659.25, delay: 0.07, dur: 0.36, gain: 0.075, type: "triangle" },
+      { f0: 783.99, delay: 0.14, dur: 0.38, gain: 0.08, type: "triangle" },
+      { f0: 987.77, delay: 0.21, dur: 0.42, gain: 0.075, type: "sine" },
+      { f0: 1174.66, delay: 0.28, dur: 0.52, gain: 0.085, type: "sine" },
+      { f0: 2349.32, delay: 0.28, dur: 0.34, gain: 0.03, type: "sine" },
+    ];
+  }
+  if (tier === 2) {
+    return [
+      { f0: 523.25, delay: 0.0, dur: 0.28, gain: 0.07, type: "triangle" },
+      { f0: 659.25, delay: 0.08, dur: 0.32, gain: 0.075, type: "triangle" },
+      { f0: 783.99, delay: 0.16, dur: 0.42, gain: 0.08, type: "sine" },
+      { f0: 1567.98, delay: 0.16, dur: 0.28, gain: 0.03, type: "sine" },
+    ];
+  }
+  return [
+    { f0: 523.25, delay: 0.0, dur: 0.24, gain: 0.06, type: "triangle" },
+    { f0: 659.25, delay: 0.09, dur: 0.32, gain: 0.065, type: "sine" },
+    { f0: 1318.51, delay: 0.09, dur: 0.2, gain: 0.024, type: "sine" },
+  ];
+}
+
+function playDealChime(
+  tier: DealSoundTier = 1,
+  preset: string = "kawaii",
+  customPath: string = ""
+) {
+  if (preset === "custom" && customPath) {
+    void playCustomAudioFile(customPath).then((ok) => {
+      if (!ok) playDealChime(tier, "kawaii", "");
+    });
+    return;
+  }
   const ctx = getSharedAudioCtx();
   if (!ctx) return;
   try {
     const now = ctx.currentTime;
-    const notes: { freq: number; delay: number; dur: number; gain: number; type: OscillatorType }[] =
-      tier === 3
-        ? [
-            { freq: 523.25, delay: 0.0, dur: 0.34, gain: 0.075, type: "triangle" },
-            { freq: 659.25, delay: 0.07, dur: 0.36, gain: 0.075, type: "triangle" },
-            { freq: 783.99, delay: 0.14, dur: 0.38, gain: 0.08, type: "triangle" },
-            { freq: 987.77, delay: 0.21, dur: 0.42, gain: 0.075, type: "sine" },
-            { freq: 1174.66, delay: 0.28, dur: 0.52, gain: 0.085, type: "sine" },
-          ]
-        : tier === 2
-        ? [
-            { freq: 523.25, delay: 0.0, dur: 0.28, gain: 0.07, type: "triangle" },
-            { freq: 659.25, delay: 0.08, dur: 0.32, gain: 0.075, type: "triangle" },
-            { freq: 783.99, delay: 0.16, dur: 0.42, gain: 0.08, type: "sine" },
-          ]
-        : [
-            { freq: 523.25, delay: 0.0, dur: 0.24, gain: 0.06, type: "sine" },
-            { freq: 659.25, delay: 0.09, dur: 0.32, gain: 0.065, type: "sine" },
-          ];
-
+    const notes = getPresetNotes(preset, tier);
     for (const n of notes) {
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
       osc.type = n.type;
-      osc.frequency.setValueAtTime(n.freq, now + n.delay);
+      osc.frequency.setValueAtTime(n.f0, now + n.delay);
+      if (n.f1 != null && n.f1 !== n.f0) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, n.f1), now + n.delay + n.dur);
+      }
       g.gain.setValueAtTime(0.0001, now + n.delay);
-      g.gain.linearRampToValueAtTime(n.gain, now + n.delay + 0.015);
+      g.gain.linearRampToValueAtTime(n.gain, now + n.delay + 0.012);
       g.gain.exponentialRampToValueAtTime(0.0001, now + n.delay + n.dur);
       osc.connect(g);
       g.connect(ctx.destination);
@@ -280,13 +437,21 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
       }
     }
     if (bestTier > 0 && config.sound_enabled) {
-      playDealChime(bestTier as DealSoundTier);
+      playDealChime(
+        bestTier as DealSoundTier,
+        config.sound_preset || "kawaii",
+        config.sound_custom_path || ""
+      );
     }
-  }, [deals, config.sound_enabled]);
+  }, [deals, config.sound_enabled, config.sound_preset, config.sound_custom_path]);
 
   // Fetch order book when selecting a deal (guarded against out-of-order responses)
   const obReqIdRef = useRef(0);
-  const handleInspectOrderBook = async (deal: DealResult) => {
+  const handleInspectOrderBook = async (deal: DealResult, allowToggle = false) => {
+    if (allowToggle && activeDeal?.lot_key === deal.lot_key) {
+      setActiveDeal(null);
+      return;
+    }
     const reqId = ++obReqIdRef.current;
     setActiveDeal(deal);
     setOrderBookTab("book");
@@ -399,10 +564,27 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
 
   const handleTestSound = () => {
     const tier = testChimeTierRef.current;
-    playDealChime(tier);
+    playDealChime(tier, config.sound_preset || "kawaii", config.sound_custom_path || "");
     const label = tier === 1 ? "обычная сделка" : tier === 2 ? "хорошая сделка" : "топ / избранное";
     onShowToast?.(`Тест звука (${tier}/3): ${label}`);
     testChimeTierRef.current = (tier === 3 ? 1 : tier + 1) as DealSoundTier;
+  };
+
+  const handlePickCustomSound = async () => {
+    try {
+      const picked = await pickCustomSoundFile();
+      if (picked) {
+        onConfigChange({
+          ...config,
+          sound_preset: "custom",
+          sound_custom_path: picked,
+        });
+        playDealChime(2, "custom", picked);
+        onShowToast?.("Свой звук выбран");
+      }
+    } catch (err) {
+      onShowToast?.(err instanceof Error ? err.message : "Не удалось выбрать файл");
+    }
   };
 
   const allowedUpgradesSet = useMemo(() => {
@@ -1242,6 +1424,66 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                 <span>Звуковое уведомление о новых сделках</span>
               </label>
 
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <span className="muted" style={{ fontSize: 11 }}>
+                  Звук уведомления
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <select
+                    className="select"
+                    style={{ flex: 1, fontSize: 12 }}
+                    value={config.sound_preset || "kawaii"}
+                    onChange={(e) => {
+                      const nextPreset = e.target.value;
+                      onConfigChange({ ...config, sound_preset: nextPreset });
+                      if (nextPreset !== "custom") {
+                        playDealChime(2, nextPreset, "");
+                      }
+                    }}
+                  >
+                    {SOUND_PRESETS.map((sp) => (
+                      <option key={sp.id} value={sp.id}>
+                        {sp.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={handleTestSound}
+                    title="Прослушать выбранный звук (перебирает 3 уровня)"
+                  >
+                    ▶
+                  </button>
+                </div>
+                {(config.sound_preset || "kawaii") === "custom" && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span
+                      className="muted"
+                      style={{
+                        flex: 1,
+                        fontSize: 11,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={config.sound_custom_path || ""}
+                    >
+                      {config.sound_custom_path
+                        ? config.sound_custom_path.split(/[\\/]/).pop()
+                        : "Файл не выбран"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handlePickCustomSound}
+                    >
+                      Выбрать...
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <label
                 style={{
                   display: "flex",
@@ -1377,6 +1619,12 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                 <article
                   key={deal.lot_key}
                   className="card"
+                  onClick={() => handleInspectOrderBook(deal, true)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    copyDealName(deal.item_name || deal.display_name);
+                  }}
+                  title="Клик — открыть мини-сводку (стакан и история) · Двойной клик — скопировать название"
                   style={{
                     padding: "10px 12px",
                     borderLeft: `3px solid ${borderColor}`,
@@ -1387,6 +1635,7 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                     gridTemplateColumns: "auto minmax(180px, 1.4fr) auto auto auto",
                     alignItems: "center",
                     gap: 12,
+                    cursor: "pointer",
                   }}
                 >
                   {/* Icon */}
@@ -1585,7 +1834,11 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                   </RichTooltip>
 
                   {/* Actions */}
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <div
+                    style={{ display: "flex", alignItems: "center", gap: 4 }}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
                     <RichTooltip
                       placement="top"
                       title="Скопировать название"
@@ -1611,21 +1864,6 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                         onClick={() => toggleWatchlist(deal.item_id)}
                       >
                         <Star size={14} fill={isWatched ? "currentColor" : "none"} />
-                      </button>
-                    </RichTooltip>
-
-                    <RichTooltip
-                      placement="top"
-                      title="Стакан и история продаж"
-                      body="Посмотреть все активные лоты этого предмета и последние продажи."
-                    >
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => handleInspectOrderBook(deal)}
-                      >
-                        <BookOpen size={13} />
-                        <span>Стакан</span>
                       </button>
                     </RichTooltip>
 

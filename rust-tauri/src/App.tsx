@@ -71,6 +71,8 @@ const DEFAULT_CONFIG: MonitorConfig = {
   min_profit_total: 0.0,
   cycle_delay_sec: 1,
   sound_enabled: true,
+  sound_preset: "kawaii",
+  sound_custom_path: "",
   show_common_artefacts: true,
   allowed_qualities: [0, 1, 2, 3, 4, 5],
   min_upgrade_level: 0,

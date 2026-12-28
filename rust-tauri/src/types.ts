@@ -24,6 +24,8 @@ export interface MonitorConfig {
   min_profit_total: number;
   cycle_delay_sec: number;
   sound_enabled: boolean;
+  sound_preset?: string;
+  sound_custom_path?: string;
   show_common_artefacts: boolean;
   allowed_qualities: number[];
   min_upgrade_level: number;

@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -115,6 +116,7 @@ from catalog import (
     item_matches_query,
     resolve_rarity_tier,
 )
+from sound_engine import SOUND_PRESETS, deal_sound_tier, play_deal_sound
 from ui_helpers import (
     CATEGORY_RU_TO_KEY,
     UI_ANIM_MS,
@@ -3296,6 +3298,71 @@ class QtMonitorWindow(QMainWindow):
         snd_chk.setChecked(self.config.sound_enabled)
         gl.addWidget(snd_chk, 5, 0, 1, 2)
 
+        sound_cb = QComboBox()
+        for sk, slbl in SOUND_PRESETS:
+            sound_cb.addItem(slbl, sk)
+        cur_snd_idx = sound_cb.findData(self.config.sound_preset)
+        sound_cb.setCurrentIndex(max(0, cur_snd_idx))
+        gl.addWidget(QLabel("Звук уведомления:"), 6, 0)
+
+        snd_row = QWidget()
+        snd_rl = QHBoxLayout(snd_row)
+        snd_rl.setContentsMargins(0, 0, 0, 0)
+        snd_rl.setSpacing(6)
+        snd_rl.addWidget(sound_cb, 1)
+        snd_test_btn = QPushButton("▶")
+        snd_test_btn.setFixedWidth(30)
+        snd_test_btn.setToolTip("Прослушать выбранный звук (перебирает 3 уровня)")
+        snd_test_btn.setCursor(Qt.PointingHandCursor)
+        snd_rl.addWidget(snd_test_btn)
+        gl.addWidget(snd_row, 6, 1)
+
+        custom_snd_row = QWidget()
+        cs_rl = QHBoxLayout(custom_snd_row)
+        cs_rl.setContentsMargins(0, 0, 0, 0)
+        cs_rl.setSpacing(6)
+        custom_snd_path = [self.config.sound_custom_path or ""]
+        custom_snd_lbl = QLabel(
+            Path(custom_snd_path[0]).name if custom_snd_path[0] else "Файл не выбран"
+        )
+        custom_snd_lbl.setStyleSheet(f"font-size: 11px; color: {UI_COLORS['text_secondary']};")
+        custom_snd_btn = QPushButton("Выбрать...")
+        custom_snd_btn.setObjectName("pillBtn")
+        custom_snd_btn.setCursor(Qt.PointingHandCursor)
+        cs_rl.addWidget(custom_snd_lbl, 1)
+        cs_rl.addWidget(custom_snd_btn)
+        custom_snd_row.setVisible(sound_cb.currentData() == "custom")
+        gl.addWidget(custom_snd_row, 7, 0, 1, 2)
+
+        _test_tier = [1]
+
+        def _on_test_sound() -> None:
+            t = _test_tier[0]
+            _test_tier[0] = 1 if t >= 3 else t + 1
+            play_deal_sound(
+                preset=str(sound_cb.currentData() or "kawaii"),
+                tier=t,
+                custom_path=custom_snd_path[0],
+            )
+
+        def _on_pick_custom_sound() -> None:
+            fp, _ = QFileDialog.getOpenFileName(
+                self,
+                "Выберите аудиофайл уведомления",
+                str(Path(custom_snd_path[0]).parent) if custom_snd_path[0] else "",
+                "Аудио (*.wav *.mp3 *.ogg *.m4a);;Все файлы (*)",
+            )
+            if fp:
+                custom_snd_path[0] = fp
+                custom_snd_lbl.setText(Path(fp).name)
+                play_deal_sound(preset="custom", tier=2, custom_path=fp)
+
+        snd_test_btn.clicked.connect(_on_test_sound)
+        custom_snd_btn.clicked.connect(_on_pick_custom_sound)
+        sound_cb.currentIndexChanged.connect(
+            lambda _i: custom_snd_row.setVisible(sound_cb.currentData() == "custom")
+        )
+
         if hasattr(self, "_guide_banner") and not self._guide_banner.isVisible():
             show_guide_btn = QPushButton("💡 Показать памятку новичка")
             show_guide_btn.setObjectName("pillBtn")
@@ -3308,7 +3375,7 @@ class QtMonitorWindow(QMainWindow):
                 menu.close()
 
             show_guide_btn.clicked.connect(_restore_guide)
-            gl.addWidget(show_guide_btn, 6, 0, 1, 2)
+            gl.addWidget(show_guide_btn, 8, 0, 1, 2)
 
         def _apply() -> None:
             prev_mode = self.config.mode
@@ -3329,6 +3396,8 @@ class QtMonitorWindow(QMainWindow):
             except ValueError:
                 pass
             self.config.sound_enabled = snd_chk.isChecked()
+            self.config.sound_preset = str(sound_cb.currentData() or "kawaii")
+            self.config.sound_custom_path = custom_snd_path[0]
             self._save_config(save_credentials=False)
             self.monitor.update_config(self.config)
             self._refresh_mode_badge()
@@ -4447,6 +4516,9 @@ class QtMonitorWindow(QMainWindow):
         self._deals_model.set_selected_lot_key(self._inspected_lot_key)
 
     def _on_deal_clicked(self, deal: DealResult) -> None:
+        if self._ob_panel.isVisible() and self._inspected_lot_key == deal.lot_key:
+            self._close_order_book()
+            return
         self._inspected_item_id = deal.item_id
         self._inspected_item_name = deal.item_name
         self._inspected_tier = deal.tier
@@ -4852,11 +4924,15 @@ class QtMonitorWindow(QMainWindow):
 
         if latest_deals is not None:
             self.populate_deals(latest_deals, throttle=True)
-            if total_new_deals > 0 and self.config.sound_enabled and winsound is not None:
-                try:
-                    winsound.MessageBeep(winsound.MB_OK)
-                except Exception:
-                    pass
+            if total_new_deals > 0 and self.config.sound_enabled:
+                best_tier = 1
+                for d in latest_deals[: max(1, total_new_deals)]:
+                    best_tier = max(best_tier, deal_sound_tier(d))
+                play_deal_sound(
+                    preset=self.config.sound_preset,
+                    tier=best_tier,
+                    custom_path=self.config.sound_custom_path,
+                )
         elif (
             self._deals_render_dirty
             and self._active_page == "monitor"

@@ -375,6 +375,12 @@ export const onHideoutProgress = (
 ): Promise<UnlistenFn> =>
   listen<HideoutProgressEvent>("hideout:progress", (e) => handler(e.payload));
 
+export const pickCustomSoundFile = (): Promise<string | null> =>
+  invoke("pick_custom_sound_file");
+
+export const readAudioDataUrl = (path: string): Promise<string> =>
+  invoke("read_audio_data_url", { path });
+
 // =============================================================================
 // Small Formatting Helpers
 // =============================================================================

@@ -46,23 +46,23 @@ pub const SPEED_PRESETS: &[SpeedPreset] = &[
         label: "Осторожно",
         workers: 12,
         burst: 10,
-        initial_rps: 2.8,
-        max_rps: 4.0,
+        initial_rps: 3.0,
+        max_rps: 4.2,
     },
     SpeedPreset {
         key: "fast",
         label: "Быстро",
         workers: 22,
-        burst: 16,
-        initial_rps: 5.5,
-        max_rps: 6.45,
+        burst: 18,
+        initial_rps: 5.8,
+        max_rps: 6.5,
     },
     SpeedPreset {
         key: "auto_max",
         label: "Авто-макс",
         workers: 28,
-        burst: 20,
-        initial_rps: 6.55,
+        burst: 24,
+        initial_rps: 6.6,
         max_rps: 6.66,
     },
 ];
@@ -204,11 +204,11 @@ impl AdaptiveRateLimiter {
                         }
                         return;
                     }
-                    Duration::from_secs_f64(((1.0 - s.tokens) / eff_rps).clamp(0.012, 0.12))
+                    Duration::from_secs_f64(((1.0 - s.tokens) / eff_rps).clamp(0.004, 0.12))
                 }
             };
 
-            let clamped = wait_dur.clamp(Duration::from_millis(12), Duration::from_millis(120));
+            let clamped = wait_dur.clamp(Duration::from_millis(4), Duration::from_millis(120));
             if let Some(tok) = cancel {
                 tokio::select! {
                     _ = tok.cancelled() => return,
@@ -332,17 +332,12 @@ impl AdaptiveRateLimiter {
                         let new_min = s.window_min_rem.unwrap_or(rem).min(rem);
                         s.window_first_rem = Some(new_first);
                         s.window_min_rem = Some(new_min);
-                        if s.window_resp_count >= 3 {
+                        if s.window_resp_count >= 10 {
                             let consumed = new_first - new_min;
                             if consumed > 0 {
                                 let est = consumed as f64 / (s.window_resp_count - 1) as f64;
-                                s.units_per_req = if (1.7..=2.3).contains(&est) {
-                                    2.0
-                                } else if est >= 1.4 {
-                                    (est * 10.0).round() / 10.0
-                                } else {
-                                    1.0
-                                }.min(4.0);
+                                // Stalcraft API endpoints cost 1 or 2 units; never clamp to 4.0 on concurrent bursts.
+                                s.units_per_req = if est >= 1.75 { 2.0 } else { 1.0 };
                             }
                         }
                     }
@@ -369,12 +364,12 @@ impl AdaptiveRateLimiter {
             });
 
             if let Some(rem) = remaining {
-                let cost = s.units_per_req.max(1.0);
-                let stop_rem = ((6.0 * cost).round() as i64).max(10);
+                let cost = s.units_per_req.clamp(1.0, 2.0);
+                let stop_rem = ((2.5 * cost).round() as i64).max(4);
                 if rem <= stop_rem {
                     let delay = time_to_reset
-                        .map(|dt| dt.clamp(0.4, 65.0))
-                        .unwrap_or(1.8);
+                        .map(|dt| dt.clamp(0.3, 65.0))
+                        .unwrap_or(1.5);
                     let until = Instant::now() + Duration::from_secs_f64(delay);
                     s.cooldown_until = Some(match s.cooldown_until {
                         Some(existing) if existing > until => existing,
@@ -384,11 +379,11 @@ impl AdaptiveRateLimiter {
                 } else if let Some(dt) = time_to_reset {
                     if dt > 0.5 {
                         let eff_limit = limit.or(s.last_limit).unwrap_or(400);
-                        let reserve = (((eff_limit as f64 * 0.025) as i64).clamp(5, 10)) as f64 * cost;
+                        let reserve = (((eff_limit as f64 * 0.015) as i64).clamp(2, 6)) as f64 * cost;
                         let safe_rem = ((rem as f64 - reserve) / cost).max(1.0);
                         let sustainable_rps = safe_rem / dt;
-                        let low_quota = rem <= ((eff_limit as f64 * 0.25) as i64).max(28);
-                        if low_quota || sustainable_rps < s.target_rps * 0.92 {
+                        let low_quota = rem <= ((eff_limit as f64 * 0.22) as i64).max(20);
+                        if low_quota || sustainable_rps < s.target_rps * 0.85 {
                             s.header_cap_rps = Some(sustainable_rps.clamp(s.min_rps, s.max_rps));
                         } else {
                             s.header_cap_rps = None;

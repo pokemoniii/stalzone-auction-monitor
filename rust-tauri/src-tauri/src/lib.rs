@@ -405,6 +405,8 @@ pub fn run() {
             commands::fetch_hideout_prices,
             commands::stop_hideout_scan,
             commands::reload_hideout_recipes,
+            commands::pick_custom_sound_file,
+            commands::read_audio_data_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

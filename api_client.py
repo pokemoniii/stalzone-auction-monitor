@@ -32,9 +32,9 @@ DEMO_APP_TOKEN = (
 )
 
 SPEED_PRESETS = {
-    "careful": {"label": "Осторожно", "workers": 12, "burst": 10, "initial_rps": 2.8, "max_rps": 4.0},
-    "fast": {"label": "Быстро", "workers": 22, "burst": 16, "initial_rps": 5.5, "max_rps": 6.45},
-    "auto_max": {"label": "Авто-макс", "workers": 28, "burst": 20, "initial_rps": 6.55, "max_rps": 6.66},
+    "careful": {"label": "Осторожно", "workers": 12, "burst": 10, "initial_rps": 3.0, "max_rps": 4.2},
+    "fast": {"label": "Быстро", "workers": 22, "burst": 18, "initial_rps": 5.8, "max_rps": 6.5},
+    "auto_max": {"label": "Авто-макс", "workers": 28, "burst": 24, "initial_rps": 6.6, "max_rps": 6.66},
 }
 
 
@@ -221,16 +221,12 @@ class AdaptiveRateLimiter:
                         self._window_first_rem = remaining
                     if self._window_min_rem is None or remaining < self._window_min_rem:
                         self._window_min_rem = remaining
-                    if self._window_resp_count >= 3 and self._window_min_rem is not None:
+                    if self._window_resp_count >= 10 and self._window_min_rem is not None:
                         consumed = self._window_first_rem - self._window_min_rem
                         if consumed > 0:
                             est_cost = consumed / float(self._window_resp_count - 1)
-                            if 1.7 <= est_cost <= 2.3:
-                                self._units_per_req = 2.0
-                            elif est_cost >= 1.4:
-                                self._units_per_req = min(4.0, round(est_cost, 1))
-                            else:
-                                self._units_per_req = 1.0
+                            # Stalcraft API endpoints cost 1 or 2 units; never clamp to 4.0 due to concurrent bursts
+                            self._units_per_req = 2.0 if est_cost >= 1.75 else 1.0
 
             if window_reset:
                 if self.target_rps < self.max_rps:
@@ -247,19 +243,19 @@ class AdaptiveRateLimiter:
                     time_to_reset = dt
 
             if remaining is not None:
-                cost = max(1.0, self._units_per_req)
-                stop_rem = max(10, int(round(6.0 * cost)))
+                cost = max(1.0, min(2.0, self._units_per_req))
+                stop_rem = max(4, int(round(2.5 * cost)))
                 if remaining <= stop_rem:
-                    delay = max(0.4, min(65.0, time_to_reset)) if time_to_reset is not None else 1.8
+                    delay = max(0.3, min(65.0, time_to_reset)) if time_to_reset is not None else 1.5
                     self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
                     self.tokens = 0.0
                 elif time_to_reset is not None and time_to_reset > 0.5:
                     eff_limit = limit or self.last_limit or 400
-                    reserve_units = min(10, max(5, int(eff_limit * 0.025))) * cost
+                    reserve_units = min(6, max(2, int(eff_limit * 0.015))) * cost
                     safe_rem_reqs = max(1.0, float(remaining - reserve_units) / cost)
                     sustainable_rps = safe_rem_reqs / time_to_reset
-                    low_quota = remaining <= max(28, int(eff_limit * 0.25))
-                    if low_quota or sustainable_rps < (self.target_rps * 0.92):
+                    low_quota = remaining <= max(20, int(eff_limit * 0.22))
+                    if low_quota or sustainable_rps < (self.target_rps * 0.85):
                         self._header_cap_rps = max(self.min_rps, min(self.max_rps, sustainable_rps))
                     else:
                         self._header_cap_rps = None

@@ -52,6 +52,8 @@ class MonitorConfig:
     min_profit_total: float = 0.0
     cycle_delay_sec: int = 1
     sound_enabled: bool = True
+    sound_preset: str = "kawaii"
+    sound_custom_path: str = ""
     show_common_artefacts: bool = True
     allowed_qualities: list[int] = field(default_factory=lambda: list(ALL_QUALITIES))
     min_upgrade_level: int = MIN_UPGRADE_LEVEL
@@ -85,6 +87,8 @@ class MonitorConfig:
             min_profit_total=self.min_profit_total,
             cycle_delay_sec=self.cycle_delay_sec,
             sound_enabled=self.sound_enabled,
+            sound_preset=self.sound_preset,
+            sound_custom_path=self.sound_custom_path,
             show_common_artefacts=(0 in self.allowed_qualities),
             allowed_qualities=list(self.allowed_qualities),
             min_upgrade_level=self.min_upgrade_level,

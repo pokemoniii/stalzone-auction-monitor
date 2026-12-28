@@ -1784,3 +1784,45 @@ pub async fn reload_hideout_recipes(
     *state.hideout_catalog.write() = new_cat;
     Ok(build_hideout_state_json(&state, batch.unwrap_or(1)))
 }
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pick_custom_sound_file(app: tauri::AppHandle) -> Result<Option<String>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Аудио", &["wav", "mp3", "ogg", "m4a"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().to_string()));
+        });
+    Ok(rx.await.unwrap_or(None))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn read_audio_data_url(path: String) -> Result<String, AppError> {
+    use base64::Engine;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Other("Путь к аудиофайлу не указан".to_string()));
+    }
+    let p = std::path::Path::new(trimmed);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        _ => return Err(AppError::Other("Поддерживаются только .wav, .mp3, .ogg, .m4a".to_string())),
+    };
+    let meta = std::fs::metadata(p).map_err(|e| AppError::Other(e.to_string()))?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err(AppError::Other("Аудиофайл слишком большой (макс. 8 МБ)".to_string()));
+    }
+    let bytes = std::fs::read(p).map_err(|e| AppError::Other(e.to_string()))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
+}
