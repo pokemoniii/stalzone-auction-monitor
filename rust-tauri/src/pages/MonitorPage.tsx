@@ -2091,7 +2091,9 @@ export const MonitorPage: React.FC<MonitorPageProps> = ({
                       <td className="mono">{fmtRub(sale.unit_price)} ₽</td>
                       <td className="num mono">{sale.amount}</td>
                       <td className="num muted" style={{ fontSize: 10.5 }}>
-                        {sale.time_ago || sale.time_str || "—"}
+                        {sale.time_str && sale.time_ago
+                          ? `${sale.time_str} · ${sale.time_ago}`
+                          : sale.time_ago || sale.time_str || "—"}
                       </td>
                     </tr>
                   ))}

@@ -1,6 +1,6 @@
 [package]
 name = "stalzone-auction-monitor"
-version = "2.5.4"
+version = "2.5.5"
 description = "STALZONE Auction Monitor (Rust + Tauri v2)"
 edition = "2021"
 

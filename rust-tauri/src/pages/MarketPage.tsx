@@ -58,10 +58,36 @@ const LOT_SORT_OPTIONS = [
 
 const TIMEFRAME_OPTIONS: { id: Timeframe; label: string }[] = [
   { id: "24h", label: "24ч" },
+  { id: "3d", label: "3д" },
   { id: "7d", label: "7д" },
   { id: "30d", label: "30д" },
   { id: "all", label: "Всё" },
 ];
+
+function formatSaleTimeDisplay(s: {
+  time_str?: string;
+  time_ago?: string;
+  time_iso?: string;
+  ts?: number;
+  time_ts?: number;
+}): string {
+  const localStr = s.time_str?.trim();
+  const agoStr = s.time_ago?.trim();
+  if (localStr && agoStr) return `${localStr} · ${agoStr}`;
+  if (localStr) return localStr;
+  if (agoStr) return agoStr;
+  const rawMs =
+    s.time_iso ? Date.parse(s.time_iso) : typeof s.ts === "number" ? s.ts * 1000 : typeof s.time_ts === "number" ? s.time_ts * 1000 : NaN;
+  if (Number.isFinite(rawMs) && rawMs > 0) {
+    const d = new Date(rawMs);
+    const dd = String(d.getDate()).padStart(2, "0");
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${dd}.${mm} ${hh}:${mi}`;
+  }
+  return "—";
+}
 
 const AUTO_INTERVAL_OPTIONS = [
   { value: 0, label: "Выкл" },
@@ -110,7 +136,8 @@ export const MarketPage: React.FC<MarketPageProps> = ({
   // Item Detail controls
   const [qualityFilter, setQualityFilter] = useState<string>("all");
   const [selectedTierKey, setSelectedTierKey] = useState<string>("all");
-  const [timeframe, setTimeframe] = useState<Timeframe>("all");
+  const [timeframe, setTimeframe] = useState<Timeframe>("3d");
+  const historyTfTouchedRef = useRef(false);
   const [hideOutliers, setHideOutliers] = useState(true);
   const [clusterEnabled, setClusterEnabled] = useState(true);
   const [autoRefreshSec, setAutoRefreshSec] = useState(0);
@@ -832,7 +859,12 @@ export const MarketPage: React.FC<MarketPageProps> = ({
             <button
               key={t.id}
               type="button"
-              onClick={() => setSubTab(t.id)}
+              onClick={() => {
+                setSubTab(t.id);
+                if (t.id === "history" && !historyTfTouchedRef.current && timeframe !== "3d") {
+                  setTimeframe("3d");
+                }
+              }}
               style={{
                 padding: "7px 15px",
                 borderRadius: 9,
@@ -1000,7 +1032,7 @@ export const MarketPage: React.FC<MarketPageProps> = ({
                     filteredSales.slice(0, 5).map((s, i) => (
                       <tr key={i}>
                         <td className="muted" style={{ fontSize: 11 }}>
-                          {s.time_ago || s.time_str || "—"}
+                          {formatSaleTimeDisplay(s)}
                         </td>
                         <td className="num mono">{fmtRub(s.unit_price)} ₽</td>
                         <td className="num mono">{s.amount}</td>
@@ -1182,7 +1214,10 @@ export const MarketPage: React.FC<MarketPageProps> = ({
                   key={tf.id}
                   type="button"
                   className={`segmented-btn${timeframe === tf.id ? " active" : ""}`}
-                  onClick={() => setTimeframe(tf.id)}
+                  onClick={() => {
+                    historyTfTouchedRef.current = true;
+                    setTimeframe(tf.id);
+                  }}
                 >
                   {tf.label}
                 </button>
@@ -1212,7 +1247,7 @@ export const MarketPage: React.FC<MarketPageProps> = ({
                   filteredSales.slice(0, 300).map((s, idx) => (
                     <tr key={idx}>
                       <td className="muted" style={{ fontSize: 11.5 }}>
-                        {s.time_ago || s.time_str || "—"}
+                        {formatSaleTimeDisplay(s)}
                       </td>
                       <td className="secondary" style={{ fontSize: 11.5 }}>
                         {s.variant_str || "—"}
@@ -1251,7 +1286,10 @@ export const MarketPage: React.FC<MarketPageProps> = ({
                     key={tf.id}
                     type="button"
                     className={`segmented-btn${timeframe === tf.id ? " active" : ""}`}
-                    onClick={() => setTimeframe(tf.id)}
+                    onClick={() => {
+                    historyTfTouchedRef.current = true;
+                    setTimeframe(tf.id);
+                  }}
                   >
                     {tf.label}
                   </button>

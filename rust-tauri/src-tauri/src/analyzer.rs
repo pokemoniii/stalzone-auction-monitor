@@ -1486,6 +1486,7 @@ pub fn analyze_item_market(
     let now = now_utc.unwrap_or_else(Utc::now);
     let cutoff = match timeframe {
         "24h" => Some(now - ChronoDuration::hours(24)),
+        "3d" => Some(now - ChronoDuration::days(3)),
         "7d" => Some(now - ChronoDuration::days(7)),
         "30d" => Some(now - ChronoDuration::days(30)),
         _ => None,

@@ -196,15 +196,30 @@ fn order_book_summary_to_fe(s: &OrderBookSummary) -> Value {
     })
 }
 
+fn format_sale_time_local(time_iso: &str) -> String {
+    match crate::models::parse_iso_dt(time_iso) {
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%d.%m %H:%M")
+            .to_string(),
+        None => String::new(),
+    }
+}
+
 fn analytics_to_fe(a: &ItemAnalytics, is_artefact: bool) -> Value {
+    let now_utc = chrono::Utc::now();
     let sales: Vec<Value> = a
         .sales
         .iter()
         .map(|s| {
+            let time_str = format_sale_time_local(&s.time_iso);
+            let time_ago = crate::analyzer::format_time_ago(&s.time_iso, Some(now_utc));
             json!({
                 "ts": s.time_ts,
                 "time_ts": s.time_ts,
                 "time_iso": s.time_iso,
+                "time_str": time_str,
+                "time_ago": time_ago,
                 "price": s.price,
                 "unit_price": s.unit_price,
                 "amount": s.amount,
@@ -486,12 +501,15 @@ pub async fn get_deal_order_book(
     tier: (i32, i32),
 ) -> Result<Value, AppError> {
     let resp: OrderBookResponse = state.monitor.get_deal_order_book(&item_id, tier).await?;
+    let now_utc = chrono::Utc::now();
     Ok(json!({
         "entries": resp.entries.iter().map(order_book_entry_to_fe).collect::<Vec<_>>(),
         "summary": order_book_summary_to_fe(&resp.summary),
         "history": resp.history.iter().map(|s| json!({
             "ts": s.time_ts,
             "time_iso": s.time_iso,
+            "time_str": format_sale_time_local(&s.time_iso),
+            "time_ago": crate::analyzer::format_time_ago(&s.time_iso, Some(now_utc)),
             "price": s.price,
             "unit_price": s.unit_price,
             "amount": s.amount,

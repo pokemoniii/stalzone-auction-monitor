@@ -280,6 +280,7 @@ LOT_SORT_OPTIONS: tuple[tuple[str, str], ...] = (
 
 HISTORY_PERIOD_OPTIONS: tuple[tuple[str, str], ...] = (
     ("24h", "24ч"),
+    ("3d", "3д"),
     ("7d", "7д"),
     ("30d", "30д"),
     ("90d", "90д"),
@@ -2014,7 +2015,7 @@ class QtMarketExplorerPage(QWidget):
         self._last_title_color: str = ""
         self._selected_item_id: str | None = None
         self._timeframe = "all"
-        self._history_period = "24h"
+        self._history_period = "3d"
         self._only_tier: tuple[int, int] | None = None
         self._lot_filter_criteria = LotFilterCriteria()
         self._lot_sort_key = "unit_asc"

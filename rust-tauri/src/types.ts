@@ -6,7 +6,7 @@ export type TabId = "monitor" | "market" | "loot" | "builds" | "buyout" | "playe
 export type ApiMode = "demo" | "prod";
 export type Region = "ru" | "eu" | "na" | "sea";
 export type SpeedPreset = "careful" | "fast" | "auto_max";
-export type Timeframe = "24h" | "7d" | "30d" | "all";
+export type Timeframe = "24h" | "3d" | "7d" | "30d" | "all";
 export type RarityKey =
   | "DEFAULT"
   | "RANK_NEWBIE"

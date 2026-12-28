@@ -1360,6 +1360,7 @@ def build_order_book(
 
 TIMEFRAME_HOURS: dict[str, int | None] = {
     "24h": 24,
+    "3d": 72,
     "7d": 168,
     "30d": 720,
     "90d": 2160,
