@@ -1802,7 +1802,21 @@ class DiskCache:
                         rec["prices"] = slim
                         self._history_dirty = True
 
-        self._dead: dict[str, float] = self._load_v2_entries(self.dead_path)
+        raw_dead = self._load_v2_entries(self.dead_path)
+        self._dead: dict[str, float] = {}
+        for dk, dv in raw_dead.items():
+            raw_ts = dv.get("ts") if isinstance(dv, dict) else dv
+            try:
+                fts = float(raw_ts)
+            except (TypeError, ValueError):
+                self._dead_dirty = True
+                continue
+            if fts == fts and fts > 0.0:
+                self._dead[dk] = fts
+                if isinstance(dv, dict):
+                    self._dead_dirty = True
+            else:
+                self._dead_dirty = True
         self._excluded, self._tradable, na_migrated = self._load_non_auction(self.non_auction_path)
         if na_migrated:
             self._na_dirty = True
@@ -2365,7 +2379,14 @@ class DiskCache:
             ts = self._dead.get(key)
             if ts is None:
                 return False
-            if ts_now - float(ts) > self.dead_ttl_sec:
+            raw_ts = ts.get("ts") if isinstance(ts, dict) else ts
+            try:
+                ts_val = float(raw_ts)
+            except (TypeError, ValueError):
+                del self._dead[key]
+                self._dead_dirty = True
+                return False
+            if ts_now - ts_val > self.dead_ttl_sec:
                 del self._dead[key]
                 self._dead_dirty = True
                 return False

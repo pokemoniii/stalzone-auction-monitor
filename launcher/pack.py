@@ -23,6 +23,18 @@ def main() -> int:
             print(f"ERROR: Missing required input: {p}", file=sys.stderr)
             return 1
 
+    # Guard against packing a Rust binary built without --features custom-protocol
+    rust_dist_assets = ROOT / "rust-tauri" / "dist" / "assets"
+    js_bundles = sorted(rust_dist_assets.glob("index-*.js")) if rust_dist_assets.exists() else []
+    rust_bytes = RUST_EXE.read_bytes()
+    if not js_bundles or not any(b.name.encode("ascii") in rust_bytes for b in js_bundles):
+        print(
+            "ERROR: stalzone-auction-monitor.exe does NOT contain embedded frontendDist assets! "
+            "Rebuild with `npm run build` then `cargo build --release --features custom-protocol`.",
+            file=sys.stderr,
+        )
+        return 1
+
     tmp_zip = ROOT / "launcher" / "payload.zip"
     print("Creating payload archive...")
     with zipfile.ZipFile(tmp_zip, "w", allowZip64=True) as zf:
